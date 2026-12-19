@@ -1,0 +1,291 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+      "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  }
+}
+
+/* Quiet auto-hiding scrollbars: invisible at rest, subtle pill on hover */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+
+*:hover {
+  scrollbar-color: rgba(120, 113, 108, 0.24) transparent;
+}
+
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 9999px;
+}
+
+*:hover::-webkit-scrollbar-thumb {
+  background: rgba(120, 113, 108, 0.22);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(120, 113, 108, 0.42);
+}
+
+.safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* Shared inline styles used identically by BOTH Preview DOM and CodeMirror 6 Live Preview */
+.inward-syntax {
+  color: #a8a29e;
+  font-weight: 400;
+}
+
+.inward-bold {
+  font-weight: 600;
+  color: #1c1917;
+}
+
+.inward-italic {
+  font-style: italic;
+}
+
+.inward-strike,
+.inward-done {
+  text-decoration: line-through;
+  color: #a8a29e;
+}
+
+.inward-code {
+  display: inline;
+  background-color: rgba(231, 229, 228, 0.72);
+  color: #be123c;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.85em;
+  line-height: 1;
+  padding: 1px 4px;
+  margin: 0 2px;
+  border-radius: 4px;
+}
+
+.inward-link {
+  display: inline;
+  background-color: rgba(254, 243, 199, 0.78);
+  color: #92400e;
+  font-weight: 500;
+  line-height: 1;
+  padding: 1px 4px;
+  margin: 0 2px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.inward-link:hover {
+  background-color: rgba(253, 230, 138, 0.85);
+}
+
+.inward-block-ref {
+  display: inline;
+  background-color: rgba(245, 245, 244, 0.95);
+  color: #44403c;
+  line-height: 1;
+  padding: 1px 5px;
+  margin: 0 2px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.inward-block-ref:hover {
+  background-color: rgba(254, 243, 199, 0.8);
+  color: #92400e;
+}
+
+.inward-tag {
+  display: inline;
+  background-color: rgba(231, 229, 228, 0.72);
+  color: #57534e;
+  font-size: 0.88em;
+  line-height: 1;
+  padding: 1px 6px;
+  margin: 0 2px;
+  border-radius: 9999px;
+  cursor: pointer;
+}
+
+.inward-tag:hover {
+  background-color: rgba(214, 211, 209, 0.78);
+}
+
+.inward-todo-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: 16px;
+  height: 16px;
+  margin-right: 6px;
+  vertical-align: middle;
+  transform: translateY(-2px);
+  border-radius: 4px;
+  border: 1.5px solid #a8a29e;
+  background-color: #ffffff;
+  color: transparent;
+  cursor: pointer;
+  transition: border-color 0.15s, background-color 0.15s;
+}
+
+.inward-todo-btn:hover {
+  border-color: #d97706;
+}
+
+.inward-todo-btn.is-done {
+  border-color: #10b981;
+  background-color: #10b981;
+  color: #ffffff;
+}
+
+.inward-todo-btn.is-canceled {
+  border-color: #d6d3d1;
+  background-color: #e7e5e4;
+  color: #78716c;
+}
+
+.inward-todo-wrap {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+  transform: translateY(-2px);
+}
+
+.inward-todo-wrap .inward-todo-btn,
+.inward-todo-wrap .inward-status-badge {
+  transform: none;
+  vertical-align: middle;
+}
+
+.inward-status-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 5px;
+  margin-right: 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  vertical-align: middle;
+  transform: translateY(-2px);
+  cursor: pointer;
+}
+
+.inward-task-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 18px;
+  font-size: 11px;
+  line-height: 1;
+  vertical-align: middle;
+  transform: translateY(-2px);
+}
+
+/* KaTeX math inline & display styles */
+.inward-math-inline {
+  display: inline-block;
+  margin: 0 2px;
+  vertical-align: baseline;
+  cursor: text;
+}
+
+.inward-math-inline .katex {
+  font-size: 1.02em;
+}
+
+.inward-math-block {
+  display: block;
+  margin: 6px 0;
+  padding: 6px 8px;
+  overflow-x: auto;
+  text-align: center;
+  border-radius: 6px;
+  cursor: text;
+}
+
+.inward-math-block:hover {
+  background-color: rgba(245, 245, 244, 0.7);
+}
+
+.inward-math-block .katex-display {
+  margin: 0;
+}
+
+.inward-math-source {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.85em;
+  line-height: 1;
+  color: #7c2d12;
+  background-color: rgba(254, 243, 199, 0.45);
+  border-radius: 3px;
+}
+
+/* Markdown Heading styles shared identically by Preview DOM and CM6 Live Preview */
+.inward-h1 {
+  font-size: 22px;
+  line-height: 32px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: #1c1917;
+}
+
+.inward-h2 {
+  font-size: 19px;
+  line-height: 28px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: #1c1917;
+}
+
+.inward-h3 {
+  font-size: 17px;
+  line-height: 26px;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+  color: #1c1917;
+}
+
+.inward-h4 {
+  font-size: 15.5px;
+  line-height: 24px;
+  font-weight: 600;
+  color: #292524;
+}
+
+.inward-h5 {
+  font-size: 15px;
+  line-height: 24px;
+  font-weight: 600;
+  color: #44403c;
+}
+
+.inward-h6 {
+  font-size: 14px;
+  line-height: 24px;
+  font-weight: 600;
+  color: #57534e;
+}
+
+.inward-heading-inline {
+  font-weight: 600;
+  color: #1c1917;
+}

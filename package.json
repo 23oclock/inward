@@ -1,0 +1,14 @@
+{
+  "name": "inward",
+  "private": true,
+  "version": "0.1.0",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "npm run dev --workspace=@inward/client",
+    "build": "npm run build --workspace=@inward/core && npm run build --workspace=@inward/client",
+    "test": "npm run test --workspace=@inward/core"
+  }
+}

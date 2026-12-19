@@ -1,0 +1,1383 @@
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  EditorSelection,
+  EditorState,
+  Prec,
+  RangeSetBuilder,
+} from '@codemirror/state';
+import {
+  Decoration,
+  type DecorationSet,
+  EditorView,
+  ViewPlugin,
+  type ViewUpdate,
+  WidgetType,
+  keymap,
+  placeholder as cmPlaceholder,
+} from '@codemirror/view';
+import {
+  type TodoStatus,
+  parseHeadingPrefix,
+  parseTodoPrefix,
+  tokenizeInline,
+} from '@inward/core';
+import { renderMathToHtml } from '../utils/katexRender';
+import { renderPlainInlineToHtml } from './RichInlineContent';
+import {
+  type LatexSnippet,
+  computeMathShiftTabPosition,
+  computeMathTabOutPosition,
+  detectLatexCommandQuery,
+  expandTemplate,
+  filterLatexSnippets,
+  findMathRangeAt,
+  tryMatchTabSnippet,
+} from '../utils/latexSuite';
+
+class TodoCheckboxWidget extends WidgetType {
+  private readonly status: TodoStatus;
+  private readonly onToggle: () => void;
+  private readonly onCycle: () => void;
+
+  constructor(
+    status: TodoStatus,
+    onToggle: () => void,
+    onCycle: () => void,
+  ) {
+    super();
+    this.status = status;
+    this.onToggle = onToggle;
+    this.onCycle = onCycle;
+  }
+
+  eq(other: TodoCheckboxWidget): boolean {
+    return this.status === other.status;
+  }
+
+  toDOM(): HTMLElement {
+    const wrap = document.createElement('span');
+    wrap.className = 'inward-todo-wrap';
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `inward-todo-btn ${
+      this.status === 'DONE'
+        ? 'is-done'
+        : this.status === 'CANCELED'
+          ? 'is-canceled'
+          : ''
+    }`;
+    if (this.status === 'DONE') {
+      btn.innerHTML =
+        '<svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6.2 5 8.7 9.5 3.5"/></svg>';
+    } else if (this.status === 'CANCELED') {
+      btn.innerHTML =
+        '<svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3.2 3.2 8.8 8.8M8.8 3.2 3.2 8.8"/></svg>';
+    }
+    btn.onmousedown = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.onToggle();
+    };
+    wrap.appendChild(btn);
+
+    if (
+      this.status === 'DOING' ||
+      this.status === 'WAITING' ||
+      this.status === 'SOMEDAY'
+    ) {
+      const badge = document.createElement('span');
+      badge.className =
+        this.status === 'DOING'
+          ? 'inward-status-badge bg-amber-100/90 text-amber-800'
+          : this.status === 'WAITING'
+            ? 'inward-status-badge bg-sky-100/80 text-sky-700'
+            : 'inward-status-badge bg-violet-100/80 text-violet-700';
+      badge.textContent =
+        this.status === 'DOING'
+          ? '下一步'
+          : this.status === 'WAITING'
+            ? '等待中'
+            : '将来也许';
+      badge.title = '点击流转任务状态 (Ctrl+Enter)';
+      badge.onmousedown = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.onCycle();
+      };
+      wrap.appendChild(badge);
+    }
+
+    return wrap;
+  }
+
+  ignoreEvent(): boolean {
+    return true;
+  }
+}
+
+class BlockRefWidget extends WidgetType {
+  private readonly blockId: string;
+  private readonly displayHtml: string | null;
+  private readonly displayText: string;
+  private readonly fullText: string;
+  private readonly onClick: (blockId: string, shiftKey: boolean) => void;
+
+  constructor(
+    blockId: string,
+    displayHtml: string | null,
+    displayText: string,
+    fullText: string,
+    onClick: (blockId: string, shiftKey: boolean) => void,
+  ) {
+    super();
+    this.blockId = blockId;
+    this.displayHtml = displayHtml;
+    this.displayText = displayText;
+    this.fullText = fullText;
+    this.onClick = onClick;
+  }
+
+  eq(other: BlockRefWidget): boolean {
+    return (
+      this.blockId === other.blockId &&
+      this.displayHtml === other.displayHtml &&
+      this.displayText === other.displayText &&
+      this.fullText === other.fullText
+    );
+  }
+
+  toDOM(): HTMLElement {
+    const span = document.createElement('span');
+    span.className = 'inward-block-ref';
+    if (this.displayHtml !== null) {
+      span.innerHTML = this.displayHtml;
+    } else {
+      span.textContent = this.displayText;
+    }
+    span.title = `${this.fullText}\n（点击跳转，Shift+点击在右侧打开）`;
+    span.onmousedown = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.onClick(this.blockId, e.shiftKey);
+    };
+    return span;
+  }
+
+  ignoreEvent(): boolean {
+    return true;
+  }
+}
+
+class RichPageLinkWidget extends WidgetType {
+  private readonly html: string;
+  private readonly posInside: number;
+
+  constructor(html: string, posInside: number) {
+    super();
+    this.html = html;
+    this.posInside = posInside;
+  }
+
+  eq(other: RichPageLinkWidget): boolean {
+    return this.html === other.html && this.posInside === other.posInside;
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const span = document.createElement('span');
+    span.className = 'inward-link';
+    span.innerHTML = this.html;
+    span.onmousedown = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const targetPos = Math.min(this.posInside, view.state.doc.length);
+      view.dispatch({ selection: EditorSelection.cursor(targetPos) });
+      view.contentDOM.focus({ preventScroll: true });
+    };
+    return span;
+  }
+
+  ignoreEvent(): boolean {
+    return true;
+  }
+}
+
+class MathWidget extends WidgetType {
+  private readonly formula: string;
+  private readonly displayMode: boolean;
+  private readonly posInside: number;
+
+  constructor(formula: string, displayMode: boolean, posInside: number) {
+    super();
+    this.formula = formula;
+    this.displayMode = displayMode;
+    this.posInside = posInside;
+  }
+
+  eq(other: MathWidget): boolean {
+    return (
+      this.formula === other.formula &&
+      this.displayMode === other.displayMode &&
+      this.posInside === other.posInside
+    );
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const el = document.createElement(this.displayMode ? 'div' : 'span');
+    el.className = this.displayMode ? 'inward-math-block' : 'inward-math-inline';
+    el.innerHTML = renderMathToHtml(this.formula, this.displayMode);
+    el.onmousedown = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const targetPos = Math.min(this.posInside, view.state.doc.length);
+      view.dispatch({ selection: EditorSelection.cursor(targetPos) });
+      view.contentDOM.focus({ preventScroll: true });
+    };
+    return el;
+  }
+
+  ignoreEvent(): boolean {
+    return true;
+  }
+}
+
+function buildLivePreviewDecorations(
+  view: EditorView,
+  onToggleTodo: () => void,
+  onCycleTaskStatus: () => void,
+  resolveBlockPreview: (blockId: string) => { html: string; text: string },
+  onClickBlockRef: (blockId: string, shiftKey: boolean) => void,
+): DecorationSet {
+  const docText = view.state.doc.toString();
+  const sel = view.state.selection.main;
+  const selFrom = Math.min(sel.from, sel.to);
+  const selTo = Math.max(sel.from, sel.to);
+
+  const ranges: Array<{ from: number; to: number; deco: Decoration }> = [];
+  const overlapsSelection = (from: number, to: number) =>
+    selFrom <= to && selTo >= from;
+
+  const { status: todoStatus, rest: todoRest, restOffset } = parseTodoPrefix(docText);
+
+  if (todoStatus) {
+    const todoEnd = Math.min(restOffset, docText.length);
+    if (!overlapsSelection(0, todoEnd)) {
+      ranges.push({
+        from: 0,
+        to: todoEnd,
+        deco: Decoration.replace({
+          widget: new TodoCheckboxWidget(
+            todoStatus,
+            onToggleTodo,
+            onCycleTaskStatus,
+          ),
+        }),
+      });
+    } else if (todoEnd > 0) {
+      ranges.push({
+        from: 0,
+        to: todoEnd,
+        deco: Decoration.mark({ class: 'inward-syntax' }),
+      });
+    }
+    if (
+      (todoStatus === 'DONE' || todoStatus === 'CANCELED') &&
+      todoEnd < docText.length
+    ) {
+      ranges.push({
+        from: todoEnd,
+        to: docText.length,
+        deco: Decoration.mark({ class: 'inward-done' }),
+      });
+    }
+  }
+
+  const {
+    level: headingLevel,
+    markerLength: headingMarkerLen,
+    rest: headingRest,
+  } = parseHeadingPrefix(todoRest);
+  const headingStart = restOffset;
+  const headingEnd = restOffset + headingMarkerLen;
+
+  if (headingLevel) {
+    const headingClass = `inward-heading inward-h${headingLevel}`;
+    for (let ln = 1; ln <= view.state.doc.lines; ln++) {
+      const line = view.state.doc.line(ln);
+      ranges.push({
+        from: line.from,
+        to: line.from,
+        deco: Decoration.line({ class: headingClass }),
+      });
+    }
+    if (headingStart < headingEnd) {
+      if (overlapsSelection(headingStart, headingEnd)) {
+        ranges.push({
+          from: headingStart,
+          to: headingEnd,
+          deco: Decoration.mark({ class: 'inward-syntax' }),
+        });
+      } else {
+        ranges.push({
+          from: headingStart,
+          to: headingEnd,
+          deco: Decoration.replace({}),
+        });
+      }
+    }
+  }
+
+  const tokens = tokenizeInline(headingRest, headingEnd);
+  for (const tok of tokens) {
+    if (tok.type === 'text') continue;
+
+    const active = overlapsSelection(tok.rawStart, tok.rawEnd);
+
+    if (tok.type === 'tag') {
+      ranges.push({
+        from: tok.rawStart,
+        to: tok.rawEnd,
+        deco: Decoration.mark({ class: 'inward-tag' }),
+      });
+      continue;
+    }
+
+    if (tok.type === 'block-ref') {
+      if (active) {
+        ranges.push({
+          from: tok.rawStart,
+          to: tok.rawEnd,
+          deco: Decoration.mark({ class: 'inward-syntax' }),
+        });
+      } else {
+        const preview = resolveBlockPreview(tok.blockId);
+        ranges.push({
+          from: tok.rawStart,
+          to: tok.rawEnd,
+          deco: Decoration.replace({
+            widget: new BlockRefWidget(
+              tok.blockId,
+              tok.alias ? null : preview.html,
+              tok.alias || preview.text,
+              preview.text,
+              onClickBlockRef,
+            ),
+          }),
+        });
+      }
+      continue;
+    }
+
+    if (tok.type === 'math-inline' || tok.type === 'math-block') {
+      const isDisplay = tok.type === 'math-block';
+      const delimLen = isDisplay ? 2 : 1;
+      if (active) {
+        if (tok.rawStart < tok.rawStart + delimLen) {
+          ranges.push({
+            from: tok.rawStart,
+            to: tok.rawStart + delimLen,
+            deco: Decoration.mark({ class: 'inward-syntax' }),
+          });
+        }
+        if (tok.rawStart + delimLen < tok.rawEnd - delimLen) {
+          ranges.push({
+            from: tok.rawStart + delimLen,
+            to: tok.rawEnd - delimLen,
+            deco: Decoration.mark({ class: 'inward-math-source' }),
+          });
+        }
+        if (tok.rawEnd - delimLen < tok.rawEnd) {
+          ranges.push({
+            from: tok.rawEnd - delimLen,
+            to: tok.rawEnd,
+            deco: Decoration.mark({ class: 'inward-syntax' }),
+          });
+        }
+      } else {
+        ranges.push({
+          from: tok.rawStart,
+          to: tok.rawEnd,
+          deco: Decoration.replace({
+            widget: new MathWidget(
+              tok.formula,
+              isDisplay,
+              tok.rawStart + delimLen,
+            ),
+          }),
+        });
+      }
+      continue;
+    }
+
+    if (tok.type === 'page-link' && !active) {
+      const label = tok.alias || tok.title;
+      if (/[$*`~#]/.test(label)) {
+        ranges.push({
+          from: tok.rawStart,
+          to: tok.rawEnd,
+          deco: Decoration.replace({
+            widget: new RichPageLinkWidget(
+              renderPlainInlineToHtml(label),
+              tok.contentStart,
+            ),
+          }),
+        });
+        continue;
+      }
+    }
+
+    const closeLen =
+      tok.type === 'bold' || tok.type === 'strike' || tok.type === 'page-link'
+        ? 2
+        : 1;
+    const innerStart = tok.contentStart;
+    const innerEnd = tok.rawEnd - closeLen;
+    if (innerStart > innerEnd) continue;
+
+    const innerClass =
+      tok.type === 'bold'
+        ? 'inward-bold'
+        : tok.type === 'italic'
+          ? 'inward-italic'
+          : tok.type === 'strike'
+            ? 'inward-strike'
+            : tok.type === 'code'
+              ? 'inward-code'
+              : 'inward-link';
+
+    if (active) {
+      if (tok.rawStart < innerStart) {
+        ranges.push({
+          from: tok.rawStart,
+          to: innerStart,
+          deco: Decoration.mark({ class: 'inward-syntax' }),
+        });
+      }
+      if (innerStart < innerEnd) {
+        ranges.push({
+          from: innerStart,
+          to: innerEnd,
+          deco: Decoration.mark({ class: innerClass }),
+        });
+      }
+      if (innerEnd < tok.rawEnd) {
+        ranges.push({
+          from: innerEnd,
+          to: tok.rawEnd,
+          deco: Decoration.mark({ class: 'inward-syntax' }),
+        });
+      }
+    } else {
+      if (tok.rawStart < innerStart) {
+        ranges.push({
+          from: tok.rawStart,
+          to: innerStart,
+          deco: Decoration.replace({}),
+        });
+      }
+      if (innerStart < innerEnd) {
+        ranges.push({
+          from: innerStart,
+          to: innerEnd,
+          deco: Decoration.mark({ class: innerClass }),
+        });
+      }
+      if (innerEnd < tok.rawEnd) {
+        ranges.push({
+          from: innerEnd,
+          to: tok.rawEnd,
+          deco: Decoration.replace({}),
+        });
+      }
+    }
+  }
+
+  ranges.sort(
+    (a, b) =>
+      a.from - b.from ||
+      a.deco.startSide - b.deco.startSide ||
+      a.to - b.to,
+  );
+
+  const builder = new RangeSetBuilder<Decoration>();
+  let lastReplaceEnd = -1;
+  for (const r of ranges) {
+    if (r.from < lastReplaceEnd && r.deco.spec.widget !== undefined) continue;
+    builder.add(r.from, r.to, r.deco);
+    if (r.deco.spec.inclusive === false || r.deco.spec.widget !== undefined) {
+      lastReplaceEnd = Math.max(lastReplaceEnd, r.to);
+    }
+  }
+  return builder.finish();
+}
+
+export interface LiveBlockEditorHandle {
+  applyReplacement: (from: number, to: number, insert: string, cursorOffset: number) => void;
+  focus: () => void;
+}
+
+interface LiveBlockEditorProps {
+  value: string;
+  placeholder?: string;
+  cursorOffset?: number;
+  cursorSeq?: number;
+  hasAutocomplete: boolean;
+  onChange: (value: string, cursorPos: number) => void;
+  onCursorActivity: (value: string, cursorPos: number) => void;
+  onSplit: (cursorPos: number) => void;
+  onMergeWithPrev: () => void;
+  onIndent: (cursorPos: number) => void;
+  onOutdent: (cursorPos: number) => void;
+  onMoveUp: (cursorPos: number) => void;
+  onMoveDown: (cursorPos: number) => void;
+  onArrowUpBoundary: (cursorPos: number) => void;
+  onArrowDownBoundary: (cursorPos: number) => void;
+  onEscape: () => void;
+  onToggleTodo: () => void;
+  onCycleTaskStatus: () => void;
+  resolveBlockPreview: (blockId: string) => { html: string; text: string };
+  onClickBlockRef: (blockId: string, shiftKey: boolean) => void;
+  onAutocompleteKey: (key: 'ArrowDown' | 'ArrowUp' | 'Enter' | 'Tab' | 'Escape') => void;
+  onBlur?: () => void;
+  editorHandleRef?: React.MutableRefObject<LiveBlockEditorHandle | null>;
+}
+
+const inwardTheme = EditorView.theme({
+  '&': {
+    backgroundColor: 'transparent',
+    fontSize: '15px',
+    lineHeight: '24px',
+    color: '#292524',
+  },
+  '&.cm-focused': {
+    outline: 'none',
+  },
+  '.cm-scroller': {
+    fontFamily: 'inherit',
+    lineHeight: '24px',
+    overflow: 'visible',
+  },
+  '.cm-content': {
+    padding: '0',
+    minHeight: '24px',
+    caretColor: '#b45309',
+  },
+  '.cm-line': {
+    padding: '0',
+  },
+  '.cm-line.inward-h1': {
+    fontSize: '22px',
+    lineHeight: '32px',
+    fontWeight: '700',
+    letterSpacing: '-0.015em',
+    color: '#1c1917',
+  },
+  '.cm-line.inward-h2': {
+    fontSize: '19px',
+    lineHeight: '28px',
+    fontWeight: '600',
+    letterSpacing: '-0.01em',
+    color: '#1c1917',
+  },
+  '.cm-line.inward-h3': {
+    fontSize: '17px',
+    lineHeight: '26px',
+    fontWeight: '600',
+    letterSpacing: '-0.005em',
+    color: '#1c1917',
+  },
+  '.cm-line.inward-h4': {
+    fontSize: '15.5px',
+    lineHeight: '24px',
+    fontWeight: '600',
+    color: '#292524',
+  },
+  '.cm-line.inward-h5': {
+    fontSize: '15px',
+    lineHeight: '24px',
+    fontWeight: '600',
+    color: '#44403c',
+  },
+  '.cm-line.inward-h6': {
+    fontSize: '14px',
+    lineHeight: '24px',
+    fontWeight: '600',
+    color: '#57534e',
+  },
+  '.cm-placeholder': {
+    color: '#a8a29e',
+  },
+  '.cm-selectionBackground, &.cm-focused .cm-selectionBackground': {
+    backgroundColor: 'rgba(253, 230, 138, 0.7) !important',
+  },
+});
+
+const MATH_OPEN_PAIRS: Record<string, string> = {
+  '{': '}',
+  '(': ')',
+  '[': ']',
+};
+
+const MATH_CLOSE_CHARS = new Set(['}', ')', ']']);
+
+export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
+  value,
+  placeholder = '',
+  cursorOffset,
+  cursorSeq,
+  hasAutocomplete,
+  onChange,
+  onCursorActivity,
+  onSplit,
+  onMergeWithPrev,
+  onIndent,
+  onOutdent,
+  onMoveUp,
+  onMoveDown,
+  onArrowUpBoundary,
+  onArrowDownBoundary,
+  onEscape,
+  onToggleTodo,
+  onCycleTaskStatus,
+  resolveBlockPreview,
+  onClickBlockRef,
+  onAutocompleteKey,
+  onBlur,
+  editorHandleRef,
+}) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const viewRef = useRef<EditorView | null>(null);
+  const lastAppliedSeqRef = useRef<number | undefined>(undefined);
+
+  const [activeMath, setActiveMath] = useState<{
+    formula: string;
+    displayMode: boolean;
+  } | null>(null);
+
+  const [latexQuery, setLatexQuery] = useState<{
+    query: string;
+    from: number;
+    to: number;
+  } | null>(null);
+  const [latexIdx, setLatexIdx] = useState(0);
+
+  const latexSuggestions = useMemo(
+    () => (latexQuery ? filterLatexSnippets(latexQuery.query, 7) : []),
+    [latexQuery],
+  );
+
+  const applyLatexSnippet = (snippet: LatexSnippet, queryRange?: { from: number; to: number }) => {
+    const view = viewRef.current;
+    const range = queryRange ?? latexQuery;
+    if (!view || !range) return;
+    const { insert, cursorOffset: relCursor } = expandTemplate(snippet.template);
+    const nextPos = range.from + relCursor;
+    view.dispatch({
+      changes: { from: range.from, to: range.to, insert },
+      selection: EditorSelection.cursor(nextPos),
+    });
+    setLatexQuery(null);
+    view.contentDOM.focus({ preventScroll: true });
+  };
+
+  // Ref for latest callbacks & LaTeX autocomplete state inside CM6 keymap
+  const cbRef = useRef({
+    hasAutocomplete,
+    latexQuery,
+    latexSuggestions,
+    latexIdx,
+    applyLatexSnippet,
+    onChange,
+    onCursorActivity,
+    onSplit,
+    onMergeWithPrev,
+    onIndent,
+    onOutdent,
+    onMoveUp,
+    onMoveDown,
+    onArrowUpBoundary,
+    onArrowDownBoundary,
+    onEscape,
+    onToggleTodo,
+    onCycleTaskStatus,
+    resolveBlockPreview,
+    onClickBlockRef,
+    onAutocompleteKey,
+    onBlur,
+  });
+  cbRef.current = {
+    hasAutocomplete,
+    latexQuery,
+    latexSuggestions,
+    latexIdx,
+    applyLatexSnippet,
+    onChange,
+    onCursorActivity,
+    onSplit,
+    onMergeWithPrev,
+    onIndent,
+    onOutdent,
+    onMoveUp,
+    onMoveDown,
+    onArrowUpBoundary,
+    onArrowDownBoundary,
+    onEscape,
+    onToggleTodo,
+    onCycleTaskStatus,
+    resolveBlockPreview,
+    onClickBlockRef,
+    onAutocompleteKey,
+    onBlur,
+  };
+
+  useLayoutEffect(() => {
+    const parent = containerRef.current;
+    if (!parent) return;
+
+    const livePreviewPlugin = ViewPlugin.fromClass(
+      class {
+        decorations: DecorationSet;
+        constructor(view: EditorView) {
+          this.decorations = buildLivePreviewDecorations(
+            view,
+            () => cbRef.current.onToggleTodo(),
+            () => cbRef.current.onCycleTaskStatus(),
+            (id) => cbRef.current.resolveBlockPreview(id),
+            (id, shift) => cbRef.current.onClickBlockRef(id, shift),
+          );
+        }
+        update(update: ViewUpdate) {
+          if (update.docChanged || update.selectionSet) {
+            this.decorations = buildLivePreviewDecorations(
+              update.view,
+              () => cbRef.current.onToggleTodo(),
+              () => cbRef.current.onCycleTaskStatus(),
+              (id) => cbRef.current.resolveBlockPreview(id),
+              (id, shift) => cbRef.current.onClickBlockRef(id, shift),
+            );
+          }
+        }
+      },
+      { decorations: (v) => v.decorations },
+    );
+
+    // LaTeX Suite auto-pairing for $, {, (, [ and smart overtype inside math
+    const mathInputHandler = EditorView.inputHandler.of(
+      (view, from, to, text) => {
+        if (view.composing || text.length !== 1) return false;
+        const doc = view.state.doc.toString();
+
+        // Smart `$` pairing: `$` -> `$|$`, second `$` inside `$|$` -> `$$|$$`, overtype before closing `$`
+        if (text === '$' && from === to && doc[from - 1] !== '\\') {
+          if (doc[from - 1] === '$' && doc[from] === '$') {
+            view.dispatch({
+              changes: { from, to, insert: '$$' },
+              selection: EditorSelection.cursor(from + 1),
+            });
+            return true;
+          }
+          const inMath = findMathRangeAt(doc, from, to);
+          if (inMath && doc[from] === '$') {
+            view.dispatch({ selection: EditorSelection.cursor(from + 1) });
+            return true;
+          }
+          if (!inMath) {
+            view.dispatch({
+              changes: { from, to, insert: '$$' },
+              selection: EditorSelection.cursor(from + 1),
+            });
+            return true;
+          }
+        }
+
+        const mathRange = findMathRangeAt(doc, from, to);
+        if (!mathRange) return false;
+
+        // Auto-pair `{`, `(`, `[` inside math; if typing `\{`, pair with `\}`
+        if (text in MATH_OPEN_PAIRS) {
+          const close = MATH_OPEN_PAIRS[text];
+          const selected = doc.slice(from, to);
+          const isEscapedBrace =
+            text === '{' && from >= 1 && doc[from - 1] === '\\' && doc[from - 2] !== '\\';
+          const closingInsert = isEscapedBrace ? '\\}' : close;
+          view.dispatch({
+            changes: { from, to, insert: `${text}${selected}${closingInsert}` },
+            selection: EditorSelection.cursor(from + 1 + selected.length),
+          });
+          return true;
+        }
+
+        // Overtype closing bracket `}`, `)`, `]` (or escaped `\}`) if already right ahead
+        if (from === to && MATH_CLOSE_CHARS.has(text)) {
+          if (doc[from] === text) {
+            view.dispatch({ selection: EditorSelection.cursor(from + 1) });
+            return true;
+          }
+          if (text === '}' && doc[from] === '\\' && doc[from + 1] === '}') {
+            view.dispatch({ selection: EditorSelection.cursor(from + 2) });
+            return true;
+          }
+        }
+
+        return false;
+      },
+    );
+
+    const outlinerKeymap = Prec.highest(
+      keymap.of([
+        {
+          key: 'Mod-Enter',
+          run: (view) => {
+            if (view.composing) return false;
+            cbRef.current.onCycleTaskStatus();
+            return true;
+          },
+        },
+        {
+          key: 'Enter',
+          run: (view) => {
+            if (view.composing) return false;
+            // Inside display math ($$...$$), Enter inserts a newline instead of splitting the block
+            const doc = view.state.doc.toString();
+            const sel = view.state.selection.main;
+            const mathRange = findMathRangeAt(doc, sel.from, sel.to);
+            if (
+              mathRange &&
+              mathRange.displayMode &&
+              sel.from >= mathRange.innerFrom &&
+              sel.to <= mathRange.innerTo
+            ) {
+              setLatexQuery(null);
+              view.dispatch({
+                changes: { from: sel.from, to: sel.to, insert: '\n' },
+                selection: EditorSelection.cursor(sel.from + 1),
+              });
+              return true;
+            }
+            // Note: LaTeX \command autocomplete is confirmed with Tab only, never hijacking Enter
+            if (cbRef.current.hasAutocomplete) {
+              cbRef.current.onAutocompleteKey('Enter');
+              return true;
+            }
+            cbRef.current.onSplit(sel.head);
+            return true;
+          },
+        },
+        {
+          key: 'Shift-Enter',
+          run: (view) => {
+            if (view.composing) return false;
+            const head = view.state.selection.main.head;
+            view.dispatch({
+              changes: { from: head, to: view.state.selection.main.to, insert: '\n' },
+              selection: EditorSelection.cursor(head + 1),
+            });
+            return true;
+          },
+        },
+        {
+          key: 'Tab',
+          run: (view) => {
+            if (view.composing) return false;
+            const { latexQuery: lq, latexSuggestions: ls, latexIdx: li } = cbRef.current;
+            if (lq && ls.length > 0) {
+              cbRef.current.applyLatexSnippet(ls[li] ?? ls[0], lq);
+              return true;
+            }
+            if (cbRef.current.hasAutocomplete) {
+              cbRef.current.onAutocompleteKey('Tab');
+              return true;
+            }
+
+            // LaTeX Suite Tab inside math: 1) expand short snippet, 2) smart Tab-out
+            const doc = view.state.doc.toString();
+            const sel = view.state.selection.main;
+            const mathRange = findMathRangeAt(doc, sel.from, sel.to);
+            if (mathRange && sel.from === sel.to) {
+              const snippetHit = tryMatchTabSnippet(doc, sel.head, mathRange);
+              if (snippetHit) {
+                view.dispatch({
+                  changes: {
+                    from: snippetHit.from,
+                    to: snippetHit.to,
+                    insert: snippetHit.insert,
+                  },
+                  selection: EditorSelection.cursor(snippetHit.cursorOffset),
+                });
+                return true;
+              }
+              const nextPos = computeMathTabOutPosition(doc, sel.head, mathRange);
+              if (nextPos !== null && nextPos !== sel.head) {
+                view.dispatch({ selection: EditorSelection.cursor(nextPos) });
+                return true;
+              }
+            }
+
+            cbRef.current.onIndent(sel.head);
+            return true;
+          },
+        },
+        {
+          key: 'Shift-Tab',
+          run: (view) => {
+            if (view.composing) return false;
+            const doc = view.state.doc.toString();
+            const sel = view.state.selection.main;
+            const mathRange = findMathRangeAt(doc, sel.from, sel.to);
+            if (mathRange && sel.from === sel.to) {
+              const prevPos = computeMathShiftTabPosition(doc, sel.head, mathRange);
+              if (prevPos !== null && prevPos !== sel.head) {
+                view.dispatch({ selection: EditorSelection.cursor(prevPos) });
+                return true;
+              }
+            }
+            cbRef.current.onOutdent(sel.head);
+            return true;
+          },
+        },
+        {
+          key: 'Backspace',
+          run: (view) => {
+            if (view.composing) return false;
+            const sel = view.state.selection.main;
+            if (sel.from === 0 && sel.to === 0) {
+              cbRef.current.onMergeWithPrev();
+              return true;
+            }
+            // Pair-delete empty `\{|\}`, `{|}`, `(|)`, `[|]`, `$|$`
+            if (sel.from === sel.to && sel.from > 0) {
+              const doc = view.state.doc.toString();
+              const prev = doc[sel.from - 1];
+              const next = doc[sel.from];
+              if (
+                sel.from >= 2 &&
+                doc[sel.from - 2] === '\\' &&
+                prev === '{' &&
+                next === '\\' &&
+                doc[sel.from + 1] === '}' &&
+                findMathRangeAt(doc, sel.from, sel.to)
+              ) {
+                view.dispatch({
+                  changes: { from: sel.from - 2, to: sel.from + 2, insert: '' },
+                  selection: EditorSelection.cursor(sel.from - 2),
+                });
+                return true;
+              }
+              if (
+                (prev === '$' && next === '$') ||
+                (prev in MATH_OPEN_PAIRS &&
+                  MATH_OPEN_PAIRS[prev] === next &&
+                  findMathRangeAt(doc, sel.from, sel.to))
+              ) {
+                view.dispatch({
+                  changes: { from: sel.from - 1, to: sel.from + 1, insert: '' },
+                  selection: EditorSelection.cursor(sel.from - 1),
+                });
+                return true;
+              }
+            }
+            return false;
+          },
+        },
+        {
+          key: 'Alt-ArrowUp',
+          run: (view) => {
+            cbRef.current.onMoveUp(view.state.selection.main.head);
+            return true;
+          },
+        },
+        {
+          key: 'Alt-ArrowDown',
+          run: (view) => {
+            cbRef.current.onMoveDown(view.state.selection.main.head);
+            return true;
+          },
+        },
+        {
+          key: 'Ctrl-p',
+          run: (view) => {
+            if (view.composing) return false;
+            const { latexQuery: lq, latexSuggestions: ls } = cbRef.current;
+            if (lq && ls.length > 0) {
+              setLatexIdx((i) => (i - 1 + ls.length) % ls.length);
+              return true;
+            }
+            if (cbRef.current.hasAutocomplete) {
+              cbRef.current.onAutocompleteKey('ArrowUp');
+              return true;
+            }
+            return false;
+          },
+        },
+        {
+          key: 'Ctrl-n',
+          run: (view) => {
+            if (view.composing) return false;
+            const { latexQuery: lq, latexSuggestions: ls } = cbRef.current;
+            if (lq && ls.length > 0) {
+              setLatexIdx((i) => (i + 1) % ls.length);
+              return true;
+            }
+            if (cbRef.current.hasAutocomplete) {
+              cbRef.current.onAutocompleteKey('ArrowDown');
+              return true;
+            }
+            return false;
+          },
+        },
+        {
+          key: 'ArrowUp',
+          run: (view) => {
+            if (view.composing) return false;
+            const { latexQuery: lq, latexSuggestions: ls } = cbRef.current;
+            if (lq && ls.length > 0) {
+              setLatexIdx((i) => (i - 1 + ls.length) % ls.length);
+              return true;
+            }
+            if (cbRef.current.hasAutocomplete) {
+              cbRef.current.onAutocompleteKey('ArrowUp');
+              return true;
+            }
+            const head = view.state.selection.main.head;
+            const headCoords = view.coordsAtPos(head);
+            const startCoords = view.coordsAtPos(0);
+            if (
+              head === 0 ||
+              (headCoords && startCoords && Math.abs(headCoords.top - startCoords.top) < 4)
+            ) {
+              cbRef.current.onArrowUpBoundary(head);
+              return true;
+            }
+            return false;
+          },
+        },
+        {
+          key: 'ArrowDown',
+          run: (view) => {
+            if (view.composing) return false;
+            const { latexQuery: lq, latexSuggestions: ls } = cbRef.current;
+            if (lq && ls.length > 0) {
+              setLatexIdx((i) => (i + 1) % ls.length);
+              return true;
+            }
+            if (cbRef.current.hasAutocomplete) {
+              cbRef.current.onAutocompleteKey('ArrowDown');
+              return true;
+            }
+            const head = view.state.selection.main.head;
+            const endPos = view.state.doc.length;
+            const headCoords = view.coordsAtPos(head);
+            const endCoords = view.coordsAtPos(endPos);
+            if (
+              head === endPos ||
+              (headCoords && endCoords && Math.abs(headCoords.top - endCoords.top) < 4)
+            ) {
+              cbRef.current.onArrowDownBoundary(head);
+              return true;
+            }
+            return false;
+          },
+        },
+        {
+          key: 'Escape',
+          run: () => {
+            if (cbRef.current.latexQuery) {
+              setLatexQuery(null);
+              return true;
+            }
+            if (cbRef.current.hasAutocomplete) {
+              cbRef.current.onAutocompleteKey('Escape');
+              return true;
+            }
+            cbRef.current.onEscape();
+            return true;
+          },
+        },
+      ]),
+    );
+
+    const syncMathUi = (text: string, from: number, to: number) => {
+      const range = findMathRangeAt(text, Math.min(from, to), Math.max(from, to));
+      if (range && range.formula.trim()) {
+        setActiveMath((prev) =>
+          prev?.formula === range.formula && prev?.displayMode === range.displayMode
+            ? prev
+            : { formula: range.formula, displayMode: range.displayMode },
+        );
+      } else {
+        setActiveMath((prev) => (prev === null ? null : null));
+      }
+
+      if (range && from === to) {
+        const cmdQuery = detectLatexCommandQuery(text, from, range);
+        setLatexQuery(cmdQuery);
+        if (cmdQuery) setLatexIdx(0);
+      } else {
+        setLatexQuery(null);
+      }
+    };
+
+    const isYen = (ch: string | undefined) => ch === '￥' || ch === '¥';
+
+    const tryConvertYenToMath = (view: EditorView): boolean => {
+      if (view.composing) return false;
+      const text = view.state.doc.toString();
+      const sel = view.state.selection.main;
+      if (sel.from !== sel.to) return false;
+      const pos = sel.head;
+
+      // Case A: fast 3x yen `￥￥￥|` -> block math `$$|$$`
+      if (
+        pos >= 3 &&
+        isYen(text[pos - 3]) &&
+        isYen(text[pos - 2]) &&
+        isYen(text[pos - 1])
+      ) {
+        view.dispatch({
+          changes: { from: pos - 3, to: pos, insert: '$$$$' },
+          selection: EditorSelection.cursor(pos - 1),
+        });
+        return true;
+      }
+
+      // Case B: 3rd yen typed inside `$|$` -> `$￥|$` -> block math `$$|$$`
+      if (
+        pos >= 2 &&
+        text[pos - 2] === '$' &&
+        isYen(text[pos - 1]) &&
+        text[pos] === '$'
+      ) {
+        view.dispatch({
+          changes: { from: pos - 1, to: pos, insert: '$$' },
+          selection: EditorSelection.cursor(pos),
+        });
+        return true;
+      }
+
+      // Case C: 2x yen `￥￥|` -> inline math `$|$`
+      if (pos >= 2 && isYen(text[pos - 2]) && isYen(text[pos - 1])) {
+        view.dispatch({
+          changes: { from: pos - 2, to: pos, insert: '$$' },
+          selection: EditorSelection.cursor(pos - 1),
+        });
+        return true;
+      }
+
+      return false;
+    };
+
+    const updateListener = EditorView.updateListener.of((update) => {
+      // Run yen-to-math conversion as soon as IME composition is idle (even if docChanged fired during composing)
+      if (!update.view.composing) {
+        const text = update.state.doc.toString();
+        const sel = update.state.selection.main;
+        if (sel.from === sel.to) {
+          const pos = sel.head;
+          const hasYenPattern =
+            (pos >= 2 && isYen(text[pos - 2]) && isYen(text[pos - 1])) ||
+            (pos >= 2 &&
+              text[pos - 2] === '$' &&
+              isYen(text[pos - 1]) &&
+              text[pos] === '$');
+          if (hasYenPattern) {
+            queueMicrotask(() => {
+              const cur = viewRef.current;
+              if (cur) tryConvertYenToMath(cur);
+            });
+            return;
+          }
+        }
+      }
+
+      if (update.docChanged || update.selectionSet) {
+        const text = update.state.doc.toString();
+        const sel = update.state.selection.main;
+        syncMathUi(text, sel.from, sel.to);
+      }
+      if (update.docChanged) {
+        const text = update.state.doc.toString();
+        const head = update.state.selection.main.head;
+        cbRef.current.onChange(text, head);
+      } else if (update.selectionSet) {
+        const text = update.state.doc.toString();
+        const head = update.state.selection.main.head;
+        cbRef.current.onCursorActivity(text, head);
+      }
+    });
+
+    const blurHandler = EditorView.domEventHandlers({
+      compositionend: (_event, view) => {
+        setTimeout(() => {
+          const cur = viewRef.current;
+          if (cur === view) tryConvertYenToMath(cur);
+        }, 0);
+        return false;
+      },
+      blur: () => {
+        setTimeout(() => {
+          setLatexQuery(null);
+          setActiveMath(null);
+        }, 150);
+        cbRef.current.onBlur?.();
+        return false;
+      },
+    });
+
+    const initialPos = Math.max(
+      0,
+      Math.min(cursorOffset ?? value.length, value.length),
+    );
+    lastAppliedSeqRef.current = cursorSeq;
+
+    const state = EditorState.create({
+      doc: value,
+      selection: EditorSelection.cursor(initialPos),
+      extensions: [
+        inwardTheme,
+        EditorView.lineWrapping,
+        cmPlaceholder(placeholder),
+        livePreviewPlugin,
+        mathInputHandler,
+        outlinerKeymap,
+        updateListener,
+        blurHandler,
+      ],
+    });
+
+    const view = new EditorView({ state, parent });
+    viewRef.current = view;
+
+    syncMathUi(value, initialPos, initialPos);
+
+    view.contentDOM.focus({ preventScroll: true });
+
+    if (editorHandleRef) {
+      editorHandleRef.current = {
+        applyReplacement: (from, to, insert, nextCursor) => {
+          const curView = viewRef.current;
+          if (!curView) return;
+          curView.dispatch({
+            changes: { from, to, insert },
+            selection: EditorSelection.cursor(nextCursor),
+          });
+          curView.contentDOM.focus({ preventScroll: true });
+        },
+        focus: () => {
+          viewRef.current?.contentDOM.focus({ preventScroll: true });
+        },
+      };
+    }
+
+    return () => {
+      if (editorHandleRef) editorHandleRef.current = null;
+      view.destroy();
+      viewRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Sync external document updates
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    const currentText = view.state.doc.toString();
+    if (currentText !== value) {
+      const oldHead = view.state.selection.main.head;
+      const delta = value.length - currentText.length;
+      const isPrefixChange =
+        (delta > 0 && value.endsWith(currentText)) ||
+        (delta < 0 && currentText.endsWith(value));
+      const nextHead = isPrefixChange
+        ? Math.max(0, Math.min(oldHead + delta, value.length))
+        : Math.min(oldHead, value.length);
+      view.dispatch({
+        changes: { from: 0, to: currentText.length, insert: value },
+        selection: EditorSelection.cursor(nextHead),
+      });
+    }
+  }, [value]);
+
+  // Apply explicit cursor placement requests
+  useLayoutEffect(() => {
+    const view = viewRef.current;
+    if (!view || cursorSeq === undefined || cursorSeq === lastAppliedSeqRef.current) {
+      return;
+    }
+    lastAppliedSeqRef.current = cursorSeq;
+    const pos = Math.max(
+      0,
+      Math.min(cursorOffset ?? view.state.doc.length, view.state.doc.length),
+    );
+    view.dispatch({ selection: EditorSelection.cursor(pos) });
+    if (document.activeElement !== view.contentDOM) {
+      view.contentDOM.focus({ preventScroll: true });
+    }
+  }, [cursorSeq, cursorOffset]);
+
+  const showLatexMenu = Boolean(latexQuery && latexSuggestions.length > 0);
+
+  return (
+    <div className="relative w-full">
+      <div ref={containerRef} className="w-full" />
+
+      {/* Floating paper-integrated KaTeX live preview always anchored cleanly above the line (0px shift, never collides with \ menu or mobile keyboard) */}
+      {activeMath && (
+        <div className="pointer-events-none absolute bottom-full left-0 z-30 mb-1.5 max-w-full overflow-x-auto rounded-lg border border-stone-200/75 bg-[#fbfaf8]/95 px-3 py-1.5 backdrop-blur-md shadow-[0_6px_20px_rgba(28,25,23,0.07)]">
+          <div className="flex items-center gap-2">
+            <span className="h-3.5 w-0.5 shrink-0 rounded-full bg-amber-500/70" />
+            <div
+              className={
+                activeMath.displayMode
+                  ? 'inward-math-block !m-0 !p-0'
+                  : 'inward-math-inline !m-0'
+              }
+              dangerouslySetInnerHTML={{
+                __html: renderMathToHtml(activeMath.formula, activeMath.displayMode),
+              }}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* LaTeX \ Command Autocomplete Popup */}
+      {showLatexMenu && (
+        <div
+          data-block-interactive="true"
+          className="absolute left-0 top-full z-40 mt-1.5 w-64 rounded-lg border border-stone-200/90 bg-[#fbfaf8]/98 p-1 shadow-lg backdrop-blur-md"
+        >
+          {latexSuggestions.map((item, idx) => (
+            <button
+              key={item.trigger}
+              type="button"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                applyLatexSnippet(item);
+              }}
+              className={`flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-xs transition-colors ${
+                idx === latexIdx
+                  ? 'bg-stone-200/75 text-stone-950'
+                  : 'text-stone-700 hover:bg-stone-100'
+              }`}
+            >
+              <span className="font-mono text-[12px] font-medium text-amber-800">
+                {item.trigger}
+              </span>
+              <span className="truncate text-[11px] text-stone-400">
+                {item.label}
+              </span>
+              <span
+                className="ml-auto shrink-0 text-[12px] text-stone-700"
+                dangerouslySetInnerHTML={{
+                  __html: renderMathToHtml(item.preview, false),
+                }}
+              />
+            </button>
+          ))}
+          <div className="mt-0.5 border-t border-stone-200/60 px-2 pt-1 text-[10px] text-stone-400">
+            Tab 补全 · 公式内按 Tab 跳出括号
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
