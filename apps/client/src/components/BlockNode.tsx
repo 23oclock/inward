@@ -1093,9 +1093,9 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
         : '-left-[8px]'
       : '-left-[15px]';
     const threadElbowWidthClass = isMobile ? 'w-[21px]' : 'w-[22px]';
-    const threadElbowHeightPx = (isMobile ? 21 : 17) + headingExtraOffset;
+    const threadElbowHeightPx = 17 + headingExtraOffset;
     const parentStemLeftClass = isMobile ? 'left-[13px]' : 'left-[9px]';
-    const parentStemTopPx = (isMobile ? 20 : 16) + headingExtraOffset;
+    const parentStemTopPx = 16 + headingExtraOffset;
     const chevronTopPx = 6 + headingExtraOffset;
     const bulletMarginTopPx = 4 + headingExtraOffset;
 
@@ -1137,7 +1137,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                   : isMobile && isSelected && !isEditing
                     ? 'bg-stone-100/80'
                     : 'hover:bg-stone-100/50'
-          } ${isMobile ? 'py-1.5 px-1' : 'py-0.5 pr-1'}`}
+          } ${isMobile ? 'py-0.5 px-1' : 'py-0.5 pr-1'}`}
           style={
             swipeDelta !== 0
               ? { transform: `translateX(${swipeDelta * 0.45}px)`, transition: 'none' }
@@ -1151,6 +1151,20 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
           onTouchEnd={handleTouchEnd}
           onTouchCancel={handleTouchEnd}
         >
+          {/* Base vertical guide stem connecting parent bullet seamlessly to children with subtle breathing room */}
+          {!isZoomRoot &&
+            hasChildren &&
+            !block.collapsed &&
+            activeChildIdx === -1 &&
+            (!isMobile || depth < MOBILE_MAX_INDENT_DEPTH - 1) && (
+              <div
+                style={{ top: `${23 + headingExtraOffset}px` }}
+                className={`pointer-events-none absolute ${
+                  isMobile ? 'left-[13.5px]' : 'left-[9.5px]'
+                } bottom-0 z-10 w-px bg-stone-200/90`}
+              />
+            )}
+
           {/* Active parent vertical stem: connects bullet center to children regardless of wrapped line count */}
           {activeChildIdx !== -1 && (
             <div
@@ -1213,9 +1227,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                 }}
                 title={
                   isMobile
-                    ? hasChildren
-                      ? '点击折叠/展开子节点'
-                      : '点击选中此块'
+                    ? '点击选中此块'
                     : '点击聚焦 (Zoom) · Ctrl/Shift+点击多选 · Alt+点击右侧打开 · 右键菜单 · 拖拽排序'
                 }
                 onClick={(e) => {
@@ -1224,7 +1236,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                     return;
                   }
                   if (isMobile) {
-                    if (hasChildren) {
+                    if (hasChildren || Boolean(block.viewConfig)) {
                       toggleCollapseBlock(blockId);
                     } else {
                       selectBlock(blockId);
@@ -1247,14 +1259,16 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                 <span
                   className={`block rounded-full transition-all ${
                     block.collapsed && hasChildren
-                      ? 'h-2 w-2 bg-amber-600 ring-3 ring-amber-200'
+                      ? isMobile
+                        ? 'h-1.5 w-1.5 bg-amber-600'
+                        : 'h-2 w-2 bg-amber-600 ring-3 ring-amber-200'
                       : isSelected || isBlockSelected
-                        ? 'h-2 w-2 bg-amber-600 ring-2 ring-amber-200/90'
+                        ? isMobile
+                          ? 'h-1.5 w-1.5 bg-amber-600'
+                          : 'h-2 w-2 bg-amber-600 ring-2 ring-amber-200/90'
                         : isAncestorOfActive
                           ? 'h-1.5 w-1.5 bg-amber-600'
-                          : isMobile && hasChildren
-                            ? 'h-2 w-2 bg-stone-500 ring-2 ring-stone-200'
-                            : 'h-1.5 w-1.5 bg-stone-400 group-hover:bg-amber-600'
+                          : 'h-1.5 w-1.5 bg-stone-400 group-hover:bg-amber-600'
                   }`}
                 />
               </button>
@@ -2069,14 +2083,51 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                 return mainNodeBody;
               }
 
+              const showMobileTagBar =
+                isMobile &&
+                (isMobileComposerTarget || isSelected) &&
+                liftedTags.length > 0;
+
               return (
                 <div
                   onClick={isEditing ? undefined : handlePreviewClick}
-                  className={`relative flex items-start justify-between gap-3 ${
-                    isEditing ? '' : 'cursor-text'
-                  }`}
+                  className={`relative ${
+                    isMobile
+                      ? 'flex flex-col'
+                      : 'flex items-start justify-between gap-3'
+                  } ${isEditing ? '' : 'cursor-text'}`}
                 >
                   {mainNodeBody}
+                  {showMobileTagBar && (
+                    <div
+                      data-block-interactive="true"
+                      onClick={(e) => e.stopPropagation()}
+                      className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5"
+                    >
+                      {liftedTags.map((tag) => {
+                        const isAutoTask = hasAutoTaskTag && tag === '任务';
+                        return (
+                          <button
+                            key={tag}
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (isAutoTask) {
+                                openPageById(DEFAULT_TASKS_VIEW_ID);
+                              } else {
+                                openPageByTitle(tag);
+                              }
+                            }}
+                            className="inline-flex items-center text-[11.5px] leading-4 text-amber-800/75 active:text-amber-950"
+                          >
+                            <span className="opacity-55">#</span>
+                            <span>{tag}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {!isMobile && (
                   <div
                     onMouseDown={(e) => {
                       if (isEditing && (e.target as HTMLElement)?.tagName !== 'INPUT') {
@@ -2089,7 +2140,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                     } ${
                       blockTagOpen || tagOverflowOpen ? 'z-30' : ''
                     } ${
-                      isMobile || blockTagOpen || tagOverflowOpen || blockPropsOpen
+                      blockTagOpen || tagOverflowOpen || blockPropsOpen
                         ? 'opacity-100'
                         : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
                     } flex shrink-0 flex-nowrap items-center justify-end gap-1 pt-[3px] transition-opacity duration-150`}
@@ -2302,6 +2353,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                         </div>
                       ))}
                   </div>
+                  )}
                 </div>
               );
             })()}
@@ -2385,6 +2437,32 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
               </div>
             )}
           </div>
+
+          {/* Mobile: consistent right-edge gutter so parent content never reflows when gaining/losing children */}
+          {isMobile && !isZoomRoot && (
+            hasChildren || Boolean(block.viewConfig) ? (
+              <button
+                type="button"
+                aria-label={block.collapsed ? '展开子节点' : '折叠子节点'}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  toggleCollapseBlock(blockId);
+                }}
+                style={{ marginTop: `${Math.max(0, bulletMarginTopPx - 1)}px` }}
+                className={`ml-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded transition-colors active:bg-stone-200/70 ${
+                  block.collapsed ? 'text-amber-700/75' : 'text-stone-300/80'
+                }`}
+              >
+                {block.collapsed ? (
+                  <ChevronRight size={12} strokeWidth={1.75} />
+                ) : (
+                  <ChevronDown size={12} strokeWidth={1.6} />
+                )}
+              </button>
+            ) : (
+              <span className="ml-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
+            )
+          )}
         </div>
 
         {dropPos === 'after' && (
@@ -2398,7 +2476,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
               isMobile
                 ? depth < MOBILE_MAX_INDENT_DEPTH - 1
                   ? 'ml-[13.5px] border-l border-stone-200/90 pl-1.5'
-                  : 'ml-0.5 border-l-2 border-amber-400/50 pl-1.5'
+                  : 'ml-0.5 border-l border-stone-200/90 pl-1.5'
                 : 'ml-[9.5px] border-l border-stone-200/90 pl-[13.5px]'
             }
           >

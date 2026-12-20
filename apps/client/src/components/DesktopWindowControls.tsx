@@ -59,7 +59,6 @@ export const DesktopWindowControls: React.FC = () => {
       data-no-marquee="true"
       className="fixed top-0 right-0 z-50 flex h-12 items-center gap-0.5 pr-2 pl-1 select-none"
     >
-      <span className="mr-1 h-4 w-px bg-stone-200/90" aria-hidden="true" />
       <button
         type="button"
         title="最小化"

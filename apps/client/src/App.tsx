@@ -35,6 +35,37 @@ import {
 } from './utils/blockClipboard';
 import { saveImageAsset } from './utils/assetStore';
 
+const UI_ZOOM_STORAGE_KEY = 'inward_ui_zoom_v1';
+const MIN_UI_ZOOM = 0.8;
+const MAX_UI_ZOOM = 1.5;
+
+function loadUiZoom(): number {
+  try {
+    const raw = Number(localStorage.getItem(UI_ZOOM_STORAGE_KEY));
+    if (Number.isFinite(raw) && raw >= MIN_UI_ZOOM && raw <= MAX_UI_ZOOM) {
+      return Math.round(raw * 100) / 100;
+    }
+  } catch {
+    // ignore
+  }
+  return 1;
+}
+
+function applyUiZoom(zoom: number): number {
+  const clamped = Math.max(
+    MIN_UI_ZOOM,
+    Math.min(MAX_UI_ZOOM, Math.round(zoom * 10) / 10),
+  );
+  (document.documentElement.style as CSSStyleDeclaration & { zoom?: string }).zoom =
+    clamped === 1 ? '' : String(clamped);
+  try {
+    localStorage.setItem(UI_ZOOM_STORAGE_KEY, String(clamped));
+  } catch {
+    // ignore
+  }
+  return clamped;
+}
+
 export const App: React.FC = () => {
   const init = useInwardStore((s) => s.init);
   const ready = useInwardStore((s) => s.ready);
@@ -116,6 +147,11 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     void init();
+    // Restore saved desktop UI zoom scale on startup
+    if (window.innerWidth >= 768) {
+      const savedZoom = loadUiZoom();
+      if (savedZoom !== 1) applyUiZoom(savedZoom);
+    }
   }, [init]);
 
   // Background auto-sync on window focus, online reconnect, and periodic 30s poll
@@ -227,6 +263,29 @@ export const App: React.FC = () => {
 
       const mod = e.ctrlKey || e.metaKey;
       if (!mod) return;
+
+      // Desktop font/UI zoom shortcuts: Ctrl + / Ctrl - / Ctrl 0
+      if (window.innerWidth >= 768 && !e.altKey) {
+        if (e.key === '=' || e.key === '+' || e.code === 'NumpadAdd') {
+          e.preventDefault();
+          const next = applyUiZoom(loadUiZoom() + 0.1);
+          state.showToast(`界面缩放 ${Math.round(next * 100)}%`);
+          return;
+        }
+        if (e.key === '-' || e.key === '_' || e.code === 'NumpadSubtract') {
+          e.preventDefault();
+          const next = applyUiZoom(loadUiZoom() - 0.1);
+          state.showToast(`界面缩放 ${Math.round(next * 100)}%`);
+          return;
+        }
+        if (e.key === '0' || e.code === 'Numpad0') {
+          e.preventDefault();
+          applyUiZoom(1);
+          state.showToast('界面缩放已还原 100%');
+          return;
+        }
+      }
+
       const key = e.key.toLowerCase();
       const inPlainInput =
         document.activeElement?.tagName === 'TEXTAREA' ||

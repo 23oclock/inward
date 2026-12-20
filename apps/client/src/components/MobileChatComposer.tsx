@@ -5,6 +5,8 @@ import {
   Calendar,
   Check,
   CheckSquare,
+  ChevronDown,
+  ChevronRight,
   CornerDownRight,
   Hash,
   ImagePlus,
@@ -53,6 +55,7 @@ export const MobileChatComposer: React.FC = () => {
   const removeTagFromNode = useInwardStore((s) => s.removeTagFromNode);
   const cycleTaskStatus = useInwardStore((s) => s.cycleTaskStatus);
   const removeBlock = useInwardStore((s) => s.removeBlock);
+  const toggleCollapseBlock = useInwardStore((s) => s.toggleCollapseBlock);
   const zoomToBlock = useInwardStore((s) => s.zoomToBlock);
   const undo = useInwardStore((s) => s.undo);
   const createChildUnderParentWithFields = useInwardStore(
@@ -849,100 +852,128 @@ export const MobileChatComposer: React.FC = () => {
         </div>
       )}
 
-      {/* Selected node slim floating Action + Reply bar */}
-      {mode.kind === 'reply' && replyParentNode && (
-        <div className="pointer-events-auto mx-3 mb-2 flex items-center justify-between gap-2 rounded-xl border border-stone-200/75 bg-[#fbfaf8]/95 px-3 py-1.5 text-xs shadow-[0_2px_10px_rgba(28,25,23,0.06)] backdrop-blur-sm">
-          <div className="flex min-w-0 items-center gap-1.5 text-stone-600">
-            <CornerDownRight size={13} className="shrink-0 text-amber-700" />
-            <span className="truncate">
-              {replyParentNode.content
-                .trim()
-                .replace(/^(?:TODO|DOING|WAITING|SOMEDAY|DONE|CANCELED)\s+/, '') || '当前节点'}
-            </span>
-          </div>
-          <div className="flex shrink-0 items-center gap-0.5">
-            <button
-              type="button"
-              title="编辑节点"
-              aria-label="编辑节点"
-              onClick={() => {
-                flushSync(() => {
-                  setMobileComposerMode({ kind: 'edit', nodeId: replyParentNode.id });
-                });
-                const el = editorRef.current;
-                if (el) {
-                  el.focus({ preventScroll: true });
-                  el.selectionStart = el.value.length;
-                  el.selectionEnd = el.value.length;
-                }
-              }}
-              className="inline-flex items-center gap-1 rounded-md bg-amber-100/80 px-2 py-1 text-[11.5px] font-medium text-amber-900 active:bg-amber-200/80"
-            >
-              <Pencil size={12} />
-              <span>编辑</span>
-            </button>
-            <button
-              type="button"
-              title="状态与排期"
-              aria-label="状态与排期"
-              data-task-meta-trigger="true"
-              onClick={() => setMetaOpen((v) => !v)}
-              className={`rounded-md p-1.5 active:bg-stone-200/70 ${
-                metaOpen ? 'bg-amber-100 text-amber-800' : 'text-stone-500'
-              }`}
-            >
-              <Calendar size={14} />
-            </button>
-            <button
-              type="button"
-              title="聚焦此节点"
-              aria-label="聚焦此节点"
-              onClick={() => {
-                const targetId = replyParentNode.id;
-                cancelReplyMode();
-                zoomToBlock(targetId);
-              }}
-              className="rounded-md p-1.5 text-stone-500 active:bg-stone-200/70"
-            >
-              <Maximize2 size={14} />
-            </button>
-            <button
-              type="button"
-              title="删除节点"
-              aria-label="删除节点"
-              onClick={() => {
-                const targetId = replyParentNode.id;
-                cancelReplyMode();
-                removeBlock(targetId);
-              }}
-              className="rounded-md p-1.5 text-rose-500 active:bg-rose-50"
-            >
-              <Trash2 size={14} />
-            </button>
-            <button
-              type="button"
-              aria-label="取消选中"
-              onClick={cancelReplyMode}
-              className="rounded-md p-1.5 text-stone-400 active:bg-stone-200/70"
-            >
-              <X size={15} />
-            </button>
-          </div>
-        </div>
-      )}
+      {/* Unified seamless bottom dock: integrates selected-node actions + composer bar into one warm-paper card */}
+      <div className="pointer-events-auto px-3 pb-2.5 pt-1">
+        {mode.kind === 'reply' && replyParentNode ? (
+          <div className="overflow-hidden rounded-2xl border border-stone-200/65 bg-[#f8f6f2]/95 shadow-[0_2px_10px_rgba(28,25,23,0.04)] backdrop-blur-sm">
+            {/* Integrated selected-node action header */}
+            <div className="flex items-center justify-between gap-1.5 px-3 py-1.5 text-xs">
+              <div className="flex min-w-0 items-center gap-1.5 text-stone-500">
+                <CornerDownRight size={12} className="shrink-0 text-amber-700/80" />
+                <span className="truncate text-[12px]">
+                  {replyParentNode.content
+                    .trim()
+                    .replace(/^(?:TODO|DOING|WAITING|SOMEDAY|DONE|CANCELED)\s+/, '') || '当前节点'}
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-0.5">
+                {(replyParentNode.children.length > 0 || Boolean(replyParentNode.viewConfig)) && (
+                  <button
+                    type="button"
+                    title={replyParentNode.collapsed ? '展开子节点' : '折叠子节点'}
+                    aria-label={replyParentNode.collapsed ? '展开子节点' : '折叠子节点'}
+                    onClick={() => toggleCollapseBlock(replyParentNode.id)}
+                    className={`rounded-md p-1.5 active:bg-stone-200/70 ${
+                      replyParentNode.collapsed ? 'text-amber-700' : 'text-stone-500'
+                    }`}
+                  >
+                    {replyParentNode.collapsed ? (
+                      <ChevronRight size={14} />
+                    ) : (
+                      <ChevronDown size={14} />
+                    )}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  title="编辑节点"
+                  aria-label="编辑节点"
+                  onClick={() => {
+                    flushSync(() => {
+                      setMobileComposerMode({ kind: 'edit', nodeId: replyParentNode.id });
+                    });
+                    const el = editorRef.current;
+                    if (el) {
+                      el.focus({ preventScroll: true });
+                      el.selectionStart = el.value.length;
+                      el.selectionEnd = el.value.length;
+                    }
+                  }}
+                  className="rounded-md p-1.5 text-amber-800 active:bg-amber-100/80"
+                >
+                  <Pencil size={13.5} />
+                </button>
+                <button
+                  type="button"
+                  title="状态与排期"
+                  aria-label="状态与排期"
+                  data-task-meta-trigger="true"
+                  onClick={() => setMetaOpen((v) => !v)}
+                  className={`rounded-md p-1.5 active:bg-stone-200/70 ${
+                    metaOpen ? 'bg-amber-100/80 text-amber-800' : 'text-stone-500'
+                  }`}
+                >
+                  <Calendar size={13.5} />
+                </button>
+                <button
+                  type="button"
+                  title="聚焦此节点"
+                  aria-label="聚焦此节点"
+                  onClick={() => {
+                    const targetId = replyParentNode.id;
+                    cancelReplyMode();
+                    zoomToBlock(targetId);
+                  }}
+                  className="rounded-md p-1.5 text-stone-500 active:bg-stone-200/70"
+                >
+                  <Maximize2 size={13.5} />
+                </button>
+                <button
+                  type="button"
+                  title="删除节点"
+                  aria-label="删除节点"
+                  onClick={() => {
+                    const targetId = replyParentNode.id;
+                    cancelReplyMode();
+                    removeBlock(targetId);
+                  }}
+                  className="rounded-md p-1.5 text-rose-500/90 active:bg-rose-50"
+                >
+                  <Trash2 size={13.5} />
+                </button>
+                <button
+                  type="button"
+                  aria-label="取消选中"
+                  onClick={cancelReplyMode}
+                  className="rounded-md p-1.5 text-stone-400 active:bg-stone-200/70"
+                >
+                  <X size={14} />
+                </button>
+              </div>
+            </div>
 
-      {/* Slim, ultra-light warm-paper floating trigger bar */}
-      <div className="pointer-events-auto px-3.5 pb-2.5 pt-1">
-        <button
-          type="button"
-          aria-label={mode.kind === 'reply' && replyParentNode ? '添加子节点' : '新建节点'}
-          onClick={openComposeCard}
-          className="flex h-9 w-full items-center rounded-full border border-stone-200/55 bg-[#f8f6f2]/85 px-4 text-left text-[13.5px] text-stone-400 shadow-[0_1px_6px_rgba(28,25,23,0.03)] backdrop-blur-sm transition-colors active:bg-stone-200/45"
-        >
-          <span className="truncate">
-            {mode.kind === 'reply' && replyParentNode ? '添加子节点...' : ''}
-          </span>
-        </button>
+            <div className="mx-3 h-px bg-stone-200/55" />
+
+            {/* Seamlessly integrated reply trigger */}
+            <button
+              type="button"
+              aria-label="添加子节点"
+              onClick={openComposeCard}
+              className="flex h-9 w-full items-center px-3.5 text-left text-[13px] text-stone-400 transition-colors active:bg-stone-200/40"
+            >
+              <span className="truncate">添加子节点...</span>
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            aria-label="新建节点"
+            onClick={openComposeCard}
+            className="flex h-9 w-full items-center rounded-full border border-stone-200/55 bg-[#f8f6f2]/85 px-4 text-left text-[13.5px] text-stone-400 shadow-[0_1px_6px_rgba(28,25,23,0.03)] backdrop-blur-sm transition-colors active:bg-stone-200/45"
+          >
+            <span className="truncate" />
+          </button>
+        )}
       </div>
     </div>
   );
