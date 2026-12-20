@@ -9,7 +9,6 @@ import {
   Hash,
   Maximize2,
   Pencil,
-  Plus,
   Sigma,
   SquareDashedBottom,
   Trash2,
@@ -816,15 +815,17 @@ export const MobileChatComposer: React.FC<MobileChatComposerProps> = ({
         </div>
       )}
 
-      {/* Delicate centered floating circular capture button */}
-      <div className="pointer-events-none flex justify-center pb-3.5 pt-1">
+      {/* Slim, ultra-light warm-paper floating trigger bar */}
+      <div className="pointer-events-auto px-3.5 pb-2.5 pt-1">
         <button
           type="button"
           aria-label={mode.kind === 'reply' && replyParentNode ? '添加子节点' : '新建节点'}
           onClick={openComposeCard}
-          className="pointer-events-auto flex h-11 w-11 items-center justify-center rounded-full border border-stone-200/65 bg-[#faf8f4]/95 text-stone-400 shadow-[0_2px_10px_rgba(28,25,23,0.05)] backdrop-blur-sm transition-transform active:scale-95 active:bg-stone-100/90"
+          className="flex h-9 w-full items-center rounded-full border border-stone-200/55 bg-[#f8f6f2]/85 px-4 text-left text-[13.5px] text-stone-400 shadow-[0_1px_6px_rgba(28,25,23,0.03)] backdrop-blur-sm transition-colors active:bg-stone-200/45"
         >
-          <Plus size={19} strokeWidth={1.6} />
+          <span className="truncate">
+            {mode.kind === 'reply' && replyParentNode ? '添加子节点...' : ''}
+          </span>
         </button>
       </div>
     </div>

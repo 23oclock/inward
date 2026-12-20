@@ -1034,7 +1034,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
               : isBlockSelected
                 ? ''
                 : isMobileComposerTarget
-                  ? 'bg-amber-50/80 ring-1 ring-amber-200/80'
+                  ? 'bg-stone-200/45'
                   : isMobile && isSelected && !isEditing
                     ? 'bg-stone-100/80'
                     : 'hover:bg-stone-100/50'
