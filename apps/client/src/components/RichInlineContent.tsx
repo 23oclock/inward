@@ -1,4 +1,5 @@
 import React, { useMemo } from 'react';
+import { Image as ImageIcon } from 'lucide-react';
 import {
   type InwardDB,
   parseHeadingPrefix,
@@ -7,6 +8,7 @@ import {
 } from '@inward/core';
 import { useInwardStore } from '../store/useInwardStore';
 import { renderMathToHtml } from '../utils/katexRender';
+import { InwardImage } from './InwardImage';
 
 interface RichInlineContentProps {
   content: string;
@@ -41,6 +43,8 @@ export function renderPlainInlineToHtml(text: string): string {
   const innerHtml = tokens
     .map((tok) => {
       switch (tok.type) {
+        case 'image':
+          return `<span class="inward-image-chip">[${escapeHtml(tok.alt || '图片')}]</span>`;
         case 'tag':
           return `<span class="inward-tag">#${escapeHtml(tok.tag)}</span>`;
         case 'bold':
@@ -78,6 +82,8 @@ export function renderRichInlineToHtml(
   const innerHtml = tokens
     .map((tok) => {
       switch (tok.type) {
+        case 'image':
+          return `<span class="inward-image-chip">[${escapeHtml(tok.alt || '图片')}]</span>`;
         case 'page-link': {
           const label = tok.alias || tok.title;
           const rendered = HAS_INLINE_SYNTAX.test(label)
@@ -159,6 +165,27 @@ export const RichInlineContent: React.FC<RichInlineContentProps> = React.memo(
       <span className={wrapperClass || undefined}>
         {tokens.map((tok, idx) => {
           switch (tok.type) {
+            case 'image':
+              if (inlineOnly) {
+                return (
+                  <span
+                    key={idx}
+                    className="inward-image-chip inline-flex items-center gap-0.5 align-baseline text-stone-500"
+                    title={tok.alt || tok.src}
+                  >
+                    <ImageIcon size={12} className="inline shrink-0 translate-y-[1px] text-stone-400" />
+                    <span>{tok.alt || '图片'}</span>
+                  </span>
+                );
+              }
+              return (
+                <InwardImage
+                  key={idx}
+                  src={tok.src}
+                  alt={tok.alt}
+                  width={tok.width}
+                />
+              );
             case 'page-link': {
               const label = tok.alias || tok.title;
               return (

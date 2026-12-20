@@ -2,12 +2,11 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Cloud,
   Download,
-  Monitor,
+  ImageOff,
   MoreHorizontal,
   MoveHorizontal,
   Redo2,
   RotateCcw,
-  Smartphone,
   Table2,
   Trash2,
   Undo2,
@@ -15,19 +14,17 @@ import {
 import { getTrashItems, isJournalNode } from '@inward/core';
 import { useInwardStore } from '../store/useInwardStore';
 import { confirmAndDeletePage, isPageDeletable } from '../utils/confirmDeletePage';
+import { formatAssetBytes } from '../utils/assetStore';
+import { cleanupUnusedAssets, findUnusedLocalAssets } from '../utils/syncClient';
 
 interface SettingsMenuProps {
   isMobile: boolean;
-  canSwitchDevice: boolean;
 }
 
 /**
  * Collects all low-frequency actions so the main UI stays clean.
  */
-export const SettingsMenu: React.FC<SettingsMenuProps> = ({
-  isMobile,
-  canSwitchDevice,
-}) => {
+export const SettingsMenu: React.FC<SettingsMenuProps> = ({ isMobile }) => {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
 
@@ -42,11 +39,12 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({
   const setExportOpen = useInwardStore((s) => s.setExportOpen);
   const setTrashOpen = useInwardStore((s) => s.setTrashOpen);
   const setSyncOpen = useInwardStore((s) => s.setSyncOpen);
-  const syncProvider = useInwardStore((s) => s.syncConfig.provider);
+  const syncConfig = useInwardStore((s) => s.syncConfig);
+  const syncProvider = syncConfig.provider;
+  const showToast = useInwardStore((s) => s.showToast);
   const removeBlock = useInwardStore((s) => s.removeBlock);
   const toggleFullWidthNode = useInwardStore((s) => s.toggleFullWidthNode);
   const toggleViewModeForNode = useInwardStore((s) => s.toggleViewModeForNode);
-  const setDeviceOverride = useInwardStore((s) => s.setDeviceOverride);
   const resetDemoData = useInwardStore((s) => s.resetDemoData);
 
   const trashCount = useMemo(() => (open ? getTrashItems(db).totalCount : 0), [db, open]);
@@ -86,6 +84,29 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({
   const run = (fn: () => void) => () => {
     fn();
     setOpen(false);
+  };
+
+  const handleCleanupUnusedImages = async () => {
+    setOpen(false);
+    const { unused, totalBytes } = await findUnusedLocalAssets(db);
+    if (unused.length === 0) {
+      showToast('没有未使用的图片，无需清理');
+      return;
+    }
+    const remoteNote =
+      syncProvider !== 'none' ? '及远端同步目录 assets/' : '';
+    const confirmed = window.confirm(
+      `发现 ${unused.length} 张未被任何笔记（含回收站）引用的图片，共 ${formatAssetBytes(totalBytes)}。\n\n是否从本地${remoteNote}中彻底删除以释放空间？`,
+    );
+    if (!confirmed) return;
+
+    showToast('正在清理未使用图片...');
+    const res = await cleanupUnusedAssets(db, syncConfig);
+    const remoteSuffix =
+      res.deletedRemote > 0 ? `（含远端 ${res.deletedRemote} 张）` : '';
+    showToast(
+      `已清理 ${res.deletedLocal} 张未使用图片${remoteSuffix}，释放 ${formatAssetBytes(res.freedBytes)}`,
+    );
   };
 
   const itemClass =
@@ -142,6 +163,15 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({
             )}
           </button>
 
+          <button
+            type="button"
+            onClick={() => void handleCleanupUnusedImages()}
+            className={itemClass}
+          >
+            <ImageOff size={15} className="text-stone-400" />
+            <span>清理未使用图片</span>
+          </button>
+
           {canToggleViewTable && activeCanvasNode && (
             <button
               type="button"
@@ -186,21 +216,6 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({
             </button>
           )}
 
-          {canSwitchDevice && (
-            <button
-              type="button"
-              onClick={run(() => setDeviceOverride(isMobile ? 'desktop' : 'mobile'))}
-              className={itemClass}
-            >
-              {isMobile ? (
-                <Monitor size={15} className="text-stone-400" />
-              ) : (
-                <Smartphone size={15} className="text-stone-400" />
-              )}
-              <span>{isMobile ? '切换到电脑视图' : '预览手机视图'}</span>
-            </button>
-          )}
-
           {(canDeleteZoomedBlock || canDeleteCurrentPage) && (
             <>
               <div className="my-1 h-px bg-stone-100" />
@@ -229,20 +244,23 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({
             </>
           )}
 
-          <div className="my-1 h-px bg-stone-100" />
-
-          <button
-            type="button"
-            onClick={run(() => {
-              if (window.confirm('重置后当前所有笔记将被示例数据替换，确定吗？')) {
-                resetDemoData();
-              }
-            })}
-            className={`${itemClass} text-rose-600`}
-          >
-            <RotateCcw size={15} className="text-rose-400" />
-            <span>重置示例笔记</span>
-          </button>
+          {import.meta.env.DEV && (
+            <>
+              <div className="my-1 h-px bg-stone-100" />
+              <button
+                type="button"
+                onClick={run(() => {
+                  if (window.confirm('重置后当前所有笔记将被示例数据替换，确定吗？')) {
+                    resetDemoData();
+                  }
+                })}
+                className={`${itemClass} text-rose-600`}
+              >
+                <RotateCcw size={15} className="text-rose-400" />
+                <span>重置示例笔记</span>
+              </button>
+            </>
+          )}
         </div>
       )}
     </div>

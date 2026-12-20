@@ -33,6 +33,7 @@ import {
   isSyntheticClipboardCopy,
   readBlocksFromClipboardData,
 } from './utils/blockClipboard';
+import { saveImageAsset } from './utils/assetStore';
 
 export const App: React.FC = () => {
   const init = useInwardStore((s) => s.init);
@@ -41,7 +42,6 @@ export const App: React.FC = () => {
   const viewMode = useInwardStore((s) => s.viewMode);
   const activePageId = useInwardStore((s) => s.activePageId);
   const zoomedBlockId = useInwardStore((s) => s.zoomedBlockId);
-  const deviceOverride = useInwardStore((s) => s.deviceOverride);
   const openJournals = useInwardStore((s) => s.openJournals);
   const toggleFavoriteNode = useInwardStore((s) => s.toggleFavoriteNode);
   const openPageById = useInwardStore((s) => s.openPageById);
@@ -309,6 +309,57 @@ export const App: React.FC = () => {
       if (hasOpenModal(state) || isEditableElement(document.activeElement)) {
         return;
       }
+
+      // 1. Support pasting clipboard images anywhere (into selected block or current page/today)
+      const clipImages: File[] = [];
+      if (e.clipboardData?.items) {
+        for (const item of Array.from(e.clipboardData.items)) {
+          if (item.kind === 'file' && item.type.startsWith('image/')) {
+            const f = item.getAsFile();
+            if (f) clipImages.push(f);
+          }
+        }
+      }
+      if (clipImages.length === 0 && e.clipboardData?.files) {
+        for (const f of Array.from(e.clipboardData.files)) {
+          if (f.type.startsWith('image/')) clipImages.push(f);
+        }
+      }
+      if (clipImages.length > 0) {
+        e.preventDefault();
+        void (async () => {
+          const markdowns: string[] = [];
+          for (const file of clipImages) {
+            try {
+              const saved = await saveImageAsset(file, file.name);
+              markdowns.push(saved.markdown);
+            } catch (err) {
+              state.showToast(err instanceof Error ? err.message : '图片粘贴失败');
+            }
+          }
+          if (markdowns.length === 0) return;
+          const insertText = markdowns.join(' ');
+          const latest = useInwardStore.getState();
+          const targetBlockId =
+            latest.activeBlockId ||
+            (latest.selectedBlockIds.length > 0
+              ? latest.selectedBlockIds[latest.selectedBlockIds.length - 1]
+              : null);
+          if (targetBlockId && latest.db.nodes[targetBlockId] && !latest.db.nodes[targetBlockId].deletedAt) {
+            const cur = latest.db.nodes[targetBlockId].content;
+            const sep = cur && !/\s$/.test(cur) ? ' ' : '';
+            latest.updateBlock(targetBlockId, `${cur}${sep}${insertText}`);
+          } else if (latest.zoomedBlockId && latest.db.nodes[latest.zoomedBlockId]) {
+            latest.createChildUnderParentWithFields(latest.zoomedBlockId, insertText);
+          } else if (latest.viewMode === 'page' && latest.activePageId && latest.db.nodes[latest.activePageId]) {
+            latest.createChildUnderParentWithFields(latest.activePageId, insertText);
+          } else {
+            latest.createChildInTodayWithFields(insertText);
+          }
+        })();
+        return;
+      }
+
       const { payload, plainText } = readBlocksFromClipboardData(e.clipboardData);
       if (!payload && !plainText.trim()) return;
       if (state.pasteNodesIntoSelection({ payload, plainText })) {
@@ -396,11 +447,7 @@ export const App: React.FC = () => {
     window.addEventListener('mouseup', onUp);
   };
 
-  const isMobile =
-    deviceOverride === 'mobile' ||
-    (deviceOverride === 'auto' && windowWidth < 768);
-  const isSimulatedMobileFrame = deviceOverride === 'mobile' && windowWidth >= 768;
-  const canSwitchDevice = windowWidth >= 768;
+  const isMobile = windowWidth < 768;
 
   const pages = useMemo(() => getNonJournalRootNodes(db), [db]);
   const favoritedNodes = useMemo(() => getFavoritedNodes(db), [db]);
@@ -564,13 +611,7 @@ export const App: React.FC = () => {
   );
 
   const renderMobileShell = () => (
-    <div
-      className={`relative flex h-full flex-col bg-[#fbfaf8] ${
-        isSimulatedMobileFrame
-          ? 'mx-auto my-4 h-[calc(100%-2rem)] w-[390px] overflow-hidden rounded-[32px] border-[6px] border-stone-800 shadow-2xl'
-          : 'w-full'
-      }`}
-    >
+    <div className="relative flex h-full w-full flex-col bg-[#fbfaf8]">
       <header className="flex h-12 shrink-0 items-center justify-between px-2.5">
         <div className="flex items-center gap-0.5">
           <button
@@ -597,7 +638,7 @@ export const App: React.FC = () => {
           {favoriteToggleButton}
           {homeButton}
           {rightSidebarButton}
-          <SettingsMenu isMobile={true} canSwitchDevice={canSwitchDevice} />
+          <SettingsMenu isMobile={true} />
         </div>
       </header>
 
@@ -642,9 +683,7 @@ export const App: React.FC = () => {
       {/* Mobile Left Navigation Drawer (Favorites + Recent Pages) */}
       {mobileDrawerOpen && (
         <div
-          className={`${
-            isSimulatedMobileFrame ? 'absolute' : 'fixed'
-          } inset-0 z-40 flex bg-black/25 backdrop-blur-[1px]`}
+          className="fixed inset-0 z-40 flex bg-black/25 backdrop-blur-[1px]"
           onClick={() => setMobileDrawerOpen(false)}
         >
           <aside
@@ -763,9 +802,9 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      <RightSidebar isMobile={true} isSimulatedMobileFrame={isSimulatedMobileFrame} />
+      <RightSidebar isMobile={true} />
 
-      <MobileChatComposer isSimulatedMobileFrame={isSimulatedMobileFrame} />
+      <MobileChatComposer />
     </div>
   );
 
@@ -921,7 +960,7 @@ export const App: React.FC = () => {
             {homeButton}
             {desktopSyncButton}
             {rightSidebarButton}
-            <SettingsMenu isMobile={false} canSwitchDevice={canSwitchDevice} />
+            <SettingsMenu isMobile={false} />
           </div>
         </header>
 
@@ -961,7 +1000,7 @@ export const App: React.FC = () => {
   );
 
   return (
-    <div className={`h-full w-full ${isSimulatedMobileFrame ? 'bg-stone-200/80' : ''}`}>
+    <div className="h-full w-full">
       {isMobile ? renderMobileShell() : renderDesktopShell()}
       <SearchModal />
       <ExportModal />

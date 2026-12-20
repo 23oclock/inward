@@ -19,6 +19,7 @@
     "fs:default",
     "fs:allow-mkdir",
     "fs:allow-write-text-file",
+    "fs:allow-write-file",
     {
       "identifier": "http:default",
       "allow": [

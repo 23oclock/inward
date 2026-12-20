@@ -5,9 +5,11 @@ import {
   type PropertyDef,
   type StorageAdapter,
   IndexedDBStorageAdapter,
+  collectReferencedAssetIds,
   exportAllToMarkdownBundle,
   normalizeInwardDB,
 } from '@inward/core';
+import { getAssetBlob } from './assetStore';
 
 export function isTauriRuntime(): boolean {
   return (
@@ -206,11 +208,28 @@ export async function exportVaultToLocalFolder(
       await fs.writeTextFile(`${selected}/${relPath}`, content);
     }
 
+    // Export referenced local image assets into `<selected>/assets/`
+    const assetIds = collectReferencedAssetIds(db);
+    let exportedAssets = 0;
+    if (assetIds.length > 0) {
+      await fs.mkdir(`${selected}/assets`, { recursive: true });
+      for (const assetId of assetIds) {
+        const blob = await getAssetBlob(assetId);
+        if (!blob) continue;
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        await fs.writeFile(`${selected}/assets/${assetId}`, bytes);
+        exportedAssets += 1;
+      }
+    }
+
     return {
       ok: true,
       count: entries.length,
       folder: selected,
-      message: `已镜像导出 ${entries.length} 个 Markdown 文件到本地目录`,
+      message:
+        exportedAssets > 0
+          ? `已镜像导出 ${entries.length} 个 Markdown 文件和 ${exportedAssets} 张原图到本地目录`
+          : `已镜像导出 ${entries.length} 个 Markdown 文件到本地目录`,
     };
   } catch (err) {
     return {

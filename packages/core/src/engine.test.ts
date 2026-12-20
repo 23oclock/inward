@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   addNodeTag,
   applySyncDelta,
+  collectReferencedAssetIds,
   computeDeltaSince,
   createChildNode,
   createEmptyDB,
@@ -23,6 +24,8 @@ import {
   expandSelectionUpward,
   exportNodesToMarkdown,
   exportRootToMarkdown,
+  extractAssetIds,
+  formatImageMarkdown,
   getAllViewNodes,
   getDefaultAllPagesView,
   getDefaultTasksView,
@@ -40,6 +43,7 @@ import {
   importMarkdownIntoRoot,
   indentNode,
   insertNodeSubtrees,
+  isLocalAssetSrc,
   isTagNode,
   liftNodeInlineTags,
   mergeInwardDB,
@@ -49,6 +53,7 @@ import {
   normalizeInwardDB,
   outdentNode,
   parseHeadingPrefix,
+  parseLocalAssetId,
   parseMarkdownToSubtrees,
   parseTodoPrefix,
   promoteNodeToRoot,
@@ -1171,4 +1176,42 @@ test('sync uses deterministic journal IDs and auto-deduplicates legacy duplicate
     assert.equal(deduped.db.nodes[cid]?.parentId, survivor.id);
     assert.equal(deduped.db.nodes[cid]?.rootId, survivor.id);
   }
+});
+
+test('markdown image tokenization and local asset reference extraction', () => {
+  const tokens = tokenizeInline(
+    '架构图 ![系统架构|420](assets/a1b2c3d4e5f6.png) 与外链 ![|240](https://example.com/pic.jpg) 及 [[首页]] $x^2$',
+  );
+  const images = tokens.filter((t) => t.type === 'image');
+  assert.equal(images.length, 2);
+  assert.equal(images[0].alt, '系统架构');
+  assert.equal(images[0].width, 420);
+  assert.equal(images[0].src, 'assets/a1b2c3d4e5f6.png');
+  assert.equal(images[1].alt, '');
+  assert.equal(images[1].width, 240);
+  assert.equal(images[1].src, 'https://example.com/pic.jpg');
+  assert.equal(formatImageMarkdown('架构', 'assets/a.png', 360), '![架构|360](assets/a.png)');
+  assert.equal(formatImageMarkdown('', 'assets/a.png', 360), '![|360](assets/a.png)');
+  assert.equal(formatImageMarkdown('架构', 'assets/a.png', null), '![架构](assets/a.png)');
+  assert.ok(tokens.some((t) => t.type === 'page-link' && t.title === '首页'));
+  assert.ok(tokens.some((t) => t.type === 'math-inline' && t.formula === 'x^2'));
+
+  assert.equal(isLocalAssetSrc('assets/a1b2c3d4e5f6.png'), true);
+  assert.equal(isLocalAssetSrc('./assets/abc_123.webp'), true);
+  assert.equal(isLocalAssetSrc('https://example.com/a.png'), false);
+  assert.equal(isLocalAssetSrc('assets/../secret.png'), false);
+  assert.equal(parseLocalAssetId('assets/a1b2c3d4e5f6.png'), 'a1b2c3d4e5f6.png');
+  assert.equal(parseLocalAssetId('https://example.com/a.png'), null);
+
+  assert.deepEqual(
+    extractAssetIds('![a](assets/img1.png) ![b](https://a.com/x.png) ![c](assets/img1.png) ![d](assets/img2.jpg)'),
+    ['img1.png', 'img2.jpg'],
+  );
+
+  // collectReferencedAssetIds ignores soft-deleted nodes
+  const rootRes = ensureRootNode(createEmptyDB(), '图片测试');
+  let db = createChildNode(rootRes.db, rootRes.node.id, '![图1](assets/keep1.png)').db;
+  const delChild = createChildNode(db, rootRes.node.id, '![图2](assets/drop2.png)');
+  db = deleteNode(delChild.db, delChild.focusNodeId!).db;
+  assert.deepEqual(collectReferencedAssetIds(db), ['keep1.png']);
 });

@@ -256,6 +256,7 @@ export interface TableGroup {
 
 export type InlineToken =
   | { type: 'text'; value: string; rawStart: number; contentStart: number; rawEnd: number }
+  | { type: 'image'; alt: string; src: string; width?: number; raw: string; rawStart: number; contentStart: number; rawEnd: number }
   | { type: 'page-link'; title: string; alias?: string; raw: string; rawStart: number; contentStart: number; rawEnd: number }
   | { type: 'block-ref'; blockId: string; alias?: string; raw: string; rawStart: number; contentStart: number; rawEnd: number }
   | { type: 'math-block'; formula: string; raw: string; rawStart: number; contentStart: number; rawEnd: number }

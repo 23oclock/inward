@@ -16,7 +16,6 @@ import { RichInlineContent } from './RichInlineContent';
 
 interface RightSidebarProps {
   isMobile: boolean;
-  isSimulatedMobileFrame?: boolean;
 }
 
 const SidebarSection: React.FC<{
@@ -127,10 +126,7 @@ const SidebarSection: React.FC<{
   );
 };
 
-export const RightSidebar: React.FC<RightSidebarProps> = ({
-  isMobile,
-  isSimulatedMobileFrame,
-}) => {
+export const RightSidebar: React.FC<RightSidebarProps> = ({ isMobile }) => {
   const open = useInwardStore((s) => s.rightSidebarOpen);
   const items = useInwardStore((s) => s.rightSidebarItems);
   const setRightSidebarOpen = useInwardStore((s) => s.setRightSidebarOpen);
@@ -207,9 +203,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
   if (isMobile) {
     return (
       <div
-        className={`${
-          isSimulatedMobileFrame ? 'absolute' : 'fixed'
-        } inset-0 z-40 flex justify-end bg-black/25 backdrop-blur-[1px]`}
+        className="fixed inset-0 z-40 flex justify-end bg-black/25 backdrop-blur-[1px]"
         onClick={() => setRightSidebarOpen(false)}
       >
         <aside

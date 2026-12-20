@@ -7,6 +7,7 @@ import {
   CheckSquare,
   CornerDownRight,
   Hash,
+  ImagePlus,
   Maximize2,
   Pencil,
   Sigma,
@@ -18,6 +19,7 @@ import {
 import {
   type TodoStatus,
   deriveInitialFieldsFromFilters,
+  extractAssetIds,
   getAllActiveRootNodes,
   getNodeDisplayTitle,
   isTagNode,
@@ -26,20 +28,19 @@ import {
   setTaskStatusInContent,
 } from '@inward/core';
 import { useInwardStore } from '../store/useInwardStore';
+import {
+  getAssetObjectUrl,
+  getCachedAssetObjectUrl,
+  saveImageAsset,
+} from '../utils/assetStore';
 import { TaskMetaPopover } from './TaskMetaPopover';
-
-interface MobileChatComposerProps {
-  isSimulatedMobileFrame?: boolean;
-}
 
 /**
  * Flomo-style unified mobile editor card + sleek resting bottom bar.
  * Create, Reply (add child), and Edit all share the EXACT same bottom-up editor card,
  * toolbar placement, "+" tool tray, tag chips, and keyboard-preserving interactions.
  */
-export const MobileChatComposer: React.FC<MobileChatComposerProps> = ({
-  isSimulatedMobileFrame = false,
-}) => {
+export const MobileChatComposer: React.FC = () => {
   const db = useInwardStore((s) => s.db);
   const viewMode = useInwardStore((s) => s.viewMode);
   const activePageId = useInwardStore((s) => s.activePageId);
@@ -70,7 +71,9 @@ export const MobileChatComposer: React.FC<MobileChatComposerProps> = ({
 
   // Unified editor card state (shared layout across Create, Reply, Edit)
   const editorRef = useRef<HTMLTextAreaElement | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
   const [draft, setDraft] = useState('');
+  const [thumbUrls, setThumbUrls] = useState<Record<string, string>>({});
   const [asTask, setAsTask] = useState(false);
   const [pendingTags, setPendingTags] = useState<string[]>([]);
   const [tagTrayOpen, setTagTrayOpen] = useState(false);
@@ -429,27 +432,91 @@ export const MobileChatComposer: React.FC<MobileChatComposerProps> = ({
 
   const canSubmit = mode.kind === 'edit' ? true : Boolean(draft.trim());
 
+  const draftAssetIds = useMemo(() => extractAssetIds(draft), [draft]);
+
+  useEffect(() => {
+    if (draftAssetIds.length === 0) return;
+    let cancelled = false;
+    (async () => {
+      const updates: Record<string, string> = {};
+      for (const id of draftAssetIds) {
+        if (thumbUrls[id]) continue;
+        const url = getCachedAssetObjectUrl(id) ?? (await getAssetObjectUrl(id));
+        if (url) updates[id] = url;
+      }
+      if (!cancelled && Object.keys(updates).length > 0) {
+        setThumbUrls((prev) => ({ ...prev, ...updates }));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [draftAssetIds, thumbUrls]);
+
+  const handleMobilePickImages = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files ?? []).filter((f) =>
+      f.type.startsWith('image/'),
+    );
+    e.target.value = '';
+    if (files.length === 0) return;
+
+    const markdowns: string[] = [];
+    const newThumbs: Record<string, string> = {};
+    for (const file of files) {
+      try {
+        const saved = await saveImageAsset(file, file.name);
+        markdowns.push(saved.markdown);
+        const url = getCachedAssetObjectUrl(saved.assetId);
+        if (url) newThumbs[saved.assetId] = url;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '图片保存失败');
+      }
+    }
+    if (Object.keys(newThumbs).length > 0) {
+      setThumbUrls((prev) => ({ ...prev, ...newThumbs }));
+    }
+    if (markdowns.length === 0) return;
+
+    const insertText = markdowns.join(' ');
+    setDraft((prev) => {
+      const sep = prev && !/\s$/.test(prev) ? ' ' : '';
+      return `${prev}${sep}${insertText}`;
+    });
+    setTimeout(() => {
+      const el = editorRef.current;
+      if (el) {
+        el.focus({ preventScroll: true });
+        el.selectionStart = el.value.length;
+        el.selectionEnd = el.value.length;
+      }
+    }, 30);
+  };
+
+  const handleRemoveDraftImage = (assetId: string) => {
+    const escaped = assetId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`\\s*!\\[[^\\[\\]]*\\]\\((?:\\./|\\.\\./)?assets/${escaped}\\)\\s*`, 'g');
+    setDraft((prev) => prev.replace(re, ' ').replace(/^[ \t]+|[ \t]+$/g, ''));
+  };
+
   // 100% Unified Flomo-style Editor Card (identical for Create, Reply, and Edit)
   if (isCardOpen) {
     const cardContent = (
       <div
         data-block-interactive="true"
         style={
-          !isSimulatedMobileFrame
-            ? vkState.supported
-              ? vkState.open
-                ? {
-                    top: 0,
-                    height: 'calc(100lvh - env(keyboard-inset-height, 0px))',
-                    bottom: 'auto',
-                  }
-                : undefined
-              : vvBox
-                ? { top: `${vvBox.top}px`, height: `${vvBox.height}px`, bottom: 'auto' }
-                : undefined
-            : undefined
+          vkState.supported
+            ? vkState.open
+              ? {
+                  top: 0,
+                  height: 'calc(100lvh - env(keyboard-inset-height, 0px))',
+                  bottom: 'auto',
+                }
+              : undefined
+            : vvBox
+              ? { top: `${vvBox.top}px`, height: `${vvBox.height}px`, bottom: 'auto' }
+              : undefined
         }
-        className={`${isSimulatedMobileFrame ? 'absolute inset-0' : 'fixed inset-0'} z-50 flex flex-col justify-end bg-stone-900/20`}
+        className="fixed inset-0 z-50 flex flex-col justify-end bg-stone-900/20"
         onClick={closeCard}
       >
         <div
@@ -519,6 +586,14 @@ export const MobileChatComposer: React.FC<MobileChatComposerProps> = ({
           </div>
 
           {/* Unified spacious scrollable textarea */}
+          <input
+            ref={imageInputRef}
+            type="file"
+            accept="image/*"
+            multiple
+            className="hidden"
+            onChange={handleMobilePickImages}
+          />
           <textarea
             ref={editorRef}
             value={draft}
@@ -532,6 +607,35 @@ export const MobileChatComposer: React.FC<MobileChatComposerProps> = ({
             placeholder=""
             className="min-h-0 w-full flex-1 resize-none bg-transparent px-4 py-3 text-[15px] leading-relaxed text-stone-800 outline-none"
           />
+
+          {/* Compact horizontal image thumbnails strip when draft contains images */}
+          {draftAssetIds.length > 0 && (
+            <div className="flex shrink-0 items-center gap-2 overflow-x-auto border-t border-stone-200/50 px-4 py-1.5">
+              {draftAssetIds.map((assetId) => (
+                <div
+                  key={assetId}
+                  className="relative h-12 w-12 shrink-0 overflow-hidden rounded-md border border-stone-200/80 bg-stone-100"
+                >
+                  {thumbUrls[assetId] ? (
+                    <img
+                      src={thumbUrls[assetId]}
+                      alt=""
+                      className="h-full w-full object-cover"
+                    />
+                  ) : null}
+                  <button
+                    type="button"
+                    aria-label="移除图片"
+                    {...keepKeyboardProps}
+                    onClick={() => handleRemoveDraftImage(assetId)}
+                    className="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-stone-900/70 text-white"
+                  >
+                    <X size={10} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
 
           {/* Unified active task / tag chips strip */}
           {(asTask || activeTags.length > 0) && (
@@ -663,6 +767,18 @@ export const MobileChatComposer: React.FC<MobileChatComposerProps> = ({
               </button>
               <button
                 type="button"
+                aria-label="插入图片"
+                onClick={() => imageInputRef.current?.click()}
+                className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-colors ${
+                  draftAssetIds.length > 0
+                    ? 'bg-amber-100 text-amber-800'
+                    : 'text-stone-500 active:bg-stone-200/70'
+                }`}
+              >
+                <ImagePlus size={18} />
+              </button>
+              <button
+                type="button"
                 aria-label="插入双链"
                 {...keepKeyboardProps}
                 onClick={() => insertSnippet('[[]]', 2)}
@@ -709,14 +825,14 @@ export const MobileChatComposer: React.FC<MobileChatComposerProps> = ({
       </div>
     );
 
-    return isSimulatedMobileFrame ? cardContent : createPortal(cardContent, document.body);
+    return createPortal(cardContent, document.body);
   }
 
   // Resting bottom bar seamlessly blended into the #fbfaf8 warm-paper canvas
   return (
     <div
       data-block-interactive="true"
-      style={isSimulatedMobileFrame ? { position: 'absolute', bottom: 0 } : { bottom: 0 }}
+      style={{ bottom: 0 }}
       className="safe-bottom pointer-events-none fixed left-0 right-0 z-30 bg-gradient-to-t from-[#fbfaf8] via-[#fbfaf8]/95 to-transparent pt-4"
     >
       {/* TaskMetaPopover anchored above selected node action bar */}

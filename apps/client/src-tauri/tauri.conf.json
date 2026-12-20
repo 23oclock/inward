@@ -13,10 +13,11 @@
     "windows": [
       {
         "title": "Inward",
-        "width": 1200,
-        "height": 820,
+        "width": 1160,
+        "height": 760,
         "minWidth": 420,
-        "minHeight": 600,
+        "minHeight": 560,
+        "center": true,
         "resizable": true,
         "decorations": false,
         "shadow": true,

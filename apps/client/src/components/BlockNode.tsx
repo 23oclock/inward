@@ -11,6 +11,7 @@ import {
   Copy,
   FilePlus2,
   FileText,
+  ImagePlus,
   Maximize2,
   PanelRight,
   Plus,
@@ -25,6 +26,7 @@ import {
 import {
   type TodoStatus,
   DEFAULT_TASKS_VIEW_ID,
+  formatImageMarkdown,
   getAllActiveRootNodes,
   getAncestors,
   getNodeDisplayTitle,
@@ -42,6 +44,8 @@ import {
 } from './LiveBlockEditor';
 import { TaskMetaPopover } from './TaskMetaPopover';
 import { RichInlineContent, renderRichInlineToHtml } from './RichInlineContent';
+import { InwardImage } from './InwardImage';
+import { saveImageAsset } from '../utils/assetStore';
 import { renderMathToHtml } from '../utils/katexRender';
 import { PropertyCell } from './PropertyCell';
 import { AddPropertyPopover } from './NodePropertiesBar';
@@ -67,7 +71,7 @@ interface SlashCommandItem {
   label: string;
   hint: string;
   keywords: string;
-  kind: 'status' | 'insert' | 'delete' | 'property' | 'view';
+  kind: 'status' | 'insert' | 'delete' | 'property' | 'view' | 'image';
   status?: TodoStatus;
   insertText?: string;
   cursorDelta?: number;
@@ -105,6 +109,13 @@ const SLASH_COMMANDS: SlashCommandItem[] = [
     keywords: 'someday maybe 将来 也许',
     kind: 'status',
     status: 'SOMEDAY',
+  },
+  {
+    id: 'image',
+    label: '插入图片',
+    hint: 'Img',
+    keywords: 'image img photo pic picture 图片 照片 插图',
+    kind: 'image',
   },
   {
     id: 'math-inline',
@@ -340,6 +351,8 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
     const bulletMenuRef = useRef<HTMLDivElement | null>(null);
     const bulletMenuPortalRef = useRef<HTMLDivElement | null>(null);
     const blockTagInputRef = useRef<HTMLInputElement | null>(null);
+    const imageFileInputRef = useRef<HTMLInputElement | null>(null);
+    const pendingImagePosRef = useRef<number | null>(null);
 
     // Drag-and-drop visual indicator
     const [dropPos, setDropPos] = useState<DropPosition>(null);
@@ -574,6 +587,20 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
           updateBlock(blockId, cleaned);
         }
         selectBlock(created.id);
+        return;
+      }
+
+      if (cmd.kind === 'image') {
+        const cleaned = val.slice(0, startIdx) + val.slice(endIdx);
+        pendingImagePosRef.current = startIdx;
+        if (editorHandleRef.current) {
+          editorHandleRef.current.applyReplacement(startIdx, endIdx, '', startIdx);
+        } else {
+          updateBlock(blockId, cleaned);
+        }
+        setTimeout(() => {
+          imageFileInputRef.current?.click();
+        }, 0);
         return;
       }
 
@@ -817,7 +844,57 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
       setDraggedBlockId(blockId);
     };
 
+    const handlePickImageFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
+      const files = Array.from(e.target.files ?? []).filter((f) =>
+        f.type.startsWith('image/'),
+      );
+      e.target.value = '';
+      if (files.length === 0) return;
+
+      const markdowns: string[] = [];
+      for (const file of files) {
+        try {
+          const saved = await saveImageAsset(file, file.name);
+          markdowns.push(saved.markdown);
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : '图片保存失败');
+        }
+      }
+      if (markdowns.length === 0) return;
+
+      const insertText = markdowns.join(' ');
+      const curNode = useInwardStore.getState().db.nodes[blockId];
+      const curText = curNode?.content ?? '';
+      const rawPos = pendingImagePosRef.current ?? curText.length;
+      const safePos = Math.max(0, Math.min(rawPos, curText.length));
+      pendingImagePosRef.current = null;
+
+      if (editorHandleRef.current) {
+        editorHandleRef.current.applyReplacement(
+          safePos,
+          safePos,
+          insertText,
+          safePos + insertText.length,
+        );
+      } else {
+        const prefix = curText.slice(0, safePos);
+        const suffix = curText.slice(safePos);
+        const sepBefore = prefix && !/\s$/.test(prefix) ? ' ' : '';
+        const sepAfter = suffix && !/^\s/.test(suffix) ? ' ' : '';
+        updateBlock(blockId, `${prefix}${sepBefore}${insertText}${sepAfter}${suffix}`);
+      }
+    };
+
     const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+      const hasExternalFiles =
+        !useInwardStore.getState().draggedBlockId &&
+        Array.from(e.dataTransfer.types || []).includes('Files');
+      if (hasExternalFiles) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.dataTransfer.dropEffect = 'copy';
+        return;
+      }
       const draggingId = useInwardStore.getState().draggedBlockId;
       if (!draggingId || draggingId === blockId) return;
       e.preventDefault();
@@ -844,6 +921,28 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
     const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
       e.preventDefault();
       e.stopPropagation();
+      const dtFiles = Array.from(e.dataTransfer.files ?? []).filter((f) =>
+        f.type.startsWith('image/'),
+      );
+      if (dtFiles.length > 0 && !useInwardStore.getState().draggedBlockId) {
+        setDropPos(null);
+        void (async () => {
+          const markdowns: string[] = [];
+          for (const f of dtFiles) {
+            try {
+              const saved = await saveImageAsset(f, f.name);
+              markdowns.push(saved.markdown);
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : '图片保存失败');
+            }
+          }
+          if (markdowns.length === 0) return;
+          const cur = useInwardStore.getState().db.nodes[blockId]?.content ?? '';
+          const sep = cur && !/\s$/.test(cur) ? ' ' : '';
+          updateBlock(blockId, `${cur}${sep}${markdowns.join(' ')}`);
+        })();
+        return;
+      }
       const sourceId =
         useInwardStore.getState().draggedBlockId ||
         e.dataTransfer.getData('text/plain');
@@ -1354,6 +1453,14 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
 
               const mainNodeBody = isEditing ? (
                 <div className="relative min-w-0 flex-1">
+                  <input
+                    ref={imageFileInputRef}
+                    type="file"
+                    accept="image/*"
+                    multiple
+                    className="hidden"
+                    onChange={handlePickImageFiles}
+                  />
                   <LiveBlockEditor
                   value={block.content}
                   cursorOffset={cursorRequest?.offset}
@@ -1403,6 +1510,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                   resolveBlockPreview={resolveBlockPreview}
                   onClickBlockRef={handleClickBlockRef}
                   onAutocompleteKey={handleAutocompleteKey}
+                  onImageError={(msg) => showToast(msg)}
                   onBlur={() => {
                     setTimeout(() => {
                       setLinkQuery(null);
@@ -1434,6 +1542,8 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                       >
                         {cmd.kind === 'delete' ? (
                           <Trash2 size={13} className="shrink-0 text-rose-400" />
+                        ) : cmd.kind === 'image' ? (
+                          <ImagePlus size={13} className="shrink-0 text-amber-700" />
                         ) : cmd.kind === 'view' ? (
                           <Table2 size={13} className="shrink-0 text-amber-600" />
                         ) : cmd.kind === 'property' ? (
@@ -1667,6 +1777,43 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                 ) : (
                   tokens.map((tok, idx) => {
                     switch (tok.type) {
+                      case 'image':
+                        return (
+                          <InwardImage
+                            key={idx}
+                            src={tok.src}
+                            alt={tok.alt}
+                            width={tok.width}
+                            onNotify={(msg) => showToast(msg)}
+                            onResize={(nextWidth) => {
+                              const cur =
+                                useInwardStore.getState().db.nodes[blockId]?.content ??
+                                block.content;
+                              const replacement = formatImageMarkdown(
+                                tok.alt,
+                                tok.src,
+                                nextWidth,
+                              );
+                              const nextContent =
+                                cur.slice(0, tok.rawStart) +
+                                replacement +
+                                cur.slice(tok.rawEnd);
+                              updateBlock(blockId, nextContent);
+                            }}
+                            onDelete={() => {
+                              const cur =
+                                useInwardStore.getState().db.nodes[blockId]?.content ??
+                                block.content;
+                              const before = cur.slice(0, tok.rawStart);
+                              const after = cur.slice(tok.rawEnd);
+                              const joined =
+                                before.endsWith(' ') && after.startsWith(' ')
+                                  ? before + after.slice(1)
+                                  : before + after;
+                              updateBlock(blockId, joined.replace(/^[ \t]+|[ \t]+$/g, ''));
+                            }}
+                          />
+                        );
                       case 'page-link':
                         return (
                           <span

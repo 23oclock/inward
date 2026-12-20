@@ -1,4 +1,4 @@
-import type { InlineToken, TodoStatus } from './types.ts';
+import type { InlineToken, InwardDB, TodoStatus } from './types.ts';
 
 export function normalizeTitle(title: string): string {
   return title.trim().toLowerCase();
@@ -165,11 +165,42 @@ export function parseHeadingPrefix(text: string): {
   };
 }
 
+export function parseImageAltAndWidth(rawAlt: string): {
+  alt: string;
+  width?: number;
+} {
+  const match = rawAlt.match(/^(.*?)\|(\d{2,4})$/);
+  if (!match) {
+    return { alt: rawAlt };
+  }
+  const parsed = Number(match[2]);
+  if (!Number.isFinite(parsed) || parsed < 60 || parsed > 4000) {
+    return { alt: rawAlt };
+  }
+  return {
+    alt: match[1].trim(),
+    width: Math.round(parsed),
+  };
+}
+
+export function formatImageMarkdown(
+  alt: string,
+  src: string,
+  width?: number | null,
+): string {
+  const cleanAlt = alt.trim();
+  if (typeof width === 'number' && Number.isFinite(width)) {
+    const clamped = Math.max(60, Math.min(4000, Math.round(width)));
+    return `![${cleanAlt}|${clamped}](${src})`;
+  }
+  return `![${cleanAlt}](${src})`;
+}
+
 export function tokenizeInline(text: string, baseOffset = 0): InlineToken[] {
   const tokens: InlineToken[] = [];
-  // Order matters: [[...]], $$block math$$, $inline math$, `code`, **bold**, ~~strike~~, *italic*, #tag
+  // Order matters: ![alt](src), [[...]], $$block math$$, $inline math$, `code`, **bold**, ~~strike~~, *italic*, #tag
   const pattern =
-    /(\[\[([^\[\]]+)\]\])|(\$\$([\s\S]+?)\$\$)|((?<!\$)\$(?!\$)(?!\s)([^$\n]+?)(?<!\s)\$(?!\$))|(`([^`]+)`)|(\*\*([^*]+)\*\*)|(~~([^~]+)~~)|(\*([^*]+)\*)|((?:^|(?<=\s))#([\p{L}\p{N}_/-]+))/gu;
+    /(!\[([^\[\]]*)\]\(([^)\s]+)\))|(\[\[([^\[\]]+)\]\])|(\$\$([\s\S]+?)\$\$)|((?<!\$)\$(?!\$)(?!\s)([^$\n]+?)(?<!\s)\$(?!\$))|(`([^`]+)`)|(\*\*([^*]+)\*\*)|(~~([^~]+)~~)|(\*([^*]+)\*)|((?:^|(?<=\s))#([\p{L}\p{N}_/-]+))/gu;
 
   let lastIndex = 0;
   let match: RegExpExecArray | null;
@@ -189,14 +220,26 @@ export function tokenizeInline(text: string, baseOffset = 0): InlineToken[] {
     const rawEnd = baseOffset + pattern.lastIndex;
 
     if (match[1]) {
-      const inner = match[2];
+      const { alt, width } = parseImageAltAndWidth(match[2]);
+      tokens.push({
+        type: 'image',
+        alt,
+        src: match[3],
+        width,
+        raw: match[1],
+        rawStart,
+        contentStart: rawStart + 2,
+        rawEnd,
+      });
+    } else if (match[4]) {
+      const inner = match[5];
       const { target, alias, displayOffsetInInner } = splitWikiLinkTarget(inner);
       if (isBlockIdRef(target)) {
         tokens.push({
           type: 'block-ref',
           blockId: target,
           alias,
-          raw: match[1],
+          raw: match[4],
           rawStart,
           contentStart: rawStart + 2 + displayOffsetInInner,
           rawEnd,
@@ -206,67 +249,67 @@ export function tokenizeInline(text: string, baseOffset = 0): InlineToken[] {
           type: 'page-link',
           title: target,
           alias,
-          raw: match[1],
+          raw: match[4],
           rawStart,
           contentStart: rawStart + 2 + displayOffsetInInner,
           rawEnd,
         });
       }
-    } else if (match[3]) {
+    } else if (match[6]) {
       tokens.push({
         type: 'math-block',
-        formula: match[4].trim(),
-        raw: match[3],
+        formula: match[7].trim(),
+        raw: match[6],
         rawStart,
         contentStart: rawStart + 2,
         rawEnd,
       });
-    } else if (match[5]) {
+    } else if (match[8]) {
       tokens.push({
         type: 'math-inline',
-        formula: match[6],
-        raw: match[5],
+        formula: match[9],
+        raw: match[8],
         rawStart,
         contentStart: rawStart + 1,
         rawEnd,
       });
-    } else if (match[7]) {
+    } else if (match[10]) {
       tokens.push({
         type: 'code',
-        value: match[8],
+        value: match[11],
         rawStart,
         contentStart: rawStart + 1,
         rawEnd,
       });
-    } else if (match[9]) {
+    } else if (match[12]) {
       tokens.push({
         type: 'bold',
-        value: match[10],
+        value: match[13],
         rawStart,
         contentStart: rawStart + 2,
         rawEnd,
       });
-    } else if (match[11]) {
+    } else if (match[14]) {
       tokens.push({
         type: 'strike',
-        value: match[12],
+        value: match[15],
         rawStart,
         contentStart: rawStart + 2,
         rawEnd,
       });
-    } else if (match[13]) {
+    } else if (match[16]) {
       tokens.push({
         type: 'italic',
-        value: match[14],
+        value: match[17],
         rawStart,
         contentStart: rawStart + 1,
         rawEnd,
       });
-    } else if (match[15]) {
+    } else if (match[18]) {
       tokens.push({
         type: 'tag',
-        tag: match[16],
-        raw: match[15],
+        tag: match[19],
+        raw: match[18],
         rawStart,
         contentStart: rawStart,
         rawEnd,
@@ -350,4 +393,55 @@ export function stripInlineTagsFromContent(content: string): {
     (heading.level ? `${'#'.repeat(heading.level)} ` : '');
   const cleaned = body ? `${prefix}${body}` : todo.status ? `${todo.status} ` : heading.level ? `${'#'.repeat(heading.level)} ` : '';
   return { cleaned, tags };
+}
+
+const LOCAL_ASSET_SRC_PATTERN = /^(?:\.\/|\.\.\/)?assets\/([a-zA-Z0-9_-]+\.[a-zA-Z0-9]{1,8})$/;
+
+/**
+ * Check whether an image src points to an Inward-managed local/synced asset (`assets/<hash>.<ext>`).
+ */
+export function isLocalAssetSrc(src: string): boolean {
+  return LOCAL_ASSET_SRC_PATTERN.test(src.trim());
+}
+
+/**
+ * Extract the safe asset filename (`<hash>.<ext>`) from a local asset src, or null for external URLs.
+ */
+export function parseLocalAssetId(src: string): string | null {
+  const match = src.trim().match(LOCAL_ASSET_SRC_PATTERN);
+  return match ? match[1] : null;
+}
+
+/**
+ * Extract all unique local asset filenames referenced inside a node's Markdown content.
+ */
+export function extractAssetIds(content: string): string[] {
+  const ids = new Set<string>();
+  const tokens = tokenizeInline(content);
+  for (const tok of tokens) {
+    if (tok.type === 'image') {
+      const assetId = parseLocalAssetId(tok.src);
+      if (assetId) ids.add(assetId);
+    }
+  }
+  return Array.from(ids);
+}
+
+/**
+ * Collect all unique local asset filenames referenced across nodes.
+ * Pass `{ includeTrashed: true }` when computing garbage-collection roots so trashed nodes remain restorable.
+ */
+export function collectReferencedAssetIds(
+  db: InwardDB,
+  options?: { includeTrashed?: boolean },
+): string[] {
+  const includeTrashed = Boolean(options?.includeTrashed);
+  const ids = new Set<string>();
+  for (const node of Object.values(db.nodes)) {
+    if (!includeTrashed && node.deletedAt) continue;
+    for (const id of extractAssetIds(node.content)) {
+      ids.add(id);
+    }
+  }
+  return Array.from(ids);
 }

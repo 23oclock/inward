@@ -26,6 +26,7 @@ import {
   readBlocksFromClipboardData,
 } from '../utils/blockClipboard';
 import { renderMathToHtml } from '../utils/katexRender';
+import { saveImageAsset } from '../utils/assetStore';
 import { renderPlainInlineToHtml } from './RichInlineContent';
 import {
   type LatexSnippet,
@@ -206,6 +207,45 @@ class RichPageLinkWidget extends WidgetType {
   }
 }
 
+class InlineImageChipWidget extends WidgetType {
+  private readonly alt: string;
+  private readonly src: string;
+  private readonly targetOffset: number;
+
+  constructor(alt: string, src: string, targetOffset: number) {
+    super();
+    this.alt = alt;
+    this.src = src;
+    this.targetOffset = targetOffset;
+  }
+
+  eq(other: InlineImageChipWidget): boolean {
+    return (
+      this.alt === other.alt &&
+      this.src === other.src &&
+      this.targetOffset === other.targetOffset
+    );
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const span = document.createElement('span');
+    span.className = 'inward-image-chip';
+    span.title = this.src;
+    span.textContent = `[图片${this.alt ? `: ${this.alt}` : ''}]`;
+    span.onmousedown = (e) => {
+      e.preventDefault();
+      const pos = Math.min(this.targetOffset, view.state.doc.length);
+      view.dispatch({ selection: EditorSelection.cursor(pos) });
+      view.focus();
+    };
+    return span;
+  }
+
+  ignoreEvent(): boolean {
+    return true;
+  }
+}
+
 class MathWidget extends WidgetType {
   private readonly formula: string;
   private readonly displayMode: boolean;
@@ -365,6 +405,40 @@ function buildLivePreviewDecorations(
               tok.alias || preview.text,
               preview.text,
               onClickBlockRef,
+            ),
+          }),
+        });
+      }
+      continue;
+    }
+
+    if (tok.type === 'image') {
+      const spansLines = tok.raw.includes('\n');
+      if (active || spansLines) {
+        const bracketEnd = tok.rawStart + 2 + tok.alt.length;
+        if (tok.rawStart < tok.rawStart + 2) {
+          ranges.push({
+            from: tok.rawStart,
+            to: tok.rawStart + 2,
+            deco: Decoration.mark({ class: 'inward-syntax' }),
+          });
+        }
+        if (bracketEnd < tok.rawEnd) {
+          ranges.push({
+            from: bracketEnd,
+            to: tok.rawEnd,
+            deco: Decoration.mark({ class: 'inward-syntax' }),
+          });
+        }
+      } else {
+        ranges.push({
+          from: tok.rawStart,
+          to: tok.rawEnd,
+          deco: Decoration.replace({
+            widget: new InlineImageChipWidget(
+              tok.alt,
+              tok.src,
+              tok.contentStart,
             ),
           }),
         });
@@ -551,6 +625,7 @@ interface LiveBlockEditorProps {
   resolveBlockPreview: (blockId: string) => { html: string; text: string };
   onClickBlockRef: (blockId: string, shiftKey: boolean) => void;
   onAutocompleteKey: (key: 'ArrowDown' | 'ArrowUp' | 'Enter' | 'Tab' | 'Escape') => void;
+  onImageError?: (message: string) => void;
   onBlur?: () => void;
   editorHandleRef?: React.MutableRefObject<LiveBlockEditorHandle | null>;
 }
@@ -658,6 +733,7 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
   resolveBlockPreview,
   onClickBlockRef,
   onAutocompleteKey,
+  onImageError,
   onBlur,
   editorHandleRef,
 }) => {
@@ -726,6 +802,7 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
     resolveBlockPreview,
     onClickBlockRef,
     onAutocompleteKey,
+    onImageError,
     onBlur,
   });
   cbRef.current = {
@@ -753,6 +830,7 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
     resolveBlockPreview,
     onClickBlockRef,
     onAutocompleteKey,
+    onImageError,
     onBlur,
   };
 
@@ -1310,8 +1388,64 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
       }
     });
 
+    const insertImageFiles = async (
+      view: EditorView,
+      files: File[],
+      fromPos: number,
+      toPos: number,
+    ) => {
+      const markdowns: string[] = [];
+      for (const file of files) {
+        try {
+          const saved = await saveImageAsset(file, file.name);
+          markdowns.push(saved.markdown);
+        } catch (err) {
+          cbRef.current.onImageError?.(
+            err instanceof Error ? err.message : '图片保存失败',
+          );
+        }
+      }
+      if (markdowns.length === 0) return;
+      if (viewRef.current !== view) return;
+      const insertText = markdowns.join(' ');
+      const docLen = view.state.doc.length;
+      const safeFrom = Math.max(0, Math.min(fromPos, docLen));
+      const safeTo = Math.max(safeFrom, Math.min(toPos, docLen));
+      view.dispatch({
+        changes: { from: safeFrom, to: safeTo, insert: insertText },
+        selection: EditorSelection.cursor(safeFrom + insertText.length),
+      });
+    };
+
     const blurHandler = EditorView.domEventHandlers({
       paste: (event, view) => {
+        // 1. Check clipboard for image files (screenshots / copied images) first
+        const clipFiles: File[] = [];
+        if (event.clipboardData?.items) {
+          for (const item of Array.from(event.clipboardData.items)) {
+            if (item.kind === 'file' && item.type.startsWith('image/')) {
+              const f = item.getAsFile();
+              if (f) clipFiles.push(f);
+            }
+          }
+        }
+        if (clipFiles.length === 0 && event.clipboardData?.files) {
+          for (const f of Array.from(event.clipboardData.files)) {
+            if (f.type.startsWith('image/')) clipFiles.push(f);
+          }
+        }
+        if (clipFiles.length > 0) {
+          event.preventDefault();
+          const sel = view.state.selection.main;
+          void insertImageFiles(
+            view,
+            clipFiles,
+            Math.min(sel.from, sel.to),
+            Math.max(sel.from, sel.to),
+          );
+          return true;
+        }
+
         const { payload, plainText } = readBlocksFromClipboardData(
           event.clipboardData,
         );
@@ -1378,6 +1512,21 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
           return true;
         }
         return false;
+      },
+      drop: (event, view) => {
+        const dtFiles = event.dataTransfer?.files;
+        if (!dtFiles || dtFiles.length === 0) return false;
+        const imgFiles = Array.from(dtFiles).filter((f) =>
+          f.type.startsWith('image/'),
+        );
+        if (imgFiles.length === 0) return false;
+        event.preventDefault();
+        event.stopPropagation();
+        const dropPos =
+          view.posAtCoords({ x: event.clientX, y: event.clientY }) ??
+          view.state.selection.main.to;
+        void insertImageFiles(view, imgFiles, dropPos, dropPos);
+        return true;
       },
       compositionend: (_event, view) => {
         setTimeout(() => {

@@ -110,6 +110,56 @@ test('sync-server merges concurrent changes between two devices over HTTP with t
 
     assert.equal(devA.nodes[addedOnB.focusNodeId!].content, 'Line from Phone');
     assert.equal(devA.nodes[rootRes.node.id].children.length, 2);
+
+    // 6. Binary asset upload, HEAD check, GET download, and path traversal rejection
+    const assetBytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 1, 2, 3]);
+    const assetUrl = `${baseUrl}/api/assets/demo/abc123def456.png`;
+    const headBefore = await fetch(assetUrl, {
+      method: 'HEAD',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(headBefore.status, 404);
+
+    const putRes = await fetch(assetUrl, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'image/png',
+      },
+      body: assetBytes,
+    });
+    assert.equal(putRes.status, 200);
+
+    const headAfter = await fetch(assetUrl, {
+      method: 'HEAD',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(headAfter.status, 200);
+
+    const getRes = await fetch(assetUrl, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(getRes.status, 200);
+    assert.equal(getRes.headers.get('content-type'), 'image/png');
+    const downloaded = Buffer.from(await getRes.arrayBuffer());
+    assert.deepEqual(downloaded, assetBytes);
+
+    const badNameRes = await fetch(`${baseUrl}/api/assets/demo/..%2Fsecret.png`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(badNameRes.status, 400);
+
+    const delRes = await fetch(assetUrl, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(delRes.status, 200);
+
+    const headDeleted = await fetch(assetUrl, {
+      method: 'HEAD',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(headDeleted.status, 404);
   } finally {
     await srv.stop();
     await fs.rm(tmpDir, { recursive: true, force: true });

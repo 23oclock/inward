@@ -2,10 +2,22 @@ import {
   type InwardDB,
   type SyncDelta,
   applySyncDelta,
+  collectReferencedAssetIds,
   computeDeltaSince,
   mergeInwardDB,
   normalizeInwardDB,
 } from '@inward/core';
+import {
+  type LocalAssetMeta,
+  deleteLocalAssets,
+  getAssetBlob,
+  getSyncedAssetSet,
+  inferMimeFromAssetId,
+  listLocalAssets,
+  markAssetSynced,
+  putAssetBlob,
+  unmarkAssetSynced,
+} from './assetStore';
 
 export type SyncProviderType = 'none' | 'sync-server' | 'webdav';
 
@@ -296,14 +308,19 @@ export async function executeSync(
       delta: SyncDelta;
     };
     const merged = applySyncDelta(localDb, body.delta);
+    const assetResult = await syncPendingAssets(merged.db, config);
+    const assetSuffix =
+      assetResult.uploaded > 0 ? `，上传 ${assetResult.uploaded} 张图片` : '';
     return {
       db: merged.db,
       changedLocal: merged.changedLocal,
       syncedAt: body.serverTime || Date.now(),
       summary:
         merged.mergedCount > 0
-          ? `已同步，合入 ${merged.mergedCount} 条远端更新`
-          : '已是最新',
+          ? `已同步，合入 ${merged.mergedCount} 条远端更新${assetSuffix}`
+          : assetResult.uploaded > 0
+            ? `已同步${assetSuffix}`
+            : '已是最新',
     };
   }
 
@@ -356,16 +373,254 @@ export async function executeSync(
       }
     }
 
+    const assetResult = await syncPendingAssets(merged.db, config);
+    const assetSuffix =
+      assetResult.uploaded > 0 ? `，上传 ${assetResult.uploaded} 张图片` : '';
+
     return {
       db: merged.db,
       changedLocal: merged.changedLocal,
       syncedAt: Date.now(),
       summary:
         merged.mergedCount > 0
-          ? `WebDAV 已同步，合入 ${merged.mergedCount} 条更新`
-          : 'WebDAV 已是最新',
+          ? `WebDAV 已同步，合入 ${merged.mergedCount} 条更新${assetSuffix}`
+          : assetResult.uploaded > 0
+            ? `WebDAV 已同步${assetSuffix}`
+            : 'WebDAV 已是最新',
     };
   }
 
   throw new Error('尚未启用同步');
+}
+
+function getSyncAssetScopeKey(config: SyncConfig): string {
+  if (config.provider === 'webdav') {
+    return `webdav:${normalizeUrl(config.webdavUrl)}`;
+  }
+  if (config.provider === 'sync-server') {
+    return `server:${normalizeUrl(config.serverUrl)}:${config.spaceId.trim() || 'default'}`;
+  }
+  return 'none';
+}
+
+function buildRemoteAssetRequest(
+  assetId: string,
+  config: SyncConfig,
+): { url: string; dirUrl?: string; headers: Record<string, string> } | null {
+  if (config.provider === 'webdav') {
+    const base = normalizeUrl(config.webdavUrl);
+    if (!base) return null;
+    const headers: Record<string, string> = {};
+    if (config.webdavUsername) {
+      headers.Authorization = encodeBasicAuth(
+        config.webdavUsername,
+        config.webdavPassword,
+      );
+    }
+    const dirUrl = `${base}/assets`;
+    return {
+      url: `${dirUrl}/${encodeURIComponent(assetId)}`,
+      dirUrl,
+      headers,
+    };
+  }
+
+  if (config.provider === 'sync-server') {
+    const base = normalizeUrl(config.serverUrl);
+    if (!base) return null;
+    const spaceId = encodeURIComponent(config.spaceId.trim() || 'default');
+    const headers: Record<string, string> = {};
+    if (config.token.trim()) {
+      headers.Authorization = `Bearer ${config.token.trim()}`;
+    }
+    return {
+      url: `${base}/api/assets/${spaceId}/${encodeURIComponent(assetId)}`,
+      headers,
+    };
+  }
+
+  return null;
+}
+
+export async function uploadAssetToRemote(
+  assetId: string,
+  blob: Blob,
+  config: SyncConfig,
+): Promise<boolean> {
+  const req = buildRemoteAssetRequest(assetId, config);
+  if (!req) return false;
+
+  // Content-addressed assets are immutable: skip upload if remote already has it
+  try {
+    const headRes = await smartFetch(req.url, {
+      method: 'HEAD',
+      headers: req.headers,
+    });
+    if (headRes.ok) {
+      markAssetSynced(getSyncAssetScopeKey(config), assetId);
+      return false;
+    }
+  } catch {
+    // Some WebDAV servers disallow HEAD; proceed to PUT
+  }
+
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const putHeaders: Record<string, string> = {
+    ...req.headers,
+    'Content-Type': blob.type || inferMimeFromAssetId(assetId),
+  };
+
+  let putRes = await smartFetch(req.url, {
+    method: 'PUT',
+    headers: putHeaders,
+    body: bytes,
+  });
+
+  if ((putRes.status === 404 || putRes.status === 409) && req.dirUrl) {
+    const base = normalizeUrl(config.webdavUrl);
+    await ensureWebDavDirectory(base, req.headers);
+    await ensureWebDavDirectory(req.dirUrl, req.headers);
+    putRes = await smartFetch(req.url, {
+      method: 'PUT',
+      headers: putHeaders,
+      body: bytes,
+    });
+  }
+
+  if (!putRes.ok) {
+    throw new Error(`上传图片 ${assetId} 失败 (HTTP ${putRes.status})`);
+  }
+
+  markAssetSynced(getSyncAssetScopeKey(config), assetId);
+  return true;
+}
+
+const inflightAssetDownloads = new Map<string, Promise<Blob | null>>();
+
+export async function downloadAssetFromRemote(
+  assetId: string,
+  config?: SyncConfig,
+): Promise<Blob | null> {
+  const cfg = config ?? loadSyncConfig();
+  const req = buildRemoteAssetRequest(assetId, cfg);
+  if (!req) return null;
+
+  const inflightKey = `${getSyncAssetScopeKey(cfg)}:${assetId}`;
+  const existing = inflightAssetDownloads.get(inflightKey);
+  if (existing) return existing;
+
+  const task = (async () => {
+    try {
+      const res = await smartFetch(req.url, {
+        method: 'GET',
+        headers: req.headers,
+      });
+      if (!res.ok) return null;
+      const buf = await res.arrayBuffer();
+      if (buf.byteLength === 0) return null;
+      const mime =
+        res.headers.get('content-type')?.split(';')[0].trim() ||
+        inferMimeFromAssetId(assetId);
+      const blob = new Blob([buf], { type: mime });
+      await putAssetBlob(assetId, blob);
+      markAssetSynced(getSyncAssetScopeKey(cfg), assetId);
+      return blob;
+    } catch {
+      return null;
+    } finally {
+      inflightAssetDownloads.delete(inflightKey);
+    }
+  })();
+
+  inflightAssetDownloads.set(inflightKey, task);
+  return task;
+}
+
+export async function syncPendingAssets(
+  db: InwardDB,
+  config: SyncConfig,
+): Promise<{ uploaded: number }> {
+  if (config.provider === 'none') return { uploaded: 0 };
+  const scopeKey = getSyncAssetScopeKey(config);
+  const syncedSet = getSyncedAssetSet(scopeKey);
+  const referenced = collectReferencedAssetIds(db);
+
+  let uploaded = 0;
+  for (const assetId of referenced) {
+    if (syncedSet.has(assetId)) continue;
+    const blob = await getAssetBlob(assetId);
+    if (!blob) continue;
+    try {
+      const didUpload = await uploadAssetToRemote(assetId, blob, config);
+      if (didUpload) uploaded += 1;
+    } catch {
+      // Non-fatal: retry on next sync without blocking text sync
+    }
+  }
+  return { uploaded };
+}
+
+export async function deleteRemoteAsset(
+  assetId: string,
+  config: SyncConfig,
+): Promise<boolean> {
+  const req = buildRemoteAssetRequest(assetId, config);
+  if (!req) return false;
+  try {
+    const res = await smartFetch(req.url, {
+      method: 'DELETE',
+      headers: req.headers,
+    });
+    if (res.ok || res.status === 404) {
+      unmarkAssetSynced(getSyncAssetScopeKey(config), assetId);
+      return res.ok;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export async function findUnusedLocalAssets(db: InwardDB): Promise<{
+  unused: LocalAssetMeta[];
+  totalBytes: number;
+}> {
+  // Keep assets referenced by both active nodes AND trashed nodes (so Trash restore stays lossless)
+  const referenced = new Set(collectReferencedAssetIds(db, { includeTrashed: true }));
+  const allLocal = await listLocalAssets();
+  const unused = allLocal.filter((a) => !referenced.has(a.id));
+  const totalBytes = unused.reduce((sum, a) => sum + a.size, 0);
+  return { unused, totalBytes };
+}
+
+export async function cleanupUnusedAssets(
+  db: InwardDB,
+  config?: SyncConfig,
+): Promise<{
+  deletedLocal: number;
+  deletedRemote: number;
+  freedBytes: number;
+}> {
+  const cfg = config ?? loadSyncConfig();
+  const { unused, totalBytes } = await findUnusedLocalAssets(db);
+  if (unused.length === 0) {
+    return { deletedLocal: 0, deletedRemote: 0, freedBytes: 0 };
+  }
+
+  const ids = unused.map((a) => a.id);
+  const deletedLocal = await deleteLocalAssets(ids);
+
+  let deletedRemote = 0;
+  if (cfg.provider !== 'none') {
+    for (const id of ids) {
+      const ok = await deleteRemoteAsset(id, cfg);
+      if (ok) deletedRemote += 1;
+    }
+  }
+
+  return {
+    deletedLocal,
+    deletedRemote,
+    freedBytes: totalBytes,
+  };
 }

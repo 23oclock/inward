@@ -82,7 +82,6 @@ import {
 } from '@inward/core';
 
 export type ViewMode = 'journals' | 'page';
-export type DeviceOverride = 'auto' | 'desktop' | 'mobile';
 export type MobileComposerMode =
   | { kind: 'create' }
   | { kind: 'edit'; nodeId: string }
@@ -156,7 +155,6 @@ interface InwardState {
   isEditingBlock: boolean;
   cursorRequest: { blockId: string; offset: number; seq: number } | null;
 
-  deviceOverride: DeviceOverride;
   searchOpen: boolean;
   exportOpen: boolean;
   trashOpen: boolean;
@@ -171,7 +169,6 @@ interface InwardState {
   toastMessage: string | null;
 
   init: () => Promise<void>;
-  setDeviceOverride: (mode: DeviceOverride) => void;
   setSearchOpen: (open: boolean) => void;
   setExportOpen: (open: boolean) => void;
   setTrashOpen: (open: boolean) => void;
@@ -456,7 +453,6 @@ export const useInwardStore = create<InwardState>((set, get) => {
     isEditingBlock: false,
     cursorRequest: null,
 
-    deviceOverride: 'auto',
     searchOpen: false,
     exportOpen: false,
     trashOpen: false,
@@ -514,7 +510,6 @@ export const useInwardStore = create<InwardState>((set, get) => {
       }
     },
 
-    setDeviceOverride: (deviceOverride) => set({ deviceOverride }),
     setSearchOpen: (searchOpen) => set({ searchOpen }),
     setExportOpen: (exportOpen) => set({ exportOpen }),
     setTrashOpen: (trashOpen) => set({ trashOpen }),

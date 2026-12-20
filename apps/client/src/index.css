@@ -144,6 +144,22 @@
   color: #78350f;
 }
 
+.inward-image-chip {
+  display: inline;
+  color: #78716c;
+  font-size: 1em;
+  line-height: inherit;
+  padding: 0 3px;
+  border-radius: 4px;
+  background-color: rgba(231, 229, 228, 0.55);
+  cursor: pointer;
+}
+
+.inward-image-chip:hover {
+  color: #44403c;
+  background-color: rgba(231, 229, 228, 0.85);
+}
+
 .inward-todo-btn {
   display: inline-flex;
   align-items: center;

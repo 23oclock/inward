@@ -31,8 +31,54 @@ function sanitizeSpaceId(raw?: string): string {
 
 function setCorsHeaders(res: http.ServerResponse): void {
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, PUT, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+}
+
+const SAFE_ASSET_ID_RE = /^[a-zA-Z0-9_-]+\.[a-zA-Z0-9]{1,8}$/;
+
+function mimeFromAssetId(assetId: string): string {
+  const ext = path.extname(assetId).toLowerCase();
+  switch (ext) {
+    case '.png':
+      return 'image/png';
+    case '.jpg':
+    case '.jpeg':
+      return 'image/jpeg';
+    case '.webp':
+      return 'image/webp';
+    case '.gif':
+      return 'image/gif';
+    case '.svg':
+      return 'image/svg+xml';
+    case '.avif':
+      return 'image/avif';
+    case '.bmp':
+      return 'image/bmp';
+    default:
+      return 'application/octet-stream';
+  }
+}
+
+async function readBinaryBody(
+  req: http.IncomingMessage,
+  maxBytes = 25 * 1024 * 1024,
+): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    req.on('data', (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        reject(new Error('Asset payload too large (max 25MB)'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
 }
 
 function sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
@@ -169,6 +215,92 @@ export function createSyncServer(options: SyncServerOptions = {}): {
         });
       }
       return;
+    }
+
+    // Binary asset endpoints: HEAD / GET / PUT / DELETE /api/assets/:spaceId/:assetId
+    const assetMatch = url.pathname.match(/^\/api\/assets\/([^/]+)\/([^/]+)$/);
+    if (
+      assetMatch &&
+      (req.method === 'HEAD' ||
+        req.method === 'GET' ||
+        req.method === 'PUT' ||
+        req.method === 'DELETE')
+    ) {
+      if (!isAuthorized(req)) {
+        sendJson(res, 401, { ok: false, error: '同步密钥无效或未提供' });
+        return;
+      }
+      const spaceId = sanitizeSpaceId(decodeURIComponent(assetMatch[1]));
+      const assetId = decodeURIComponent(assetMatch[2]);
+      if (!SAFE_ASSET_ID_RE.test(assetId)) {
+        sendJson(res, 400, { ok: false, error: '非法资产文件名' });
+        return;
+      }
+      const assetsDir = path.join(dataDir, spaceId, 'assets');
+      const assetPath = path.join(assetsDir, assetId);
+
+      if (req.method === 'HEAD') {
+        try {
+          const stat = await fs.stat(assetPath);
+          setCorsHeaders(res);
+          res.writeHead(200, {
+            'Content-Type': mimeFromAssetId(assetId),
+            'Content-Length': String(stat.size),
+            'Cache-Control': 'public, max-age=31536000, immutable',
+          });
+          res.end();
+        } catch {
+          res.writeHead(404);
+          res.end();
+        }
+        return;
+      }
+
+      if (req.method === 'GET') {
+        try {
+          const buf = await fs.readFile(assetPath);
+          setCorsHeaders(res);
+          res.writeHead(200, {
+            'Content-Type': mimeFromAssetId(assetId),
+            'Content-Length': String(buf.length),
+            'Cache-Control': 'public, max-age=31536000, immutable',
+          });
+          res.end(buf);
+        } catch {
+          sendJson(res, 404, { ok: false, error: 'Asset not found' });
+        }
+        return;
+      }
+
+      if (req.method === 'PUT') {
+        try {
+          const buf = await readBinaryBody(req);
+          await fs.mkdir(assetsDir, { recursive: true });
+          const tmpPath = `${assetPath}.${Date.now()}.tmp`;
+          await fs.writeFile(tmpPath, buf);
+          await fs.rename(tmpPath, assetPath);
+          sendJson(res, 200, { ok: true, assetId, size: buf.length });
+        } catch (err) {
+          sendJson(res, 400, {
+            ok: false,
+            error: err instanceof Error ? err.message : '资产上传失败',
+          });
+        }
+        return;
+      }
+
+      if (req.method === 'DELETE') {
+        try {
+          await fs.unlink(assetPath);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+            sendJson(res, 500, { ok: false, error: '资产删除失败' });
+            return;
+          }
+        }
+        sendJson(res, 200, { ok: true, assetId });
+        return;
+      }
     }
 
     sendJson(res, 404, { ok: false, error: 'Not Found' });
