@@ -170,6 +170,114 @@ export function mergeInwardDB(local: InwardDB, remote: InwardDB): MergeResult {
     }
   }
 
+  // Deduplicate active journals sharing the same journalDate (e.g. legacy random IDs created offline)
+  const isUntouchedEmpty = (n: InwardNode | undefined): boolean =>
+    Boolean(
+      n &&
+        !n.deletedAt &&
+        n.content.trim() === '' &&
+        n.children.length === 0 &&
+        n.tags.length === 0 &&
+        !n.viewConfig &&
+        Object.keys(n.properties ?? {}).length === 0,
+    );
+
+  const rewriteSubtreeRootId = (nodeId: string, newRootId: string, ts: number) => {
+    const stack = [nodeId];
+    const visited = new Set<string>();
+    while (stack.length > 0) {
+      const curId = stack.pop()!;
+      if (visited.has(curId)) continue;
+      visited.add(curId);
+      const cur = nextNodes[curId];
+      if (!cur) continue;
+      if (cur.rootId !== newRootId) {
+        nextNodes[curId] = { ...cur, rootId: newRootId, updatedAt: Math.max(cur.updatedAt, ts) };
+      }
+      for (const cid of cur.children) stack.push(cid);
+    }
+  };
+
+  const journalsByDate = new Map<string, InwardNode[]>();
+  for (const node of Object.values(nextNodes)) {
+    if (!node.deletedAt && node.parentId === null && node.isJournal && node.journalDate) {
+      const group = journalsByDate.get(node.journalDate) ?? [];
+      group.push(node);
+      journalsByDate.set(node.journalDate, group);
+    }
+  }
+
+  for (const [dateStr, group] of journalsByDate.entries()) {
+    if (group.length <= 1) continue;
+    const canonicalId = `journal_${dateStr}`;
+    group.sort((a, b) => {
+      if (a.id === canonicalId) return -1;
+      if (b.id === canonicalId) return 1;
+      return a.createdAt - b.createdAt || a.id.localeCompare(b.id);
+    });
+
+    const now = Date.now();
+    const survivor = group[0];
+    const mergedChildren = [...survivor.children];
+    const seenChildIds = new Set(mergedChildren);
+
+    for (let i = 1; i < group.length; i++) {
+      const dup = group[i];
+      for (const cid of dup.children) {
+        const child = nextNodes[cid];
+        if (!child || child.deletedAt) continue;
+        if (!seenChildIds.has(cid)) {
+          seenChildIds.add(cid);
+          mergedChildren.push(cid);
+        }
+        nextNodes[cid] = {
+          ...child,
+          parentId: survivor.id,
+          rootId: survivor.id,
+          updatedAt: Math.max(child.updatedAt, now),
+        };
+        rewriteSubtreeRootId(cid, survivor.id, now);
+      }
+      nextNodes[dup.id] = {
+        ...dup,
+        children: [],
+        deletedAt: now,
+        updatedAt: Math.max(dup.updatedAt, now),
+      };
+    }
+
+    // Drop redundant untouched empty placeholder children after merging duplicate journals
+    const activeMerged = mergedChildren.filter((cid) => nextNodes[cid] && !nextNodes[cid].deletedAt);
+    const hasNonEmpty = activeMerged.some((cid) => !isUntouchedEmpty(nextNodes[cid]));
+    const cleanedChildren: string[] = [];
+    let keptOneEmpty = false;
+    for (const cid of activeMerged) {
+      const child = nextNodes[cid];
+      if (isUntouchedEmpty(child)) {
+        if (!hasNonEmpty && !keptOneEmpty) {
+          keptOneEmpty = true;
+          cleanedChildren.push(cid);
+        } else {
+          nextNodes[cid] = {
+            ...child,
+            deletedAt: now,
+            updatedAt: Math.max(child.updatedAt, now),
+          };
+        }
+      } else {
+        cleanedChildren.push(cid);
+      }
+    }
+
+    nextNodes[survivor.id] = {
+      ...nextNodes[survivor.id],
+      children: cleanedChildren,
+      updatedAt: Math.max(survivor.updatedAt, now),
+    };
+    changedLocal = true;
+    changedRemote = true;
+  }
+
   const propRes = mergePropertyDefs(local.propertyDefs ?? {}, remote.propertyDefs ?? {});
 
   return {

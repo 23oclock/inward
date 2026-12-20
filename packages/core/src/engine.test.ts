@@ -1124,3 +1124,51 @@ test('progressive Ctrl+A upward selection, batch delete, and lossless subtree co
   const seed = createSeedDB();
   assert.equal(seed.nodes[DEFAULT_ALL_PAGES_VIEW_ID]?.content, '页面');
 });
+
+test('sync uses deterministic journal IDs and auto-deduplicates legacy duplicate journals', () => {
+  // 1) Two fresh offline devices opening the same day share identical deterministic journal ID
+  const devA = ensureJournalNode(createEmptyDB(), '2026-12-20');
+  const devB = ensureJournalNode(createEmptyDB(), '2026-12-20');
+  assert.equal(devA.node.id, 'journal_2026-12-20');
+  assert.equal(devB.node.id, 'journal_2026-12-20');
+
+  const dbA = createChildNode(devA.db, devA.node.id, '来自电脑的记录').db;
+  const dbB = createChildNode(devB.db, devB.node.id, '来自手机的记录').db;
+  const mergedDeterministic = mergeInwardDB(dbA, dbB);
+  const journalsDet = Object.values(mergedDeterministic.db.nodes).filter(
+    (n) => !n.deletedAt && n.parentId === null && n.isJournal && n.journalDate === '2026-12-20',
+  );
+  assert.equal(journalsDet.length, 1);
+  const detTexts = journalsDet[0].children.map((id) => mergedDeterministic.db.nodes[id]?.content);
+  assert.ok(detTexts.includes('来自电脑的记录'));
+  assert.ok(detTexts.includes('来自手机的记录'));
+
+  // 2) Legacy random-ID duplicate journals for the same date auto-deduplicate and preserve all content
+  const legacyA = ensureRootNode(createEmptyDB(), '2026-12-20', {
+    isJournal: true,
+    journalDate: '2026-12-20',
+    id: 'legacy_a',
+    firstChildId: 'legacy_a_empty',
+  });
+  const legacyB = ensureRootNode(createEmptyDB(), '2026-12-20', {
+    isJournal: true,
+    journalDate: '2026-12-20',
+    id: 'legacy_b',
+    firstChildId: 'legacy_b_empty',
+  });
+  const legacyADb = createChildNode(legacyA.db, legacyA.node.id, '旧电脑条目').db;
+  const legacyBDb = createChildNode(legacyB.db, legacyB.node.id, '旧手机条目').db;
+
+  const deduped = mergeInwardDB(legacyADb, legacyBDb);
+  const activeJournals = Object.values(deduped.db.nodes).filter(
+    (n) => !n.deletedAt && n.parentId === null && n.isJournal && n.journalDate === '2026-12-20',
+  );
+  assert.equal(activeJournals.length, 1);
+  const survivor = activeJournals[0];
+  const contents = survivor.children.map((id) => deduped.db.nodes[id]?.content);
+  assert.deepEqual(contents.sort(), ['旧手机条目', '旧电脑条目']);
+  for (const cid of survivor.children) {
+    assert.equal(deduped.db.nodes[cid]?.parentId, survivor.id);
+    assert.equal(deduped.db.nodes[cid]?.rootId, survivor.id);
+  }
+});

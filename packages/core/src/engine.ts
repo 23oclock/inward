@@ -232,7 +232,7 @@ export function findRootNodeByTitle(
 export function ensureRootNode(
   db: InwardDB,
   title: string,
-  options?: { isJournal?: boolean; journalDate?: string },
+  options?: { isJournal?: boolean; journalDate?: string; id?: string; firstChildId?: string },
 ): { db: InwardDB; node: InwardNode } {
   const trimmed = title.trim();
   const existing = findRootNodeByTitle(db, trimmed);
@@ -241,8 +241,12 @@ export function ensureRootNode(
   }
 
   const now = Date.now();
-  const rootId = createId();
-  const firstChildId = createId();
+  const rootId =
+    options?.id && !db.nodes[options.id] ? options.id : createId();
+  const firstChildId =
+    options?.firstChildId && !db.nodes[options.firstChildId]
+      ? options.firstChildId
+      : createId();
   const firstChild = makeChildNode(rootId, rootId, '', now, firstChildId);
 
   const rootNode: InwardNode = {
@@ -286,7 +290,13 @@ export function ensureJournalNode(
   );
   if (existing) return { db, node: existing };
 
-  return ensureRootNode(db, dateStr, { isJournal: true, journalDate: dateStr });
+  // Deterministic IDs prevent duplicate journals when two offline devices open the same day
+  return ensureRootNode(db, dateStr, {
+    isJournal: true,
+    journalDate: dateStr,
+    id: `journal_${dateStr}`,
+    firstChildId: `journal_init_${dateStr}`,
+  });
 }
 
 function escapeRegExp(s: string): string {
