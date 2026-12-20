@@ -119,7 +119,16 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({ isMobile }) => {
                 journal.journalDate && journal.journalDate !== todayDate,
               );
               return (
-                <article key={journal.id} className="py-5 first:pt-0">
+                <article
+                  key={journal.id}
+                  className={`py-5 first:pt-0 ${
+                    !isHistorical
+                      ? isMobile
+                        ? 'min-h-[calc(100dvh-56px)]'
+                        : 'min-h-[calc(100vh-120px)]'
+                      : ''
+                  }`}
+                >
                   <div
                     className={`group mb-2 flex items-center justify-between gap-2 ${titleInset}`}
                   >
