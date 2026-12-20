@@ -71,18 +71,95 @@ async function smartFetch(
   const win = window as Window & { __TAURI_INTERNALS__?: unknown };
   if (win.__TAURI_INTERNALS__) {
     try {
-      const modName = '@tauri-apps/plugin-http';
-      const mod = (await import(/* @vite-ignore */ modName)) as {
-        fetch?: typeof window.fetch;
-      };
+      const mod = await import('@tauri-apps/plugin-http');
       if (typeof mod.fetch === 'function') {
         return mod.fetch(input, init);
       }
     } catch {
-      // Fallback to standard fetch if plugin not installed in web build
+      // Fallback to standard fetch in pure web builds
     }
   }
   return window.fetch(input, init);
+}
+
+/**
+ * Encode a SyncConfig into a compact, UTF-8 safe pairing code (`inward-sync:v1:...`)
+ * so desktop and mobile can pair in one paste without retyping URLs or app passwords.
+ */
+export function encodeSyncPairingCode(config: SyncConfig): string {
+  const payload = {
+    v: 1,
+    provider: config.provider,
+    autoSync: config.autoSync,
+    serverUrl: config.serverUrl,
+    spaceId: config.spaceId,
+    token: config.token,
+    webdavUrl: config.webdavUrl,
+    webdavUsername: config.webdavUsername,
+    webdavPassword: config.webdavPassword,
+    webdavFilename: config.webdavFilename,
+  };
+  const bytes = new TextEncoder().encode(JSON.stringify(payload));
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  const b64url = btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return `inward-sync:v1:${b64url}`;
+}
+
+export function decodeSyncPairingCode(raw: string): SyncConfig | null {
+  const trimmed = raw.trim();
+  const prefix = 'inward-sync:v1:';
+  if (!trimmed.startsWith(prefix)) return null;
+  try {
+    const b64 = trimmed
+      .slice(prefix.length)
+      .replace(/-/g, '+')
+      .replace(/_/g, '/');
+    const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
+    const bin = atob(b64 + pad);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const parsed = JSON.parse(new TextDecoder().decode(bytes)) as Partial<SyncConfig> & {
+      v?: number;
+    };
+    if (
+      parsed.v !== 1 ||
+      (parsed.provider !== 'webdav' &&
+        parsed.provider !== 'sync-server' &&
+        parsed.provider !== 'none')
+    ) {
+      return null;
+    }
+    return {
+      ...DEFAULT_SYNC_CONFIG,
+      provider: parsed.provider,
+      autoSync: parsed.autoSync ?? true,
+      serverUrl: typeof parsed.serverUrl === 'string' ? parsed.serverUrl : DEFAULT_SYNC_CONFIG.serverUrl,
+      spaceId: typeof parsed.spaceId === 'string' ? parsed.spaceId : DEFAULT_SYNC_CONFIG.spaceId,
+      token: typeof parsed.token === 'string' ? parsed.token : '',
+      webdavUrl: typeof parsed.webdavUrl === 'string' ? parsed.webdavUrl : '',
+      webdavUsername: typeof parsed.webdavUsername === 'string' ? parsed.webdavUsername : '',
+      webdavPassword: typeof parsed.webdavPassword === 'string' ? parsed.webdavPassword : '',
+      webdavFilename:
+        typeof parsed.webdavFilename === 'string' && parsed.webdavFilename.trim()
+          ? parsed.webdavFilename
+          : DEFAULT_SYNC_CONFIG.webdavFilename,
+      lastSyncedAt: 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function ensureWebDavDirectory(
+  baseUrl: string,
+  headers: Record<string, string>,
+): Promise<void> {
+  try {
+    await smartFetch(`${baseUrl}/`, { method: 'MKCOL', headers });
+  } catch {
+    // Ignore MKCOL errors (e.g. 405 Method Not Allowed when directory already exists)
+  }
 }
 
 function encodeBasicAuth(user: string, pass: string): string {
@@ -139,6 +216,16 @@ export async function testSyncConnection(
               ? '连接成功（远端尚无同步文件，首次同步将自动创建）'
               : '连接成功，已检测到远端同步文件',
         };
+      }
+      if (res.status === 409) {
+        await ensureWebDavDirectory(base, headers);
+        const retry = await smartFetch(fileUrl, { method: 'GET', headers });
+        if (retry.ok || retry.status === 404) {
+          return {
+            ok: true,
+            message: '连接成功，已自动创建远端目录，可以开始同步',
+          };
+        }
       }
       if (res.status === 401 || res.status === 403) {
         return { ok: false, message: 'WebDAV 认证失败，请检查账号或应用专用密码' };
@@ -251,14 +338,19 @@ export async function executeSync(
       : { db: localDb, changedLocal: false, changedRemote: true, mergedCount: 0 };
 
     if (!remoteDb || merged.changedRemote) {
-      const putRes = await smartFetch(fileUrl, {
+      const putInit: RequestInit = {
         method: 'PUT',
         headers: {
           ...headers,
           'Content-Type': 'application/json; charset=utf-8',
         },
         body: JSON.stringify(merged.db),
-      });
+      };
+      let putRes = await smartFetch(fileUrl, putInit);
+      if (putRes.status === 404 || putRes.status === 409) {
+        await ensureWebDavDirectory(base, headers);
+        putRes = await smartFetch(fileUrl, putInit);
+      }
       if (!putRes.ok) {
         throw new Error(`上传到 WebDAV 失败 (HTTP ${putRes.status})`);
       }

@@ -48,6 +48,7 @@ import {
   insertNodeSubtrees,
   liftNodeInlineTags,
   makeChildNode,
+  mergeInwardDB,
   mergeNodeWithPrev,
   moveNodeDown,
   moveNodeToTarget,
@@ -539,13 +540,23 @@ export const useInwardStore = create<InwardState>((set, get) => {
         const updatedCfg: SyncConfig = { ...cfg, lastSyncedAt: res.syncedAt };
         saveSyncConfig(updatedCfg);
 
-        if (res.changedLocal) {
+        // Re-merge with latest local state so edits typed during the async network round-trip are never lost
+        const latestLocal = get().db;
+        const finalMerged = res.changedLocal
+          ? mergeInwardDB(latestLocal, res.db)
+          : { db: latestLocal, changedLocal: false, changedRemote: false, mergedCount: 0 };
+
+        if (res.changedLocal || finalMerged.changedLocal) {
+          const safeDb = ensureJournalNode(
+            ensureSystemViewNodes(finalMerged.db),
+            getTodayDateString(),
+          ).db;
           set({
-            db: res.db,
+            db: safeDb,
             syncConfig: updatedCfg,
             syncStatus: 'synced',
           });
-          scheduleSave(res.db);
+          scheduleSave(safeDb);
         } else {
           set({
             syncConfig: updatedCfg,

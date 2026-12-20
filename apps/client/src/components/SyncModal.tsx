@@ -1,8 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2,
+  ClipboardPaste,
   Cloud,
   CloudOff,
+  Copy,
   FolderSync,
   RefreshCw,
   Server,
@@ -12,6 +14,8 @@ import { useInwardStore } from '../store/useInwardStore';
 import {
   type SyncConfig,
   type SyncProviderType,
+  decodeSyncPairingCode,
+  encodeSyncPairingCode,
   testSyncConnection,
 } from '../utils/syncClient';
 
@@ -29,11 +33,15 @@ export const SyncModal: React.FC = () => {
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(
     null,
   );
+  const [importOpen, setImportOpen] = useState(false);
+  const [pairingInput, setPairingInput] = useState('');
 
   useEffect(() => {
     if (syncOpen) {
       setDraft(syncConfig);
       setTestResult(null);
+      setImportOpen(false);
+      setPairingInput('');
     }
   }, [syncOpen, syncConfig]);
 
@@ -71,6 +79,37 @@ export const SyncModal: React.FC = () => {
 
   const handleSaveAndSync = async () => {
     updateSyncConfig(draft);
+    await syncNow(true);
+  };
+
+  const handleCopyPairingCode = async () => {
+    if (draft.provider === 'none') {
+      setTestResult({ ok: false, message: '请先配置 WebDAV 或同步服务器后再导出配对口令' });
+      return;
+    }
+    const code = encodeSyncPairingCode(draft);
+    try {
+      await navigator.clipboard.writeText(code);
+      setTestResult({
+        ok: true,
+        message: '已复制配对口令（含账号密钥，请勿公开分享），在手机端粘贴即可一键配对',
+      });
+    } catch {
+      setTestResult({ ok: false, message: '复制失败，请检查剪贴板权限' });
+    }
+  };
+
+  const handleImportPairingCode = async () => {
+    const decoded = decodeSyncPairingCode(pairingInput);
+    if (!decoded) {
+      setTestResult({ ok: false, message: '配对口令格式无效，请确认完整粘贴了 inward-sync:v1:... 文本' });
+      return;
+    }
+    setDraft(decoded);
+    updateSyncConfig(decoded);
+    setImportOpen(false);
+    setPairingInput('');
+    setTestResult({ ok: true, message: '配对口令已导入，正在同步...' });
     await syncNow(true);
   };
 
@@ -194,6 +233,46 @@ export const SyncModal: React.FC = () => {
 
           {draft.provider === 'webdav' && (
             <div className="space-y-3 rounded-xl border border-stone-200/80 bg-[#fbfaf8] p-3.5">
+              {/* Quick presets for popular WebDAV providers */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] text-stone-400">快捷预设：</span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setDraft({
+                      ...draft,
+                      webdavUrl: 'https://dav.jianguoyun.com/dav/Inward',
+                    })
+                  }
+                  className="rounded-md border border-stone-200 bg-white px-2 py-0.5 text-[11px] text-stone-600 hover:bg-stone-100"
+                >
+                  坚果云
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setDraft({
+                      ...draft,
+                      webdavUrl: 'https://your-nextcloud.com/remote.php/dav/files/USER/Inward',
+                    })
+                  }
+                  className="rounded-md border border-stone-200 bg-white px-2 py-0.5 text-[11px] text-stone-600 hover:bg-stone-100"
+                >
+                  Nextcloud
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setDraft({
+                      ...draft,
+                      webdavUrl: 'https://your-nas:5244/dav/Inward',
+                    })
+                  }
+                  className="rounded-md border border-stone-200 bg-white px-2 py-0.5 text-[11px] text-stone-600 hover:bg-stone-100"
+                >
+                  Alist / NAS
+                </button>
+              </div>
               <div>
                 <label className="mb-1 block text-xs font-medium text-stone-600">
                   WebDAV 目录地址
@@ -206,7 +285,7 @@ export const SyncModal: React.FC = () => {
                   className="w-full rounded-lg border border-stone-200 bg-white px-3 py-1.5 text-sm text-stone-800 outline-none focus:border-amber-500"
                 />
               </div>
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 <div>
                   <label className="mb-1 block text-xs font-medium text-stone-600">
                     用户名 / 邮箱
@@ -226,6 +305,7 @@ export const SyncModal: React.FC = () => {
                     type="password"
                     value={draft.webdavPassword}
                     onChange={(e) => setDraft({ ...draft, webdavPassword: e.target.value })}
+                    placeholder="坚果云请填第三方应用密码"
                     className="w-full rounded-lg border border-stone-200 bg-white px-3 py-1.5 text-sm text-stone-800 outline-none focus:border-amber-500"
                   />
                 </div>
@@ -241,11 +321,61 @@ export const SyncModal: React.FC = () => {
                   className="w-full rounded-lg border border-stone-200 bg-white px-3 py-1.5 text-sm text-stone-800 outline-none focus:border-amber-500"
                 />
               </div>
-              <p className="text-[11px] text-stone-400">
-                提示：在桌面端 / 手机原生 App（Tauri）下自动绕过浏览器 CORS 限制，可直连坚果云等任意 WebDAV 网盘。
+              <p className="text-[11px] leading-relaxed text-stone-400">
+                坚果云路径：网页版「账户信息 → 安全选项 → 第三方应用管理 → 添加应用」获取应用密码；首次同步会自动创建 <code className="rounded bg-stone-200/60 px-1">Inward</code> 目录。
               </p>
             </div>
           )}
+
+          {/* One-click pairing code export / import for desktop <-> phone */}
+          <div className="rounded-xl border border-stone-200/70 bg-stone-50/50 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-medium text-stone-700">多端一键配对口令</span>
+              <div className="flex items-center gap-1.5">
+                {draft.provider !== 'none' && (
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyPairingCode()}
+                    className="inline-flex items-center gap-1 rounded-lg border border-stone-200 bg-white px-2.5 py-1 text-[11.5px] text-stone-700 hover:bg-stone-100"
+                  >
+                    <Copy size={12} />
+                    <span>复制配对口令</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setImportOpen((v) => !v)}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11.5px] ${
+                    importOpen
+                      ? 'border-stone-800 bg-stone-900 text-white'
+                      : 'border-stone-200 bg-white text-stone-700 hover:bg-stone-100'
+                  }`}
+                >
+                  <ClipboardPaste size={12} />
+                  <span>粘贴口令导入</span>
+                </button>
+              </div>
+            </div>
+            {importOpen && (
+              <div className="mt-2.5 flex flex-col gap-2 sm:flex-row">
+                <input
+                  type="text"
+                  value={pairingInput}
+                  onChange={(e) => setPairingInput(e.target.value)}
+                  placeholder="粘贴 inward-sync:v1:... 配对口令"
+                  className="min-w-0 flex-1 rounded-lg border border-stone-200 bg-white px-3 py-1.5 text-xs text-stone-800 outline-none focus:border-amber-500"
+                />
+                <button
+                  type="button"
+                  disabled={!pairingInput.trim()}
+                  onClick={() => void handleImportPairingCode()}
+                  className="shrink-0 rounded-lg bg-stone-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-stone-700 disabled:opacity-40"
+                >
+                  导入并同步
+                </button>
+              </div>
+            )}
+          </div>
 
           {draft.provider !== 'none' && (
             <label className="flex cursor-pointer items-center justify-between rounded-xl border border-stone-200/70 px-3.5 py-2.5">

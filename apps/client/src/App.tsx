@@ -118,14 +118,21 @@ export const App: React.FC = () => {
         void s.syncNow(false);
       }
     };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        triggerIfEnabled();
+      }
+    };
     triggerIfEnabled();
     const timer = setInterval(triggerIfEnabled, 30000);
     window.addEventListener('focus', triggerIfEnabled);
     window.addEventListener('online', triggerIfEnabled);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       clearInterval(timer);
       window.removeEventListener('focus', triggerIfEnabled);
       window.removeEventListener('online', triggerIfEnabled);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, [ready]);
 
