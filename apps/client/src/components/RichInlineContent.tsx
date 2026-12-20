@@ -12,6 +12,8 @@ interface RichInlineContentProps {
   content: string;
   /** Strip leading TODO/DOING/etc. prefix (e.g. inside TasksView where checkbox is rendered separately) */
   stripTodoPrefix?: boolean;
+  /** Hide inline #tag tokens (e.g. inside table title cells where $tags has its own column) */
+  hideInlineTags?: boolean;
   /** Keep display math compact/inline (e.g. inside inline block-ref pills or breadcrumbs) */
   inlineOnly?: boolean;
   /** Disable nested link clicks (when parent element itself is a click target) */
@@ -90,11 +92,11 @@ export function renderRichInlineToHtml(
           if (depth >= 2) {
             return `<span class="inward-block-ref">...</span>`;
           }
-          const target = db.blocks[tok.blockId];
+          const target = db.nodes[tok.blockId];
           const inner =
             target && !target.deletedAt
               ? renderRichInlineToHtml(target.content, db, depth + 1)
-              : '（已删除的块）';
+              : '（已删除的节点）';
           return `<span class="inward-block-ref">${inner}</span>`;
         }
         case 'tag':
@@ -124,6 +126,7 @@ export const RichInlineContent: React.FC<RichInlineContentProps> = React.memo(
   ({
     content,
     stripTodoPrefix = true,
+    hideInlineTags = false,
     inlineOnly = false,
     interactiveLinks = false,
     depth = 0,
@@ -190,7 +193,7 @@ export const RichInlineContent: React.FC<RichInlineContentProps> = React.memo(
               );
             }
             case 'block-ref': {
-              const target = useInwardStore.getState().db.blocks[tok.blockId];
+              const target = useInwardStore.getState().db.nodes[tok.blockId];
               return (
                 <span
                   key={idx}
@@ -200,7 +203,7 @@ export const RichInlineContent: React.FC<RichInlineContentProps> = React.memo(
                       ? (e) => {
                           e.stopPropagation();
                           if (e.shiftKey) {
-                            openInRightSidebar('block', tok.blockId);
+                            openInRightSidebar(tok.blockId);
                           } else {
                             zoomToBlock(tok.blockId);
                           }
@@ -220,12 +223,13 @@ export const RichInlineContent: React.FC<RichInlineContentProps> = React.memo(
                       depth={depth + 1}
                     />
                   ) : (
-                    '（已删除的块）'
+                    '（已删除的节点）'
                   )}
                 </span>
               );
             }
             case 'tag':
+              if (hideInlineTags) return null;
               return (
                 <span
                   key={idx}

@@ -5,73 +5,181 @@ export type TodoStatus =
   | 'SOMEDAY'
   | 'DONE'
   | 'CANCELED';
+
 export type TaskPriority = 'high' | 'medium' | 'low';
 
-export interface Page {
+export type PropertyType =
+  | 'text'
+  | 'number'
+  | 'select'
+  | 'multi_select'
+  | 'date'
+  | 'checkbox'
+  | 'node_link';
+
+export type PropertyValue = string | number | boolean | string[] | null;
+
+export type PropertyColor =
+  | 'stone'
+  | 'amber'
+  | 'emerald'
+  | 'sky'
+  | 'violet'
+  | 'rose';
+
+export interface SelectOption {
   id: string;
-  title: string;
-  normalizedTitle: string;
-  isJournal: boolean;
-  /** YYYY-MM-DD when isJournal is true */
+  label: string;
+  color: PropertyColor;
+}
+
+export interface PropertyDef {
+  id: string;
+  name: string;
+  type: PropertyType;
+  options?: SelectOption[];
+  createdAt: number;
+}
+
+/**
+ * Everything is a Node (Entity + orthogonal Traits):
+ * - parentId === null -> top-level Page, Journal, Tag (Supertag), or standalone View node
+ * - parentId !== null -> outline block, task, or inline embedded View node
+ */
+export interface InwardNode {
+  id: string;
+  parentId: string | null;
+  /** ID of the owning top-level root node (equals `id` when parentId === null) */
+  rootId: string;
+  children: string[];
+  /** Node body text (for top-level nodes, this is the page/tag/view title) */
+  content: string;
+  /** Normalized title for top-level nodes (used for [[title]] and #tag lookup) */
+  normalizedTitle?: string;
+  isJournal?: boolean;
+  /** YYYY-MM-DD when this node is a Journal */
   journalDate?: string;
-  rootBlockIds: string[];
+
+  /** Whether this node (of any kind: page, view, journal, tag, or block) is starred in the sidebar */
+  favorited?: boolean;
+  /** Whether this node renders in wide / full-width canvas mode (available equally to all nodes) */
+  fullWidth?: boolean;
+  /** Built-in system node protection (e.g. default Tasks / All Pages / system tag nodes cannot be deleted) */
+  isSystem?: boolean;
+  /** When present, identifies this node as the canonical system Supertag node (e.g. '任务', '页面', '日记') */
+  systemTag?: SystemTag;
+  /** When present, this node carries a live multi-dimensional view query (standalone or inline embedded) */
+  viewConfig?: NodeViewConfig;
+  /** Optional saved view overrides for this node's automatic Supertag aggregation table */
+  tagViewConfig?: NodeViewConfig;
+
+  collapsed: boolean;
+  /** Normalized [[title]] and #tag references inside content */
+  refs: string[];
+  /** Referenced node UUIDs via [[node-id]] inside content */
+  nodeRefs: string[];
+  /** Normalized #tags inside content */
+  tags: string[];
+
+  /** Unified schema-backed custom properties (PropertyDef.id -> PropertyValue) */
+  properties: Record<string, PropertyValue>;
+  /** When this root node acts as a #Supertag, default PropertyDef IDs inherited by tagged nodes */
+  schemaPropertyIds?: string[];
+  /** Parent Supertag node IDs this tag inherits schema properties from (and aggregates polymorphically into) */
+  extendsTagIds?: string[];
+
+  /** GTD task metadata */
+  scheduled?: string | null;
+  deadline?: string | null;
+  priority?: TaskPriority | null;
+  completedAt?: number | null;
+
   createdAt: number;
   updatedAt: number;
   deletedAt?: number | null;
 }
 
-export interface Block {
+export type FilterOperator =
+  | 'eq'
+  | 'neq'
+  | 'contains'
+  | 'is_empty'
+  | 'is_not_empty'
+  | 'gt'
+  | 'lt';
+
+export interface ViewFilterRule {
   id: string;
-  pageId: string;
-  parentId: string | null;
-  children: string[];
-  content: string;
-  collapsed: boolean;
-  /** Normalized titles of [[Page]] references inside content */
-  refs: string[];
-  /** Referenced block UUIDs via [[block-id]] inside content */
-  blockRefs?: string[];
-  /** Normalized #tags inside content */
-  tags: string[];
-  /** GTD scheduled execution date (YYYY-MM-DD) */
-  scheduled?: string | null;
-  /** GTD hard deadline date (YYYY-MM-DD) */
-  deadline?: string | null;
-  /** Task priority */
-  priority?: TaskPriority | null;
-  /** Timestamp when marked DONE */
-  completedAt?: number | null;
+  /** Built-in field ($title, $kind, $tags, $root, $status, $priority, $scheduled, $deadline, $backlinks, $children, $updatedAt) or PropertyDef.id */
+  field: string;
+  operator: FilterOperator;
+  value?: PropertyValue;
+}
+
+export interface ViewSortRule {
+  field: string;
+  direction: 'asc' | 'desc';
+}
+
+export interface ViewColumnConfig {
+  field: string;
+  visible: boolean;
+  width?: number;
+}
+
+export type SystemTag = '页面' | '节点' | '任务' | '日记' | '视图' | '标签';
+export type NodeKind = SystemTag;
+
+export type DatabaseViewScope = 'roots' | 'nodes' | 'tasks' | 'views' | 'all';
+
+export interface NodeViewConfig {
+  /** @deprecated Kept optional for legacy snapshot migration; filtering is driven by `filters` (`$kind`). */
+  scope?: DatabaseViewScope;
+  layout: 'table' | 'list';
+  filters: ViewFilterRule[];
+  sorts: ViewSortRule[];
+  groupBy: string | null;
+  columns: ViewColumnConfig[];
+}
+
+/**
+ * Projected view descriptor backed by a view InwardNode (or dynamic Supertag query).
+ */
+export interface DatabaseView extends NodeViewConfig {
+  id: string;
+  name: string;
+  favorited?: boolean;
   createdAt: number;
   updatedAt: number;
-  deletedAt?: number | null;
 }
 
 export interface InwardDB {
-  version: number;
-  pages: Record<string, Page>;
-  blocks: Record<string, Block>;
+  version: 2;
+  /** Unified node table: Pages, Journals, Tags (Supertags), Views, Blocks, and Tasks */
+  nodes: Record<string, InwardNode>;
+  propertyDefs: Record<string, PropertyDef>;
 }
 
 export interface LinkedReferenceItem {
-  block: Block;
-  ancestors: Block[];
+  node: InwardNode;
+  ancestors: InwardNode[];
 }
 
 export interface LinkedReferenceGroup {
-  sourcePage: Page;
+  sourceRoot: InwardNode;
   items: LinkedReferenceItem[];
 }
 
 export interface SearchResult {
-  type: 'page' | 'block';
-  page: Page;
-  block?: Block;
+  kind: 'root' | 'node';
+  root: InwardNode;
+  node: InwardNode;
   snippet: string;
 }
 
 export interface GtdTaskItem {
-  block: Block;
-  page: Page;
+  node: InwardNode;
+  root: InwardNode;
   status: TodoStatus;
   text: string;
   isOverdue: boolean;
@@ -89,10 +197,61 @@ export interface GtdTaskBuckets {
   all: GtdTaskItem[];
 }
 
-export interface BlockOperationResult {
+export interface NodeOperationResult {
   db: InwardDB;
-  focusBlockId?: string;
+  focusNodeId?: string;
   cursorOffset?: number;
+}
+
+export interface SerializedNodeSubtree {
+  content: string;
+  collapsed?: boolean;
+  tags?: string[];
+  scheduled?: string | null;
+  deadline?: string | null;
+  priority?: TaskPriority | null;
+  properties?: Record<string, PropertyValue>;
+  viewConfig?: NodeViewConfig;
+  children: SerializedNodeSubtree[];
+}
+
+export interface InwardClipboardPayload {
+  format: 'inward-nodes-v1';
+  nodes: SerializedNodeSubtree[];
+  propertyDefs?: Record<string, PropertyDef>;
+}
+
+export interface TrashedNodeItem {
+  node: InwardNode;
+  /** null for trashed top-level root nodes; owning root node for trashed child subtrees */
+  ownerRoot: InwardNode | null;
+  descendantCount: number;
+  deletedAt: number;
+}
+
+export interface TrashSummary {
+  roots: TrashedNodeItem[];
+  children: TrashedNodeItem[];
+  totalCount: number;
+}
+
+export interface TableRow {
+  node: InwardNode;
+  root: InwardNode;
+  isRoot: boolean;
+  displayTitle: string;
+  status: TodoStatus | null;
+  isOverdue: boolean;
+  tags: string[];
+  backlinksCount: number;
+  childCount: number;
+  progress: { total: number; done: number; noteCount: number };
+}
+
+export interface TableGroup {
+  key: string;
+  label: string;
+  rows: TableRow[];
 }
 
 export type InlineToken =

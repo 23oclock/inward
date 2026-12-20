@@ -288,3 +288,66 @@ export function tokenizeInline(text: string, baseOffset = 0): InlineToken[] {
 
   return tokens;
 }
+
+/**
+ * Strip inline `#tag` tokens from node content while preserving TODO prefixes,
+ * Markdown headings (`# Title`), inline code, and LaTeX math untouched.
+ */
+export function stripInlineTagsFromContent(content: string): {
+  cleaned: string;
+  tags: string[];
+} {
+  const todo = parseTodoPrefix(content);
+  const heading = parseHeadingPrefix(todo.rest);
+  const tokens = tokenizeInline(heading.rest);
+
+  const tags: string[] = [];
+  const seen = new Set<string>();
+  let hasTag = false;
+
+  for (const tok of tokens) {
+    if (tok.type === 'tag') {
+      hasTag = true;
+      const norm = normalizeTitle(tok.tag);
+      if (norm && !seen.has(norm)) {
+        seen.add(norm);
+        tags.push(norm);
+      }
+    }
+  }
+
+  if (!hasTag) {
+    return { cleaned: content, tags: [] };
+  }
+
+  // Rebuild body without tag tokens, collapsing adjacent spaces cleanly
+  let body = '';
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok.type === 'tag') continue;
+    const rawPiece =
+      tok.type === 'text'
+        ? tok.value
+        : 'raw' in tok
+          ? tok.raw
+          : heading.rest.slice(tok.rawStart, tok.rawEnd);
+    if (tok.type === 'text' && tok.value.trim() === '') {
+      const prevTok = i > 0 ? tokens[i - 1] : null;
+      const nextTok = i < tokens.length - 1 ? tokens[i + 1] : null;
+      if (prevTok?.type === 'tag' || nextTok?.type === 'tag') {
+        if (body.length > 0 && !/\s$/.test(body) && nextTok && nextTok.type !== 'tag') {
+          body += ' ';
+        }
+        continue;
+      }
+    }
+    body += rawPiece;
+  }
+
+  body = body.replace(/[ \t]+$/gm, '').replace(/^[ \t]+/, '');
+  const prefix =
+    (todo.status ? `${todo.status} ` : '') +
+    (heading.level ? `${'#'.repeat(heading.level)} ` : '');
+  const cleaned = body ? `${prefix}${body}` : todo.status ? `${todo.status} ` : heading.level ? `${'#'.repeat(heading.level)} ` : '';
+  return { cleaned, tags };
+}

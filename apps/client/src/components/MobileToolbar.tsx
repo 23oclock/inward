@@ -1,14 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import {
-  ArrowDown,
-  ArrowUp,
   Calendar,
   Check,
   CheckSquare,
-  IndentDecrease,
-  IndentIncrease,
   Maximize2,
-  PanelRight,
   Pencil,
   Sigma,
   SquareDashedBottom,
@@ -30,11 +25,6 @@ export const MobileToolbar: React.FC = () => {
   const stopEditingBlock = useInwardStore((s) => s.stopEditingBlock);
   const selectBlock = useInwardStore((s) => s.selectBlock);
   const zoomToBlock = useInwardStore((s) => s.zoomToBlock);
-  const openInRightSidebar = useInwardStore((s) => s.openInRightSidebar);
-  const indent = useInwardStore((s) => s.indent);
-  const outdent = useInwardStore((s) => s.outdent);
-  const moveUp = useInwardStore((s) => s.moveUp);
-  const moveDown = useInwardStore((s) => s.moveDown);
   const cycleTaskStatus = useInwardStore((s) => s.cycleTaskStatus);
   const insertWikiLink = useInwardStore((s) => s.insertWikiLink);
   const insertMath = useInwardStore((s) => s.insertMath);
@@ -48,8 +38,11 @@ export const MobileToolbar: React.FC = () => {
     const vv = window.visualViewport;
     if (!vv) return;
     const syncViewport = () => {
-      const offset = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
-      setKeyboardOffset(offset > 60 ? offset : 0);
+      // Compare against layout viewport height (clientHeight), which is what `position: fixed; bottom: 0` anchors to.
+      // Avoids Android Edge/Chrome double-offsetting by browser toolbar height when `window.innerHeight` differs.
+      const layoutHeight = document.documentElement.clientHeight || window.innerHeight;
+      const offset = Math.max(0, Math.round(layoutHeight - (vv.height + vv.offsetTop)));
+      setKeyboardOffset(offset > 80 ? offset : 0);
     };
     syncViewport();
     vv.addEventListener('resize', syncViewport);
@@ -73,22 +66,18 @@ export const MobileToolbar: React.FC = () => {
       onClick: () =>
         isEditingBlock ? stopEditingBlock() : startEditingBlock(activeBlockId),
     },
-    { label: '反缩进', icon: <IndentDecrease size={19} />, onClick: () => outdent(activeBlockId) },
-    { label: '缩进', icon: <IndentIncrease size={19} />, onClick: () => indent(activeBlockId) },
-    { label: '上移', icon: <ArrowUp size={19} />, onClick: () => moveUp(activeBlockId) },
-    { label: '下移', icon: <ArrowDown size={19} />, onClick: () => moveDown(activeBlockId) },
     { label: '待办', icon: <CheckSquare size={18} />, onClick: () => cycleTaskStatus(activeBlockId) },
     { label: '排期', icon: <Calendar size={18} />, onClick: () => setMetaOpen((v) => !v) },
     { label: '引用', icon: <SquareDashedBottom size={18} />, onClick: () => insertWikiLink(activeBlockId) },
     { label: '公式', icon: <Sigma size={18} />, onClick: () => insertMath(activeBlockId) },
     { label: '聚焦', icon: <Maximize2 size={17} />, onClick: () => zoomToBlock(activeBlockId) },
-    { label: '侧栏', icon: <PanelRight size={18} />, onClick: () => openInRightSidebar('block', activeBlockId) },
     { label: '撤销', icon: <Undo2 size={18} />, onClick: () => undo() },
-    { label: '删除', icon: <Trash2 size={17} className="text-rose-500" />, onClick: () => removeBlock(activeBlockId) },
   ];
 
-  // When soft keyboard is open, hug directly above keyboard; otherwise sit cleanly above the 56px bottom nav
-  const bottomPx = keyboardOffset > 0 ? keyboardOffset : 56;
+  // When soft keyboard is open (or editing a block on Android where innerHeight resizes with keyboard),
+  // hug directly above the keyboard (bottom: keyboardOffset || 0); otherwise sit cleanly above the 56px bottom nav.
+  const isKeyboardMode = keyboardOffset > 0 || isEditingBlock;
+  const bottomPx = isKeyboardMode ? keyboardOffset : 56;
 
   return (
     <div
@@ -111,17 +100,18 @@ export const MobileToolbar: React.FC = () => {
           </div>
         </div>
       )}
-      <div className="flex flex-1 items-center overflow-x-auto px-1 [scrollbar-width:none]">
+      <div className="flex flex-1 items-center justify-around overflow-x-auto px-1 [scrollbar-width:none]">
         {actions.map((act) => (
           <button
             key={act.label}
             type="button"
             aria-label={act.label}
+            data-task-meta-trigger={act.label === '排期' ? 'true' : undefined}
             onMouseDown={(e) => {
               e.preventDefault();
               act.onClick();
             }}
-            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-md text-stone-600 active:bg-stone-200/70"
+            className="flex h-11 w-10 shrink-0 items-center justify-center rounded-md text-stone-600 active:bg-stone-200/70"
           >
             {act.icon}
           </button>
@@ -129,12 +119,23 @@ export const MobileToolbar: React.FC = () => {
       </div>
       <button
         type="button"
+        aria-label="删除"
+        onMouseDown={(e) => {
+          e.preventDefault();
+          removeBlock(activeBlockId);
+        }}
+        className="flex h-11 w-10 shrink-0 items-center justify-center rounded-md text-rose-500 active:bg-rose-50"
+      >
+        <Trash2 size={17} />
+      </button>
+      <button
+        type="button"
         aria-label="取消选中"
         onMouseDown={(e) => {
           e.preventDefault();
           selectBlock(null);
         }}
-        className="flex h-11 w-11 shrink-0 items-center justify-center border-l border-stone-200/80 text-stone-400 active:bg-stone-200/70"
+        className="flex h-11 w-10 shrink-0 items-center justify-center rounded-md text-stone-400 active:bg-stone-200/70"
       >
         <X size={18} />
       </button>

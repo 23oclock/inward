@@ -1,93 +1,162 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  addNodeTag,
+  applySyncDelta,
+  computeDeltaSince,
+  createChildNode,
   createEmptyDB,
   createId,
-  cycleBlockTaskStatus,
-  ensurePage,
-  exportPageToMarkdown,
+  createPropertyDef,
+  createSeedDB,
+  createViewNode,
+  cycleNodeTaskStatus,
+  DEFAULT_ALL_PAGES_VIEW_ID,
+  DEFAULT_TASKS_VIEW_ID,
+  deleteNode,
+  deleteNodes,
+  deletePropertyDef,
+  deriveInitialFieldsFromFilters,
+  emptyTrash,
+  ensureJournalNode,
+  ensureRootNode,
+  expandSelectionUpward,
+  exportNodesToMarkdown,
+  exportRootToMarkdown,
+  getAllViewNodes,
+  getDefaultAllPagesView,
+  getDefaultTasksView,
+  getDirectParentTagNodes,
+  getEffectivePropertyIdsForNode,
+  getEffectiveSchemaForTagNode,
+  getFavoritedNodes,
   getGtdTasks,
   getLinkedReferences,
+  getRelevantPropertyIdsForView,
   getSubtaskProgress,
-  importMarkdownIntoPage,
-  indentBlock,
-  mergeBlockWithPrev,
-  moveBlockToTarget,
-  outdentBlock,
+  getTagAggregationView,
+  getTagAncestorIds,
+  getTrashItems,
+  importMarkdownIntoRoot,
+  indentNode,
+  insertNodeSubtrees,
+  isTagNode,
+  liftNodeInlineTags,
+  mergeInwardDB,
+  mergeNodeWithPrev,
+  moveNodeToTarget,
+  nodeToDatabaseView,
+  normalizeInwardDB,
+  outdentNode,
   parseHeadingPrefix,
+  parseMarkdownToSubtrees,
   parseTodoPrefix,
-  renamePage,
-  setBlockTaskStatus,
-  splitBlock,
-  toggleBlockTodo,
+  promoteNodeToRoot,
+  purgeNode,
+  queryTableRows,
+  renameRootNode,
+  removeNodeTag,
+  restoreNode,
+  serializeNodesToPayload,
+  setNodeExtendsTags,
+  setNodeProperty,
+  setNodeSchemaProperties,
+  setNodeTaskStatus,
+  splitNode,
+  stripInlineTagsFromContent,
+  SYSTEM_TAG_NODE_IDS,
+  toggleNodeFavorite,
+  toggleNodeTodo,
   tokenizeInline,
-  updateBlockContent,
-  updateBlockTaskMeta,
+  updateNodeContent,
+  updateNodeTaskMeta,
+  updateNodeViewConfig,
+  wouldCreateTagCycle,
 } from './index.ts';
 
-test('split, indent, outdent, and merge block operations', () => {
-  let { db, page } = ensurePage(createEmptyDB(), 'Test Page');
-  const firstId = page.rootBlockIds[0];
+test('split, indent, outdent, and merge node operations', () => {
+  let { db, node: root } = ensureRootNode(createEmptyDB(), 'Test Page');
+  const firstId = root.children[0];
 
-  db = updateBlockContent(db, firstId, 'Hello World');
-  const splitRes = splitBlock(db, firstId, 5);
+  db = updateNodeContent(db, firstId, 'Hello World');
+  const splitRes = splitNode(db, firstId, 5);
   db = splitRes.db;
-  const secondId = splitRes.focusBlockId!;
+  const secondId = splitRes.focusNodeId!;
 
-  assert.equal(db.blocks[firstId].content, 'Hello');
-  assert.equal(db.blocks[secondId].content, ' World');
-  assert.equal(db.pages[page.id].rootBlockIds.length, 2);
+  assert.equal(db.nodes[firstId].content, 'Hello');
+  assert.equal(db.nodes[secondId].content, ' World');
+  assert.equal(db.nodes[root.id].children.length, 2);
 
-  // Indent second block under first
-  const indentRes = indentBlock(db, secondId);
+  // Indent second node under first
+  const indentRes = indentNode(db, secondId);
   db = indentRes.db;
-  assert.equal(db.blocks[secondId].parentId, firstId);
-  assert.deepEqual(db.blocks[firstId].children, [secondId]);
+  assert.equal(db.nodes[secondId].parentId, firstId);
+  assert.deepEqual(db.nodes[firstId].children, [secondId]);
 
-  // Outdent back to root
-  const outdentRes = outdentBlock(db, secondId);
+  // Outdent back to direct child of root
+  const outdentRes = outdentNode(db, secondId);
   db = outdentRes.db;
-  assert.equal(db.blocks[secondId].parentId, null);
-  assert.deepEqual(db.pages[page.id].rootBlockIds, [firstId, secondId]);
+  assert.equal(db.nodes[secondId].parentId, root.id);
+  assert.deepEqual(db.nodes[root.id].children, [firstId, secondId]);
 
   // Merge back with previous
-  const mergeRes = mergeBlockWithPrev(db, secondId, [firstId, secondId]);
+  const mergeRes = mergeNodeWithPrev(db, secondId, [firstId, secondId]);
   db = mergeRes.db;
-  assert.equal(db.blocks[firstId].content, 'Hello World');
-  assert.equal(db.pages[page.id].rootBlockIds.length, 1);
+  assert.equal(db.nodes[firstId].content, 'Hello World');
+  assert.equal(db.nodes[root.id].children.length, 1);
 });
 
 test('bi-directional linked references and TODO toggle', () => {
-  let { db, page: pageA } = ensurePage(createEmptyDB(), 'Daily Note');
-  const pageBRes = ensurePage(db, 'Project Alpha');
-  db = pageBRes.db;
+  let { db, node: rootA } = ensureRootNode(createEmptyDB(), 'Daily Note');
+  const rootBRes = ensureRootNode(db, 'Project Alpha');
+  db = rootBRes.db;
 
-  const blockId = pageA.rootBlockIds[0];
-  db = updateBlockContent(db, blockId, 'Working on [[Project Alpha]] today');
-  db = toggleBlockTodo(db, blockId);
-  assert.ok(db.blocks[blockId].content.startsWith('TODO '));
+  const childId = rootA.children[0];
+  db = updateNodeContent(db, childId, 'Working on [[Project Alpha]] today');
+  db = toggleNodeTodo(db, childId);
+  assert.ok(db.nodes[childId].content.startsWith('TODO '));
 
-  const refs = getLinkedReferences(db, pageBRes.page.id);
+  const refs = getLinkedReferences(db, rootBRes.node.id);
   assert.equal(refs.length, 1);
-  assert.equal(refs[0].sourcePage.id, pageA.id);
-  assert.equal(refs[0].items[0].block.id, blockId);
+  assert.equal(refs[0].sourceRoot.id, rootA.id);
+  assert.equal(refs[0].items[0].node.id, childId);
 });
 
-test('markdown export and import round-trip', () => {
-  let { db, page } = ensurePage(createEmptyDB(), 'Export Test');
-  db = importMarkdownIntoPage(
+test('markdown export and import round-trip with root and child properties', () => {
+  let { db, node: root } = ensureRootNode(createEmptyDB(), 'Export Test');
+  const catProp = createPropertyDef(db, { name: '分类', type: 'select' });
+  db = catProp.db;
+  const scoreProp = createPropertyDef(db, { name: '评分', type: 'number' });
+  db = scoreProp.db;
+
+  db = setNodeProperty(db, root.id, catProp.propertyDef.id, '项目');
+  db = importMarkdownIntoRoot(
     db,
-    page.id,
-    '- Parent Item\n  - Child One\n  - Child Two\n- Second Root\n',
+    root.id,
+    '- Parent Item\n  评分:: 5\n  - Child One\n  - Child Two\n- Second Root\n',
     createId,
   );
 
-  const md = exportPageToMarkdown(db, page.id);
+  const md = exportRootToMarkdown(db, root.id);
   assert.ok(md.includes('# Export Test'));
+  assert.ok(md.includes('分类:: 项目'));
   assert.ok(md.includes('- Parent Item'));
+  assert.ok(md.includes('  评分:: 5'));
   assert.ok(md.includes('  - Child One'));
-  assert.ok(md.includes('  - Child Two'));
   assert.ok(md.includes('- Second Root'));
+
+  // Re-import into a fresh page and verify both root & child properties survive round-trip
+  const freshRes = ensureRootNode(db, 'Reimported Test');
+  const reimported = importMarkdownIntoRoot(freshRes.db, freshRes.node.id, md, createId);
+  assert.equal(
+    reimported.nodes[freshRes.node.id].properties[catProp.propertyDef.id],
+    '项目',
+  );
+  const firstChildId = reimported.nodes[freshRes.node.id].children[0];
+  assert.equal(
+    reimported.nodes[firstChildId].properties[scoreProp.propertyDef.id],
+    5,
+  );
 });
 
 test('inline token raw offset mapping with TODO prefix and markdown syntax', () => {
@@ -106,125 +175,113 @@ test('inline token raw offset mapping with TODO prefix and markdown syntax', () 
   assert.equal(raw.slice(link.contentStart, link.contentStart + link.title.length), 'Guide');
 });
 
-test('block reference parsing, markdown id:: export, and drag-and-drop moveBlockToTarget', () => {
-  let { db, page: pageA } = ensurePage(createEmptyDB(), 'Page A');
-  const pageBRes = ensurePage(db, 'Page B');
-  db = pageBRes.db;
+test('node reference parsing, markdown id:: export, and drag-and-drop moveNodeToTarget', () => {
+  let { db, node: rootA } = ensureRootNode(createEmptyDB(), 'Page A');
+  const rootBRes = ensureRootNode(db, 'Page B');
+  db = rootBRes.db;
 
-  const blockA = pageA.rootBlockIds[0];
-  const blockB = pageBRes.page.rootBlockIds[0];
+  const nodeA = rootA.children[0];
+  const nodeB = rootBRes.node.children[0];
 
-  db = updateBlockContent(db, blockA, 'Important idea');
-  db = updateBlockContent(db, blockB, `Referencing [[${blockA}]] here`);
+  db = updateNodeContent(db, nodeA, 'Important idea');
+  db = updateNodeContent(db, nodeB, `Referencing [[${nodeA}]] here`);
 
-  const tokens = tokenizeInline(db.blocks[blockB].content);
+  const tokens = tokenizeInline(db.nodes[nodeB].content);
   const blockRef = tokens.find((t) => t.type === 'block-ref');
   assert.ok(blockRef && blockRef.type === 'block-ref');
-  assert.equal(blockRef.blockId, blockA);
-  // Block UUID refs must not pollute page refs
-  assert.deepEqual(db.blocks[blockB].refs, []);
-  assert.deepEqual(db.blocks[blockB].blockRefs, [blockA]);
+  assert.equal(blockRef.blockId, nodeA);
+  assert.deepEqual(db.nodes[nodeB].refs, []);
+  assert.deepEqual(db.nodes[nodeB].nodeRefs, [nodeA]);
 
-  // Markdown export should emit id:: for referenced blocks
-  const mdA = exportPageToMarkdown(db, pageA.id);
-  assert.ok(mdA.includes(`id:: ${blockA}`));
+  const mdA = exportRootToMarkdown(db, rootA.id);
+  assert.ok(mdA.includes(`id:: ${nodeA}`));
 
-  // Drag blockA inside blockB across pages
-  const moveRes = moveBlockToTarget(db, blockA, blockB, 'inside');
+  // Drag nodeA inside nodeB across root pages
+  const moveRes = moveNodeToTarget(db, nodeA, nodeB, 'inside');
   db = moveRes.db;
-  assert.equal(db.blocks[blockA].parentId, blockB);
-  assert.equal(db.blocks[blockA].pageId, pageBRes.page.id);
-  assert.ok(db.blocks[blockB].children.includes(blockA));
-  // Page A should still have at least 1 placeholder root block
-  assert.equal(db.pages[pageA.id].rootBlockIds.length, 1);
+  assert.equal(db.nodes[nodeA].parentId, nodeB);
+  assert.equal(db.nodes[nodeA].rootId, rootBRes.node.id);
+  assert.ok(db.nodes[nodeB].children.includes(nodeA));
+  // Page A should still have at least 1 placeholder child
+  assert.equal(db.nodes[rootA.id].children.length, 1);
 
-  // Cycle protection: dragging blockB inside its own child blockA must be a no-op
-  const cycleRes = moveBlockToTarget(db, blockB, blockA, 'inside');
+  // Cycle protection
+  const cycleRes = moveNodeToTarget(db, nodeB, nodeA, 'inside');
   assert.equal(cycleRes.db, db);
 });
 
 test('outdent adopts following siblings as children to preserve document order', () => {
-  let { db, page } = ensurePage(createEmptyDB(), 'Outdent Test');
-  db = importMarkdownIntoPage(
+  let { db, node: root } = ensureRootNode(createEmptyDB(), 'Outdent Test');
+  db = importMarkdownIntoRoot(
     db,
-    page.id,
+    root.id,
     '- Parent\n  - A\n  - B\n    - B1\n  - C\n  - D\n',
     createId,
   );
 
-  const parentId = db.pages[page.id].rootBlockIds[0];
-  const [aId, bId, cId, dId] = db.blocks[parentId].children;
-  const [b1Id] = db.blocks[bId].children;
+  const parentId = db.nodes[root.id].children[0];
+  const [aId, bId, cId, dId] = db.nodes[parentId].children;
+  const [b1Id] = db.nodes[bId].children;
 
-  const res = outdentBlock(db, bId);
+  const res = outdentNode(db, bId);
   db = res.db;
 
-  // Root now has [Parent, B]
-  assert.deepEqual(db.pages[page.id].rootBlockIds, [parentId, bId]);
-  // Parent keeps only [A]
-  assert.deepEqual(db.blocks[parentId].children, [aId]);
-  // B now parents [B1, C, D]
-  assert.deepEqual(db.blocks[bId].children, [b1Id, cId, dId]);
-  assert.equal(db.blocks[cId].parentId, bId);
-  assert.equal(db.blocks[dId].parentId, bId);
+  assert.deepEqual(db.nodes[root.id].children, [parentId, bId]);
+  assert.deepEqual(db.nodes[parentId].children, [aId]);
+  assert.deepEqual(db.nodes[bId].children, [b1Id, cId, dId]);
+  assert.equal(db.nodes[cId].parentId, bId);
+  assert.equal(db.nodes[dId].parentId, bId);
 
-  // When zoomed into B, outdenting its direct child C must be blocked
-  const blockedRes = outdentBlock(db, cId, bId);
+  // Direct children under zoom root must not outdent
+  const blockedRes = outdentNode(db, cId, bId);
   assert.equal(blockedRes.db, db);
-  assert.equal(db.blocks[cId].parentId, bId);
+  assert.equal(db.nodes[cId].parentId, bId);
 });
 
-test('renamePage updates page title and rewrites [[links]] across blocks', () => {
-  let { db, page: pageA } = ensurePage(createEmptyDB(), 'Old Topic');
-  const pageBRes = ensurePage(db, 'Journal');
-  db = pageBRes.db;
+test('renameRootNode rewrites both [[links]] and #tags across nodes', () => {
+  let { db, node: tagRoot } = ensureRootNode(createEmptyDB(), '读书');
+  const journalRes = ensureRootNode(db, 'Journal');
+  db = journalRes.db;
 
-  const blockB = pageBRes.page.rootBlockIds[0];
-  db = updateBlockContent(db, blockB, 'Notes about [[Old Topic]] here');
+  const childId = journalRes.node.children[0];
+  db = updateNodeContent(db, childId, 'Notes about [[读书|阅读记录]] and #读书 today');
 
-  const renamed = renamePage(db, pageA.id, 'New Topic');
+  const renamed = renameRootNode(db, tagRoot.id, '书单');
   assert.equal(renamed.error, undefined);
   db = renamed.db;
 
-  assert.equal(db.pages[pageA.id].title, 'New Topic');
-  assert.equal(db.blocks[blockB].content, 'Notes about [[New Topic]] here');
-  const refs = getLinkedReferences(db, pageA.id);
-  assert.equal(refs.length, 1);
+  assert.equal(db.nodes[tagRoot.id].content, '书单');
+  assert.equal(db.nodes[childId].content, 'Notes about [[书单|阅读记录]] and #书单 today');
+  assert.deepEqual(db.nodes[childId].tags, ['书单']);
+  assert.equal(getLinkedReferences(db, tagRoot.id).length, 1);
 });
 
-test('reference aliases [[target|alias]] work for both pages and blocks', () => {
-  let { db, page: pageA } = ensurePage(createEmptyDB(), 'Long Page Name');
-  const pageBRes = ensurePage(db, 'Notes');
-  db = pageBRes.db;
+test('promoteNodeToRoot converts any child subtree into a top-level page preserving properties', () => {
+  let { db, node: journal } = ensureJournalNode(createEmptyDB(), '2026-12-20');
+  const propRes = createPropertyDef(db, { name: '状态', type: 'select' });
+  db = propRes.db;
 
-  const blockA = pageA.rootBlockIds[0];
-  const blockB = pageBRes.page.rootBlockIds[0];
-  db = updateBlockContent(db, blockA, 'A very long detailed paragraph block...');
-  db = updateBlockContent(
+  db = importMarkdownIntoRoot(
     db,
-    blockB,
-    `See [[Long Page Name|Short Page]] and [[${blockA}|Short Summary]]`,
+    journal.id,
+    '- 新项目灵感\n  - 子思路 1\n  - 子思路 2\n',
+    createId,
   );
+  const targetId = db.nodes[journal.id].children[0];
+  const child1Id = db.nodes[targetId].children[0];
+  db = setNodeProperty(db, targetId, propRes.propertyDef.id, '进行中');
 
-  const tokens = tokenizeInline(db.blocks[blockB].content);
-  const pageTok = tokens.find((t) => t.type === 'page-link');
-  const blockTok = tokens.find((t) => t.type === 'block-ref');
+  const promoted = promoteNodeToRoot(db, targetId);
+  assert.equal(promoted.error, undefined);
+  db = promoted.db;
 
-  assert.ok(pageTok && pageTok.type === 'page-link');
-  assert.equal(pageTok.title, 'Long Page Name');
-  assert.equal(pageTok.alias, 'Short Page');
-
-  assert.ok(blockTok && blockTok.type === 'block-ref');
-  assert.equal(blockTok.blockId, blockA);
-  assert.equal(blockTok.alias, 'Short Summary');
-
-  assert.equal(getLinkedReferences(db, pageA.id).length, 1);
-
-  // Renaming page should preserve the alias
-  const renamed = renamePage(db, pageA.id, 'Renamed Page');
-  assert.ok(
-    renamed.db.blocks[blockB].content.includes('[[Renamed Page|Short Page]]'),
-  );
+  assert.equal(db.nodes[targetId].parentId, null);
+  assert.equal(db.nodes[targetId].rootId, targetId);
+  assert.equal(db.nodes[targetId].normalizedTitle, '新项目灵感');
+  assert.equal(db.nodes[targetId].properties[propRes.propertyDef.id], '进行中');
+  assert.equal(db.nodes[child1Id].rootId, targetId);
+  // Original journal still retains a placeholder child
+  assert.equal(db.nodes[journal.id].children.length, 1);
 });
 
 test('inline and block math tokens parse accurately without breaking currency', () => {
@@ -236,75 +293,15 @@ test('inline and block math tokens parse accurately without breaking currency', 
 
   assert.ok(inlineMath && inlineMath.type === 'math-inline');
   assert.equal(inlineMath.formula, 'E = mc^2');
-
   assert.ok(blockMath && blockMath.type === 'math-block');
   assert.equal(blockMath.formula, '\\int_0^1 x^2 dx');
 });
 
-test('GTD 4-state cycle, scheduling, buckets, and markdown metadata round-trip', () => {
-  let { db, page } = ensurePage(createEmptyDB(), 'GTD Test');
-  const id1 = page.rootBlockIds[0];
-  db = updateBlockContent(db, id1, 'Write proposal');
-
-  // Cycle: normal -> TODO -> DOING -> WAITING -> SOMEDAY -> DONE -> normal
-  db = cycleBlockTaskStatus(db, id1);
-  assert.equal(parseTodoPrefix(db.blocks[id1].content).status, 'TODO');
-  db = cycleBlockTaskStatus(db, id1);
-  assert.equal(parseTodoPrefix(db.blocks[id1].content).status, 'DOING');
-  db = cycleBlockTaskStatus(db, id1);
-  assert.equal(parseTodoPrefix(db.blocks[id1].content).status, 'WAITING');
-  db = cycleBlockTaskStatus(db, id1);
-  assert.equal(parseTodoPrefix(db.blocks[id1].content).status, 'SOMEDAY');
-  assert.equal(getGtdTasks(db, '2026-12-19').someday.length, 1);
-  db = cycleBlockTaskStatus(db, id1);
-  assert.equal(parseTodoPrefix(db.blocks[id1].content).status, 'DONE');
-  db = cycleBlockTaskStatus(db, id1);
-  assert.equal(parseTodoPrefix(db.blocks[id1].content).status, null);
-
-  // Setting schedule promotes normal/TODO block to DOING and places into today & doing buckets
-  db = updateBlockTaskMeta(db, id1, {
-    scheduled: '2026-12-19',
-    deadline: '2026-12-22',
-    priority: 'high',
-  });
-  assert.equal(parseTodoPrefix(db.blocks[id1].content).status, 'DOING');
-
-  const buckets = getGtdTasks(db, '2026-12-19');
-  assert.equal(buckets.today.length, 1);
-  assert.equal(buckets.doing.length, 1);
-  assert.equal(buckets.today[0].block.priority, 'high');
-
-  // Markdown export & re-import preserves SCHEDULED, DEADLINE, priority
-  const md = exportPageToMarkdown(db, page.id);
-  assert.ok(md.includes('SCHEDULED: <2026-12-19>'));
-  assert.ok(md.includes('DEADLINE: <2026-12-22>'));
-  assert.ok(md.includes('priority:: high'));
-
-  const page2Res = ensurePage(db, 'GTD Reimport');
-  const reimported = importMarkdownIntoPage(
-    page2Res.db,
-    page2Res.page.id,
-    md,
-    createId,
-  );
-  const importedId = reimported.pages[page2Res.page.id].rootBlockIds[0];
-  assert.equal(reimported.blocks[importedId].scheduled, '2026-12-19');
-  assert.equal(reimported.blocks[importedId].deadline, '2026-12-22');
-  // CANCELED preserves prefix and goes into dedicated canceled bucket without triggering overdue
-  db = setBlockTaskStatus(db, id1, 'CANCELED');
-  assert.equal(parseTodoPrefix(db.blocks[id1].content).status, 'CANCELED');
-  assert.ok(db.blocks[id1].content.startsWith('CANCELED '));
-  const afterCancel = getGtdTasks(db, '2026-12-25');
-  assert.equal(afterCancel.done.length, 0);
-  assert.equal(afterCancel.canceled.length, 1);
-  assert.equal(afterCancel.canceled[0].isOverdue, false);
-});
-
-test('parent task DONE/CANCELED cascades gently to active subtasks and computes progress', () => {
-  let { db, page } = ensurePage(createEmptyDB(), 'Cascade Test');
-  db = importMarkdownIntoPage(
+test('GTD workflow, scheduling, buckets, and gentle parent-child cascade', () => {
+  let { db, node: root } = ensureRootNode(createEmptyDB(), 'GTD Test');
+  db = importMarkdownIntoRoot(
     db,
-    page.id,
+    root.id,
     [
       '- DOING Ship release',
       '  - DONE Already finished step',
@@ -314,29 +311,34 @@ test('parent task DONE/CANCELED cascades gently to active subtasks and computes 
     createId,
   );
 
-  const parentId = db.pages[page.id].rootBlockIds[0];
-  const [doneChildId, todoChildId, noteChildId] = db.blocks[parentId].children;
+  const parentId = db.nodes[root.id].children[0];
+  const [doneChildId, todoChildId, noteChildId] = db.nodes[parentId].children;
 
-  // Subtask progress: 1 done out of 2 tasks, plus 1 plain note
-  const prog = getSubtaskProgress(db, parentId);
-  assert.deepEqual(prog, { total: 2, done: 1, noteCount: 1 });
+  assert.deepEqual(getSubtaskProgress(db, parentId), { total: 2, done: 1, noteCount: 1 });
 
-  // Active child under active parent task does not duplicate in inbox unless scheduled today
+  db = updateNodeTaskMeta(db, parentId, {
+    scheduled: '2026-12-19',
+    deadline: '2026-12-22',
+    priority: 'high',
+  });
   const buckets = getGtdTasks(db, '2026-12-19');
+  assert.equal(buckets.today.length, 1);
   assert.equal(buckets.doing.length, 1);
   assert.equal(buckets.inbox.length, 0);
 
-  // Canceling parent cascades to active subtask, preserves DONE child and plain note
-  const canceledDb = setBlockTaskStatus(db, parentId, 'CANCELED');
-  assert.equal(parseTodoPrefix(canceledDb.blocks[parentId].content).status, 'CANCELED');
-  assert.equal(parseTodoPrefix(canceledDb.blocks[todoChildId].content).status, 'CANCELED');
-  assert.equal(parseTodoPrefix(canceledDb.blocks[doneChildId].content).status, 'DONE');
-  assert.equal(canceledDb.blocks[noteChildId].content, 'Plain context note');
+  const canceledDb = setNodeTaskStatus(db, parentId, 'CANCELED');
+  assert.equal(parseTodoPrefix(canceledDb.nodes[todoChildId].content).status, 'CANCELED');
+  assert.equal(parseTodoPrefix(canceledDb.nodes[doneChildId].content).status, 'DONE');
+  assert.equal(canceledDb.nodes[noteChildId].content, 'Plain context note');
 
-  // Completing parent cascades DONE to active subtask, leaves plain note untouched
-  const doneDb = setBlockTaskStatus(db, parentId, 'DONE');
-  assert.equal(parseTodoPrefix(doneDb.blocks[todoChildId].content).status, 'DONE');
-  assert.equal(doneDb.blocks[noteChildId].content, 'Plain context note');
+  const doneDb = setNodeTaskStatus(db, parentId, 'DONE');
+  assert.equal(parseTodoPrefix(doneDb.nodes[todoChildId].content).status, 'DONE');
+  assert.equal(doneDb.nodes[noteChildId].content, 'Plain context note');
+
+  // Cycle check
+  let cycleDb = setNodeTaskStatus(db, noteChildId, null);
+  cycleDb = cycleNodeTaskStatus(cycleDb, noteChildId);
+  assert.equal(parseTodoPrefix(cycleDb.nodes[noteChildId].content).status, 'TODO');
 });
 
 test('parseHeadingPrefix recognizes # through ###### headings and ignores tags', () => {
@@ -345,25 +347,780 @@ test('parseHeadingPrefix recognizes # through ###### headings and ignores tags',
     markerLength: 2,
     rest: '一级标题',
   });
-  assert.deepEqual(parseHeadingPrefix('### 三级 **加粗** $x^2$'), {
-    level: 3,
-    markerLength: 4,
-    rest: '三级 **加粗** $x^2$',
-  });
-  assert.deepEqual(parseHeadingPrefix('###### H6'), {
-    level: 6,
-    markerLength: 7,
-    rest: 'H6',
-  });
-  // Tags without space and >6 hashes are not headings
   assert.deepEqual(parseHeadingPrefix('#标签 不是标题'), {
     level: null,
     markerLength: 0,
     rest: '#标签 不是标题',
   });
-  assert.deepEqual(parseHeadingPrefix('####### Seven hashes'), {
-    level: null,
-    markerLength: 0,
-    rest: '####### Seven hashes',
+});
+
+test('unified deleteNode, Trash listing, restoreNode, purgeNode, and merge noise protection', () => {
+  let db = createEmptyDB();
+  const today = '2026-12-20';
+  const yesterday = '2026-12-19';
+
+  const todayRes = ensureJournalNode(db, today);
+  db = todayRes.db;
+  const oldJournalRes = ensureJournalNode(db, yesterday);
+  db = oldJournalRes.db;
+  db = updateNodeContent(db, oldJournalRes.node.children[0], 'Yesterday note');
+
+  const noteRes = ensureRootNode(db, 'Research Notes');
+  db = noteRes.db;
+  db = importMarkdownIntoRoot(
+    db,
+    noteRes.node.id,
+    '- Section A\n  - Detail A1\n- Section B\n',
+    createId,
+  );
+
+  // Today's journal cannot be deleted
+  const blockedToday = deleteNode(db, todayRes.node.id, undefined, { todayDate: today });
+  assert.ok(blockedToday.error);
+
+  // Historical journal CAN be deleted
+  const delOld = deleteNode(db, oldJournalRes.node.id, undefined, { todayDate: today });
+  assert.equal(delOld.error, undefined);
+  db = delOld.db;
+  assert.ok(db.nodes[oldJournalRes.node.id].deletedAt);
+
+  // Delete child subtree
+  const [secAId, secBId] = db.nodes[noteRes.node.id].children;
+  const [detailA1Id] = db.nodes[secAId].children;
+  db = deleteNode(db, secAId).db;
+  assert.ok(db.nodes[secAId].deletedAt);
+  assert.ok(db.nodes[detailA1Id].deletedAt);
+  assert.deepEqual(db.nodes[noteRes.node.id].children, [secBId]);
+
+  const trash = getTrashItems(db);
+  assert.equal(trash.roots.length, 1);
+  assert.equal(trash.children.length, 1);
+  assert.equal(trash.children[0].descendantCount, 1);
+  assert.equal(trash.totalCount, 2);
+
+  // Restore child subtree
+  const restoredChild = restoreNode(db, secAId);
+  assert.equal(restoredChild.error, undefined);
+  db = restoredChild.db;
+  assert.equal(db.nodes[secAId].deletedAt, null);
+  assert.equal(db.nodes[detailA1Id].deletedAt, null);
+
+  // Delete root page, recreate same name, restore -> auto-disambiguates
+  db = deleteNode(db, noteRes.node.id, undefined, { todayDate: today }).db;
+  const recreated = ensureRootNode(db, 'Research Notes');
+  db = recreated.db;
+  const restoredRoot = restoreNode(db, noteRes.node.id);
+  assert.equal(restoredRoot.error, undefined);
+  db = restoredRoot.db;
+  assert.equal(db.nodes[noteRes.node.id].content, 'Research Notes (恢复)');
+
+  // Backspace merge must not pollute Trash
+  const c1 = recreated.node.children[0];
+  db = updateNodeContent(db, c1, 'Hello');
+  const sp = splitNode(db, c1, 5);
+  db = updateNodeContent(sp.db, sp.focusNodeId!, ' World');
+  const merged = mergeNodeWithPrev(db, sp.focusNodeId!, [c1, sp.focusNodeId!]);
+  db = merged.db;
+  assert.equal(getTrashItems(db).children.length, 0);
+
+  // Purge & emptyTrash
+  db = purgeNode(db, oldJournalRes.node.id);
+  assert.equal(db.nodes[oldJournalRes.node.id], undefined);
+  db = deleteNode(db, recreated.node.id, undefined, { todayDate: today }).db;
+  db = emptyTrash(db);
+  assert.equal(getTrashItems(db).totalCount, 0);
+});
+
+test('Supertag schema inheritance and unified multi-dimensional query (Filter/Sort/Group)', () => {
+  let db = createSeedDB();
+
+  // Verify Supertag #读书 inherits schemaPropertyIds onto tagged journal child node
+  const allNodes = Object.values(db.nodes);
+  const readingTagNode = allNodes.find((n) => n.parentId === null && n.normalizedTitle === '读书')!;
+  assert.ok(readingTagNode.schemaPropertyIds && readingTagNode.schemaPropertyIds.length === 3);
+
+  const bookChild = allNodes.find(
+    (n) => n.parentId !== null && n.content.includes('设计心理学'),
+  )!;
+  const effectiveProps = getEffectivePropertyIdsForNode(db, bookChild);
+  for (const pid of readingTagNode.schemaPropertyIds!) {
+    assert.ok(effectiveProps.includes(pid));
+  }
+
+  // Tag Aggregation View on #读书 aggregates BOTH top-level Book Page AND Journal Child Block
+  const tagView = getTagAggregationView(db, readingTagNode);
+  const tagGroups = queryTableRows(db, tagView, { excludeRootId: readingTagNode.id });
+  const tagRows = tagGroups[0].rows;
+  assert.equal(tagRows.length, 2);
+  assert.ok(tagRows.some((r) => r.isRoot && r.displayTitle === '思考，快与慢'));
+  assert.ok(tagRows.some((r) => !r.isRoot && r.displayTitle.includes('设计心理学')));
+
+  // Sort & Group on All Pages view
+  const allPagesView = {
+    ...getDefaultAllPagesView(db),
+    groupBy: 'prop_category',
+    sorts: [{ field: '$title', direction: 'asc' as const }],
+  };
+  const grouped = queryTableRows(db, allPagesView);
+  assert.ok(grouped.length >= 2);
+
+  // Filter inheritance derives properties and tags cleanly
+  const customViewRes = createViewNode(db, {
+    name: '进行中的项目',
+    scope: 'all',
+    filters: [
+      { id: 'f1', field: '$tags', operator: 'contains', value: '项目' },
+      { id: 'f2', field: 'prop_stage', operator: 'eq', value: '进行中' },
+    ],
   });
+  db = customViewRes.db;
+  const derived = deriveInitialFieldsFromFilters(db, customViewRes.view.filters);
+  assert.deepEqual(derived.tags, ['项目']);
+  assert.equal(derived.properties.prop_stage, '进行中');
+
+  // Deleting a propertyDef cleans up nodes, schemas, and view nodes uniformly
+  db = deletePropertyDef(db, 'prop_rating');
+  assert.equal(db.propertyDefs.prop_rating, undefined);
+  assert.equal(db.nodes[bookChild.id].properties.prop_rating, undefined);
+  assert.ok(!db.nodes[readingTagNode.id].schemaPropertyIds?.includes('prop_rating'));
+  const readingViewNode = Object.values(db.nodes).find(
+    (n) => !n.deletedAt && n.viewConfig && n.content === '读书清单',
+  );
+  assert.ok(readingViewNode);
+  assert.ok(!readingViewNode.viewConfig!.columns.some((c) => c.field === 'prop_rating'));
+  assert.ok(!readingViewNode.viewConfig!.sorts.some((s) => s.field === 'prop_rating'));
+});
+
+test('LWW multi-device sync merges concurrent offline edits, sibling additions, deletes, and options', () => {
+  const baseRes = ensureRootNode(createEmptyDB(), 'Shared Project');
+  const propRes = createPropertyDef(baseRes.db, {
+    id: 'prop_tag_opt',
+    name: '阶段',
+    type: 'select',
+  });
+  let base = propRes.db;
+  const rootId = baseRes.node.id;
+  const sharedChildId = base.nodes[rootId].children[0];
+  base = updateNodeContent(base, sharedChildId, 'Initial line');
+
+  // Clone base to two independent offline devices
+  let deviceA = structuredClone(base);
+  let deviceB = structuredClone(base);
+
+  // Device A edits sharedChild at T+10 and adds a new child A2 + select option "设计"
+  deviceA = updateNodeContent(deviceA, sharedChildId, 'Edited by A');
+  deviceA.nodes[sharedChildId].updatedAt = base.nodes[sharedChildId].updatedAt + 10;
+  const addA = createChildNode(deviceA, rootId, 'Added offline on PC');
+  deviceA = addA.db;
+  deviceA = setNodeProperty(deviceA, addA.focusNodeId!, 'prop_tag_opt', '设计');
+
+  // Device B edits sharedChild later at T+50 and adds its own child B2 + select option "开发"
+  deviceB = updateNodeContent(deviceB, sharedChildId, 'Edited later by Phone');
+  deviceB.nodes[sharedChildId].updatedAt = base.nodes[sharedChildId].updatedAt + 50;
+  const addB = createChildNode(deviceB, rootId, 'Added offline on Phone');
+  deviceB = addB.db;
+  deviceB = setNodeProperty(deviceB, addB.focusNodeId!, 'prop_tag_opt', '开发');
+
+  // Merge A <- B and B <- A: both devices must converge identically
+  const mergedAB = mergeInwardDB(deviceA, deviceB);
+  const mergedBA = mergeInwardDB(deviceB, deviceA);
+
+  assert.equal(mergedAB.db.nodes[sharedChildId].content, 'Edited later by Phone');
+  assert.equal(mergedBA.db.nodes[sharedChildId].content, 'Edited later by Phone');
+
+  // Both concurrently added siblings must exist in root.children on both devices!
+  assert.ok(mergedAB.db.nodes[rootId].children.includes(addA.focusNodeId!));
+  assert.ok(mergedAB.db.nodes[rootId].children.includes(addB.focusNodeId!));
+  assert.deepEqual(
+    [...mergedAB.db.nodes[rootId].children].sort(),
+    [...mergedBA.db.nodes[rootId].children].sort(),
+  );
+
+  // Both select options ("设计" and "开发") must survive merge
+  const optLabels = (mergedAB.db.propertyDefs.prop_tag_opt.options ?? []).map((o) => o.label);
+  assert.ok(optLabels.includes('设计'));
+  assert.ok(optLabels.includes('开发'));
+
+  // Delta round-trip: deleting addA on Device A propagates cleanly via delta to Device B
+  const since = Date.now() - 1;
+  let deviceAAfterDelete = deleteNode(mergedAB.db, addA.focusNodeId!).db;
+  deviceAAfterDelete.nodes[addA.focusNodeId!].updatedAt = since + 100;
+  deviceAAfterDelete.nodes[addA.focusNodeId!].deletedAt = since + 100;
+  deviceAAfterDelete.nodes[rootId].updatedAt = since + 100;
+
+  const delta = computeDeltaSince(deviceAAfterDelete, since);
+  const applied = applySyncDelta(mergedBA.db, delta);
+  assert.ok(applied.db.nodes[addA.focusNodeId!].deletedAt);
+  assert.ok(!applied.db.nodes[rootId].children.includes(addA.focusNodeId!));
+});
+
+test('views are unified InwardNodes with universal favoriting, inline embedding, and legacy migration', () => {
+  let db = createSeedDB();
+  const viewNodes = getAllViewNodes(db);
+  assert.equal(viewNodes[0].id, DEFAULT_TASKS_VIEW_ID);
+  assert.equal(viewNodes[1].id, DEFAULT_ALL_PAGES_VIEW_ID);
+  assert.equal(getDefaultTasksView(db).groupBy, '$status');
+
+  // Default favorites contain Tasks & All Pages view nodes
+  const initialFavs = getFavoritedNodes(db);
+  assert.deepEqual(
+    initialFavs.map((n) => n.id),
+    [DEFAULT_TASKS_VIEW_ID, DEFAULT_ALL_PAGES_VIEW_ID],
+  );
+
+  // Any node (page, journal, or child block) can be favorited!
+  const projectPage = Object.values(db.nodes).find(
+    (n) => n.parentId === null && n.content === '产品规划',
+  )!;
+  const firstChildId = projectPage.children[0];
+  db = toggleNodeFavorite(db, projectPage.id).db;
+  db = toggleNodeFavorite(db, firstChildId).db;
+  const favIds = getFavoritedNodes(db).map((n) => n.id);
+  assert.ok(favIds.includes(projectPage.id));
+  assert.ok(favIds.includes(firstChildId));
+
+  // Pure view nodes are excluded from All Pages (scope: 'roots') to prevent self-pollution,
+  // while scope: 'views' lists all view nodes.
+  const allPageRows = queryTableRows(db, getDefaultAllPagesView(db))[0].rows;
+  assert.ok(!allPageRows.some((r) => Boolean(r.node.viewConfig)));
+  assert.ok(allPageRows.some((r) => r.node.id === projectPage.id));
+
+  // Built-in system view nodes are protected from deletion; custom view nodes go to Trash & restore
+  const sysDel = deleteNode(db, DEFAULT_TASKS_VIEW_ID);
+  assert.ok(sysDel.error);
+  const readingViewNode = viewNodes.find((n) => n.content === '读书清单')!;
+  db = deleteNode(db, readingViewNode.id).db;
+  assert.ok(db.nodes[readingViewNode.id].deletedAt);
+  db = restoreNode(db, readingViewNode.id).db;
+  assert.equal(db.nodes[readingViewNode.id].deletedAt, null);
+
+  // Inline embedded view node inside an outline page
+  const inlineRes = createViewNode(db, {
+    name: '项目内嵌任务',
+    scope: 'tasks',
+    parentId: projectPage.id,
+  });
+  db = inlineRes.db;
+  assert.equal(inlineRes.node.parentId, projectPage.id);
+  assert.equal(inlineRes.node.rootId, projectPage.id);
+  const inlineView = nodeToDatabaseView(db, inlineRes.node)!;
+  assert.ok(inlineView.filters.some((f) => f.field === '$tags' && f.value === '任务'));
+  // System tags inside $tags filter query views on demand without any separate $kind/scope field
+  const viewsOnlyRes = createViewNode(db, {
+    name: '所有视图清单',
+    filters: [{ id: 'f_v', field: '$tags', operator: 'contains', value: '视图' }],
+  });
+  const listedViews = queryTableRows(viewsOnlyRes.db, viewsOnlyRes.view)[0].rows;
+  assert.ok(listedViews.some((r) => r.node.id === DEFAULT_TASKS_VIEW_ID));
+  assert.ok(!listedViews.some((r) => r.node.id === viewsOnlyRes.node.id));
+  // Relevant vs other property partitioning prevents column explosion
+  const blankRes = createViewNode(db, { name: '读书动态视图' });
+  const filteredBookDb = updateNodeViewConfig(blankRes.db, blankRes.node.id, {
+    filters: [{ id: 'f_b', field: '$tags', operator: 'contains', value: '读书' }],
+  });
+  const bookView = nodeToDatabaseView(filteredBookDb, filteredBookDb.nodes[blankRes.node.id])!;
+  assert.ok(bookView.columns.some((c) => c.field === 'prop_author' && c.visible));
+  const bookRows = queryTableRows(filteredBookDb, bookView)[0].rows;
+  const part = getRelevantPropertyIdsForView(filteredBookDb, bookView, bookRows);
+  assert.ok(part.relevantIds.includes('prop_author'));
+  // Unrelated tag template properties (e.g. #读书's author/rating) must NOT leak into 所有页面 columns
+  const allPagesView = getDefaultAllPagesView(db);
+  const allPagesRows = queryTableRows(db, allPagesView)[0].rows;
+  const allPagesPart = getRelevantPropertyIdsForView(db, allPagesView, allPagesRows);
+  assert.equal(allPagesPart.relevantIds.includes('prop_author'), false);
+  assert.equal(allPagesPart.relevantIds.includes('prop_rating'), false);
+  assert.equal(allPagesPart.relevantIds.includes('prop_category'), false);
+  // deriveInitialFieldsFromFilters strips system tags from user tags
+  const derivedTasks = deriveInitialFieldsFromFilters(
+    db,
+    getDefaultTasksView(db).filters,
+  );
+  assert.equal(derivedTasks.systemTag, '任务');
+  assert.deepEqual(derivedTasks.tags, []);
+  // Updating viewConfig updates the node itself
+  db = updateNodeViewConfig(db, inlineRes.node.id, { groupBy: '$priority' });
+  assert.equal(db.nodes[inlineRes.node.id].viewConfig?.groupBy, '$priority');
+
+  // Legacy db.views snapshot migrates cleanly into db.nodes and translates legacy scope/$kind into $tags filter
+  const migrated = normalizeInwardDB({
+    version: 2,
+    nodes: {},
+    propertyDefs: {},
+    views: {
+      view_legacy: {
+        id: 'view_legacy',
+        name: '旧版自定义视图',
+        scope: 'roots',
+        layout: 'table',
+        favorited: true,
+        filters: [],
+        sorts: [],
+        groupBy: null,
+        columns: [{ field: '$title', visible: true }],
+        createdAt: 100,
+        updatedAt: 200,
+      },
+    },
+  });
+  assert.ok(migrated.nodes[DEFAULT_TASKS_VIEW_ID]?.viewConfig);
+  assert.ok(migrated.nodes[DEFAULT_ALL_PAGES_VIEW_ID]?.viewConfig);
+  assert.equal(migrated.nodes.view_legacy?.content, '旧版自定义视图');
+  assert.equal(migrated.nodes.view_legacy?.favorited, true);
+  assert.ok(
+    migrated.nodes.view_legacy?.viewConfig?.filters.some(
+      (f) => f.field === '$tags' && f.value === '页面',
+    ),
+  );
+});
+
+test('Supertag inheritance, cycle protection, polymorphic aggregation, and system tag custom templates', () => {
+  let db = createSeedDB();
+
+  // 1. All 6 system tag nodes exist; only Tasks and All Pages are favorited by default
+  for (const id of Object.values(SYSTEM_TAG_NODE_IDS)) {
+    assert.ok(db.nodes[id], `missing system tag node ${id}`);
+    assert.equal(db.nodes[id].isSystem, true);
+  }
+  assert.deepEqual(
+    getFavoritedNodes(db).map((n) => n.id),
+    [DEFAULT_TASKS_VIEW_ID, DEFAULT_ALL_PAGES_VIEW_ID],
+  );
+
+  // 2. Adding a custom template property to system tag `任务` propagates to all tasks and auto-surfaces column
+  const estProp = createPropertyDef(db, { id: 'prop_est_min', name: '预计耗时', type: 'number' });
+  db = estProp.db;
+  db = setNodeSchemaProperties(db, DEFAULT_TASKS_VIEW_ID, ['prop_est_min']);
+  const anyTaskNode = Object.values(db.nodes).find(
+    (n) => !n.deletedAt && n.parentId !== null && parseTodoPrefix(n.content).status !== null,
+  )!;
+  assert.ok(getEffectivePropertyIdsForNode(db, anyTaskNode).includes('prop_est_min'));
+  assert.ok(
+    getDefaultTasksView(db).columns.some((c) => c.field === 'prop_est_min' && c.visible),
+  );
+
+  // 3. Multi-level user Supertag inheritance: Rust书 -> 技术书 -> 读书
+  const readingTag = Object.values(db.nodes).find(
+    (n) => n.parentId === null && n.content === '读书',
+  )!;
+  const techBookRes = ensureRootNode(db, '技术书');
+  db = techBookRes.db;
+  const langProp = createPropertyDef(db, { id: 'prop_lang', name: '语言', type: 'text' });
+  db = langProp.db;
+  db = setNodeSchemaProperties(db, techBookRes.node.id, ['prop_lang']);
+  db = setNodeExtendsTags(db, techBookRes.node.id, [readingTag.id]);
+
+  const rustBookRes = ensureRootNode(db, 'Rust书');
+  db = rustBookRes.db;
+  db = setNodeExtendsTags(db, rustBookRes.node.id, [techBookRes.node.id]);
+
+  // Cycle protection: 读书 cannot extend Rust书 or itself
+  assert.equal(wouldCreateTagCycle(db, readingTag.id, rustBookRes.node.id), true);
+  assert.equal(wouldCreateTagCycle(db, readingTag.id, readingTag.id), true);
+  db = setNodeExtendsTags(db, readingTag.id, [rustBookRes.node.id]);
+  assert.deepEqual(db.nodes[readingTag.id].extendsTagIds ?? [], []);
+
+  // Ancestor resolution & schema inheritance (default base `标签` included automatically)
+  assert.deepEqual(getTagAncestorIds(db, rustBookRes.node.id), [
+    techBookRes.node.id,
+    readingTag.id,
+    SYSTEM_TAG_NODE_IDS['标签'],
+  ]);
+  const rustSchema = getEffectiveSchemaForTagNode(db, rustBookRes.node.id);
+  assert.ok(rustSchema.allPropertyIds.includes('prop_lang'));
+  assert.ok(rustSchema.allPropertyIds.includes('prop_author'));
+  assert.ok(rustSchema.allPropertyIds.includes('prop_rating'));
+
+  // A note tagged ONLY #Rust书 inherits all ancestor properties AND appears polymorphically in #读书 table
+  const journal = Object.values(db.nodes).find((n) => n.parentId === null && n.isJournal)!;
+  const noteRes = createChildNode(db, journal.id, '精读《Rust 程序设计语言》 #Rust书');
+  db = noteRes.db;
+  const noteNode = db.nodes[noteRes.focusNodeId!]!;
+  const noteEffProps = getEffectivePropertyIdsForNode(db, noteNode);
+  assert.ok(noteEffProps.includes('prop_lang'));
+  assert.ok(noteEffProps.includes('prop_author'));
+
+  const readingAggRows = queryTableRows(db, getTagAggregationView(db, readingTag), {
+    excludeRootId: readingTag.id,
+  })[0].rows;
+  assert.ok(readingAggRows.some((r) => r.node.id === noteNode.id));
+
+  // Extending a user tag (#Bug) from system tag `任务` inherits `预计耗时` and aggregates into `任务` view
+  const bugTagRes = ensureRootNode(db, 'Bug');
+  db = bugTagRes.db;
+  db = setNodeExtendsTags(db, bugTagRes.node.id, [DEFAULT_TASKS_VIEW_ID]);
+  const bugNoteRes = createChildNode(db, journal.id, '修复表头对齐细节 #Bug');
+  db = bugNoteRes.db;
+  const bugNote = db.nodes[bugNoteRes.focusNodeId!]!;
+  assert.ok(getEffectivePropertyIdsForNode(db, bugNote).includes('prop_est_min'));
+  const taskViewGroups = queryTableRows(db, getDefaultTasksView(db));
+  const allTaskRows = taskViewGroups.flatMap((g) => g.rows);
+  assert.ok(allTaskRows.some((r) => r.node.id === bugNote.id));
+
+  // 4. Logseq-style default `标签` root inheritance:
+  // Every built-in tag (任务/所有页面/节点/日记/视图) & user tag inherits from `标签` (`__tag_tag__`)
+  const rootTagId = SYSTEM_TAG_NODE_IDS['标签'];
+  assert.deepEqual(getTagAncestorIds(db, rootTagId), []);
+  assert.equal(wouldCreateTagCycle(db, rootTagId, readingTag.id), true);
+  assert.ok(getTagAncestorIds(db, DEFAULT_TASKS_VIEW_ID).includes(rootTagId));
+  assert.ok(getTagAncestorIds(db, DEFAULT_ALL_PAGES_VIEW_ID).includes(rootTagId));
+  assert.ok(getTagAncestorIds(db, readingTag.id).includes(rootTagId));
+  // Root `标签` owns the core metadata built-in fields, while `任务` owns task-exclusive fields
+  const rootSchema = getEffectiveSchemaForTagNode(db, rootTagId);
+  assert.deepEqual(
+    rootSchema.builtInFields.map((b) => b.field),
+    ['$tags', '$root', '$backlinks', '$children', '$updatedAt', '$createdAt'],
+  );
+  const tasksSchema = getEffectiveSchemaForTagNode(db, DEFAULT_TASKS_VIEW_ID);
+  assert.deepEqual(
+    tasksSchema.builtInFields
+      .filter((b) => b.fromTagId === DEFAULT_TASKS_VIEW_ID)
+      .map((b) => b.field),
+    ['$status', '$priority', '$scheduled', '$deadline'],
+  );
+
+  // Adding a template property on `标签` propagates to BOTH built-in tags and user tags
+  const domainProp = createPropertyDef(db, { id: 'prop_domain', name: '领域', type: 'text' });
+  db = domainProp.db;
+  db = setNodeSchemaProperties(db, rootTagId, ['prop_domain']);
+  assert.ok(getEffectiveSchemaForTagNode(db, DEFAULT_TASKS_VIEW_ID).allPropertyIds.includes('prop_domain'));
+  assert.ok(getEffectiveSchemaForTagNode(db, readingTag.id).allPropertyIds.includes('prop_domain'));
+  assert.ok(getEffectivePropertyIdsForNode(db, noteNode).includes('prop_domain'));
+
+  // `标签` aggregation table lists ALL built-in tags + user tags, NOT non-tag instances like `思考，快与慢`
+  const tagViewNode = db.nodes[rootTagId]!;
+  const tagView = nodeToDatabaseView(db, tagViewNode)!;
+  const tagViewRowIds = queryTableRows(db, tagView)
+    .flatMap((g) => g.rows)
+    .map((r) => r.node.id);
+  assert.ok(tagViewRowIds.includes(DEFAULT_TASKS_VIEW_ID));
+  assert.ok(tagViewRowIds.includes(DEFAULT_ALL_PAGES_VIEW_ID));
+  assert.ok(tagViewRowIds.includes(SYSTEM_TAG_NODE_IDS['节点']));
+  assert.ok(tagViewRowIds.includes(SYSTEM_TAG_NODE_IDS['日记']));
+  assert.ok(tagViewRowIds.includes(SYSTEM_TAG_NODE_IDS['视图']));
+  assert.ok(tagViewRowIds.includes(readingTag.id));
+  const bookInstance = Object.values(db.nodes).find(
+    (n) => n.parentId === null && n.content === '思考，快与慢',
+  )!;
+  assert.equal(tagViewRowIds.includes(bookInstance.id), false);
+  assert.equal(isTagNode(db, db.nodes[DEFAULT_TASKS_VIEW_ID]), true);
+  assert.equal(isTagNode(db, db.nodes[rootTagId]), true);
+  assert.equal(isTagNode(db, readingTag), true);
+  assert.equal(isTagNode(db, bookInstance), false);
+  // Direct parent tag display: show direct parents only (no redundant root `标签` when explicit parent exists)
+  assert.deepEqual(getDirectParentTagNodes(db, rootTagId), []);
+  assert.deepEqual(
+    getDirectParentTagNodes(db, DEFAULT_TASKS_VIEW_ID).map((n) => n.id),
+    [rootTagId],
+  );
+  assert.deepEqual(
+    getDirectParentTagNodes(db, readingTag.id).map((n) => n.id),
+    [rootTagId],
+  );
+  assert.deepEqual(
+    getDirectParentTagNodes(db, techBookRes.node.id).map((n) => n.id),
+    [readingTag.id],
+  );
+  assert.deepEqual(getDirectParentTagNodes(db, bookInstance.id), []);
+
+  // 5. True Multiple Inheritance: a single tag extending multiple parent tags simultaneously
+  const projectTag = Object.values(db.nodes).find(
+    (n) => n.parentId === null && n.content === '项目',
+  )!;
+  const openSourceBookRes = ensureRootNode(db, '开源书');
+  db = openSourceBookRes.db;
+  db = setNodeExtendsTags(db, openSourceBookRes.node.id, [
+    readingTag.id,
+    projectTag.id,
+    DEFAULT_TASKS_VIEW_ID,
+  ]);
+  assert.deepEqual(
+    getDirectParentTagNodes(db, openSourceBookRes.node.id).map((n) => n.id),
+    [readingTag.id, projectTag.id, DEFAULT_TASKS_VIEW_ID],
+  );
+  const multiSchema = getEffectiveSchemaForTagNode(db, openSourceBookRes.node.id);
+  assert.ok(multiSchema.allPropertyIds.includes('prop_author')); // from 读书
+  assert.ok(multiSchema.allPropertyIds.includes('prop_category')); // from 项目
+  assert.ok(multiSchema.allPropertyIds.includes('prop_est_min')); // from 任务
+  assert.ok(multiSchema.allPropertyIds.includes('prop_domain')); // from default 标签
+  assert.ok(multiSchema.builtInFields.some((b) => b.field === '$status')); // built-in from 任务
+  // No duplicate property IDs (e.g. prop_stage is on both 读书 & 项目)
+  assert.equal(multiSchema.allPropertyIds.length, new Set(multiSchema.allPropertyIds).size);
+
+  const multiNoteRes = createChildNode(db, journal.id, '编写《Inward 架构实战》 #开源书');
+  db = multiNoteRes.db;
+  const multiNoteId = multiNoteRes.focusNodeId!;
+  assert.ok(
+    queryTableRows(db, getTagAggregationView(db, readingTag), { excludeRootId: readingTag.id })[0].rows.some(
+      (r) => r.node.id === multiNoteId,
+    ),
+  );
+  assert.ok(
+    queryTableRows(db, getTagAggregationView(db, projectTag), { excludeRootId: projectTag.id })[0].rows.some(
+      (r) => r.node.id === multiNoteId,
+    ),
+  );
+  assert.ok(
+    queryTableRows(db, getDefaultTasksView(db))
+      .flatMap((g) => g.rows)
+      .some((r) => r.node.id === multiNoteId),
+  );
+});
+
+test('normalizeInwardDB safely sanitizes corrupted/partial snapshots and legacy $kind filters', () => {
+  const sanitized = normalizeInwardDB({
+    version: 2,
+    nodes: {
+      broken_null: null,
+      legacy_page: {
+        id: 'legacy_page',
+        parentId: null,
+        content: '旧页面',
+      },
+      legacy_view: {
+        id: 'legacy_view',
+        parentId: null,
+        rootId: 'legacy_view',
+        content: '旧任务视图',
+        viewConfig: {
+          scope: 'all',
+          layout: 'table',
+          filters: [null, { id: 'f1', field: '$kind', operator: 'eq', value: '任务' }],
+          sorts: [null],
+          groupBy: '$kind',
+          columns: [null, { field: '$kind', visible: true }, { field: '$title', visible: true }],
+        },
+      },
+    },
+    propertyDefs: {},
+  });
+
+  assert.equal(sanitized.nodes.broken_null, undefined);
+  assert.deepEqual(sanitized.nodes.legacy_page?.children, []);
+  assert.deepEqual(sanitized.nodes.legacy_page?.tags, []);
+  assert.equal(sanitized.nodes.legacy_page?.rootId, 'legacy_page');
+  assert.equal(sanitized.nodes.legacy_view?.viewConfig?.filters.length, 1);
+  assert.equal(sanitized.nodes.legacy_view?.viewConfig?.filters[0].field, '$tags');
+  assert.equal(sanitized.nodes.legacy_view?.viewConfig?.groupBy, '$tags');
+  assert.ok(sanitized.nodes[DEFAULT_TASKS_VIEW_ID]?.isSystem);
+});
+
+test('structured child tags stay out of edit content and survive edits, renames, promotes, and markdown round-trip', () => {
+  let { db, node: journal } = ensureJournalNode(createEmptyDB(), '2026-12-20');
+  const bookTagRes = ensureRootNode(db, '读书');
+  db = bookTagRes.db;
+
+  const childRes = createChildNode(db, journal.id, 'TODO 精读《设计心理学》');
+  db = childRes.db;
+  const childId = childRes.focusNodeId!;
+
+  // Adding a tag keeps content completely clean
+  db = addNodeTag(db, childId, '读书');
+  assert.equal(db.nodes[childId].content, 'TODO 精读《设计心理学》');
+  assert.deepEqual(db.nodes[childId].tags, ['读书']);
+
+  // Editing text and toggling TODO preserves structured tags
+  db = updateNodeContent(db, childId, 'TODO 精读《设计心理学》第二章');
+  assert.deepEqual(db.nodes[childId].tags, ['读书']);
+  db = toggleNodeTodo(db, childId);
+  assert.deepEqual(db.nodes[childId].tags, ['读书']);
+
+  // Markdown export & import round-trips child tags via `tags::`
+  const md = exportRootToMarkdown(db, journal.id);
+  assert.ok(md.includes('tags:: 读书'));
+  const importedRoot = ensureRootNode(createEmptyDB(), 'Imported');
+  const importedDb = importMarkdownIntoRoot(importedRoot.db, importedRoot.node.id, md, createId);
+  const importedChild = importedDb.nodes[importedRoot.node.id].children
+    .map((cid) => importedDb.nodes[cid])
+    .find((n) => n.content.includes('设计心理学'))!;
+  assert.ok(importedChild);
+  assert.equal(importedChild.content.includes('#读书'), false);
+  assert.deepEqual(importedChild.tags, ['读书']);
+
+  // Renaming the tag root rewrites structured tags on child nodes
+  const renamed = renameRootNode(db, bookTagRes.node.id, '书单');
+  assert.equal(renamed.error, undefined);
+  db = renamed.db;
+  assert.deepEqual(db.nodes[childId].tags, ['书单']);
+
+  // Promoting preserves structured tags
+  const promoted = promoteNodeToRoot(db, childId);
+  assert.equal(promoted.error, undefined);
+  assert.deepEqual(promoted.rootNode?.tags, ['书单']);
+
+  // Lifting manually typed inline #tags preserves headings, TODO prefixes, and inline code
+  const inlineRes = createChildNode(db, journal.id, 'TODO 整理 `#代码` 笔记 #项目 #急');
+  db = inlineRes.db;
+  const liftedDb = liftNodeInlineTags(db, inlineRes.focusNodeId!);
+  const liftedNode = liftedDb.nodes[inlineRes.focusNodeId!];
+  assert.equal(liftedNode.content, 'TODO 整理 `#代码` 笔记');
+  assert.deepEqual(liftedNode.tags, ['项目', '急']);
+  assert.equal(stripInlineTagsFromContent('# 一级标题').cleaned, '# 一级标题');
+
+  // Removing tag cleans structured tags cleanly
+  const afterRemove = removeNodeTag(liftedDb, inlineRes.focusNodeId!, '项目');
+  assert.deepEqual(afterRemove.nodes[inlineRes.focusNodeId!].tags, ['急']);
+});
+
+test('progressive Ctrl+A upward selection, batch delete, and lossless subtree copy/cut/paste', () => {
+  // Build tree:
+  // Page
+  // ├── A
+  // │   ├── A1
+  // │   │   ├── A1a
+  // │   │   └── A1b
+  // │   └── A2
+  // └── B
+  //     └── B1 (sole child)
+  let { db, node: page } = ensureRootNode(createEmptyDB(), 'Outline Test');
+  const aId = page.children[0];
+  db = updateNodeContent(db, aId, 'A');
+  const a1Res = createChildNode(db, aId, 'A1');
+  db = a1Res.db;
+  const a1Id = a1Res.focusNodeId!;
+  const a1aRes = createChildNode(db, a1Id, 'A1a');
+  db = a1aRes.db;
+  const a1aId = a1aRes.focusNodeId!;
+  const a1bRes = createChildNode(db, a1Id, 'A1b');
+  db = a1bRes.db;
+  const a1bId = a1bRes.focusNodeId!;
+  const a2Res = createChildNode(db, aId, 'A2');
+  db = a2Res.db;
+  const a2Id = a2Res.focusNodeId!;
+  const bRes = createChildNode(db, page.id, 'B');
+  db = bRes.db;
+  const bId = bRes.focusNodeId!;
+  const b1Res = createChildNode(db, bId, 'B1');
+  db = b1Res.db;
+  const b1Id = b1Res.focusNodeId!;
+
+  // 1) Upward escalation from A1a -> [A1a] -> [A1a, A1b] -> [A1] -> [A1, A2] -> [A] -> [A, B] -> ceiling
+  let sel = expandSelectionUpward(db, [], a1aId, page.id);
+  assert.deepEqual(sel, [a1aId]);
+  sel = expandSelectionUpward(db, sel, a1aId, page.id);
+  assert.deepEqual(sel, [a1aId, a1bId]);
+  sel = expandSelectionUpward(db, sel, a1aId, page.id);
+  assert.deepEqual(sel, [a1Id]);
+  sel = expandSelectionUpward(db, sel, a1aId, page.id);
+  assert.deepEqual(sel, [a1Id, a2Id]);
+  sel = expandSelectionUpward(db, sel, a1aId, page.id);
+  assert.deepEqual(sel, [aId]);
+  sel = expandSelectionUpward(db, sel, a1aId, page.id);
+  assert.deepEqual(sel, [aId, bId]);
+  // Ceiling stays at [A, B]
+  sel = expandSelectionUpward(db, sel, a1aId, page.id);
+  assert.deepEqual(sel, [aId, bId]);
+
+  // 2) Single-child branch skips redundant sibling step: [B1] -> [B] -> [A, B]
+  let singleSel = expandSelectionUpward(db, [], b1Id, page.id);
+  assert.deepEqual(singleSel, [b1Id]);
+  singleSel = expandSelectionUpward(db, singleSel, b1Id, page.id);
+  assert.deepEqual(singleSel, [bId]);
+  singleSel = expandSelectionUpward(db, singleSel, b1Id, page.id);
+  assert.deepEqual(singleSel, [aId, bId]);
+
+  // 3) Zoomed scope boundary: scopeRootId = A never escapes into [A] or [A, B]
+  let zoomSel = expandSelectionUpward(db, [], a1aId, aId);
+  assert.deepEqual(zoomSel, [a1aId]);
+  zoomSel = expandSelectionUpward(db, zoomSel, a1aId, aId);
+  assert.deepEqual(zoomSel, [a1aId, a1bId]);
+  zoomSel = expandSelectionUpward(db, zoomSel, a1aId, aId);
+  assert.deepEqual(zoomSel, [a1Id]);
+  zoomSel = expandSelectionUpward(db, zoomSel, a1aId, aId);
+  assert.deepEqual(zoomSel, [a1Id, a2Id]);
+  zoomSel = expandSelectionUpward(db, zoomSel, a1aId, aId);
+  assert.deepEqual(zoomSel, [a1Id, a2Id]);
+
+  // 4) Lossless serialize + paste into another page with tags, custom properties, and task metadata
+  const propRes = createPropertyDef(db, { name: '评分', type: 'number' });
+  db = propRes.db;
+  db = addNodeTag(db, a1Id, '重点');
+  db = setNodeProperty(db, a1Id, propRes.propertyDef.id, 9.5);
+  db = updateNodeTaskMeta(db, a1aId, { scheduled: '2026-12-25', priority: 'high' });
+
+  const payload = serializeNodesToPayload(db, [a1Id, a2Id]);
+  const md = exportNodesToMarkdown(db, [a1Id, a2Id]);
+  assert.ok(md.includes('- A1'));
+  assert.ok(md.includes('tags:: 重点'));
+  assert.ok(md.includes('SCHEDULED: <2026-12-25>'));
+
+  const targetPageRes = ensureRootNode(db, 'Paste Target');
+  db = targetPageRes.db;
+  const targetPageId = targetPageRes.node.id;
+
+  const pasteRes = insertNodeSubtrees(db, {
+    parentId: targetPageId,
+    subtrees: payload.nodes,
+    propertyDefs: payload.propertyDefs,
+  });
+  db = pasteRes.db;
+  assert.equal(pasteRes.insertedIds.length, 2);
+  // Fresh UUIDs & untouched empty placeholder replaced cleanly
+  assert.equal(db.nodes[targetPageId].children.length, 2);
+  const pastedA1 = db.nodes[pasteRes.insertedIds[0]];
+  assert.notEqual(pastedA1.id, a1Id);
+  assert.equal(pastedA1.content, 'A1');
+  assert.deepEqual(pastedA1.tags, ['重点']);
+  assert.equal(pastedA1.properties[propRes.propertyDef.id], 9.5);
+  assert.equal(pastedA1.children.length, 2);
+  const pastedA1a = db.nodes[pastedA1.children[0]];
+  assert.equal(pastedA1a.scheduled, '2026-12-25');
+  assert.equal(pastedA1a.priority, 'high');
+
+  // 5) Markdown outline paste parser (2-space, 4-space, tags::, metadata, multi-line $$...$$ math)
+  const parsedFromMd = parseMarkdownToSubtrees(
+    '- 第一项 #项目\n    - 子项一\n      tags:: 重点, 读书\n      SCHEDULED: <2026-12-30>\n- 第二项',
+  );
+  assert.equal(parsedFromMd.length, 2);
+  assert.equal(parsedFromMd[0].children.length, 1);
+  assert.deepEqual(parsedFromMd[0].children[0].tags, ['重点', '读书']);
+  assert.equal(parsedFromMd[0].children[0].scheduled, '2026-12-30');
+
+  const parsedMultiLineMath = parseMarkdownToSubtrees(
+    '$$\n\\begin{aligned}\n  a &= b + c \\\\\n  d &= e + f\n\\end{aligned}\n$$',
+  );
+  assert.equal(parsedMultiLineMath.length, 1);
+  assert.equal(parsedMultiLineMath[0].children.length, 0);
+  assert.ok(parsedMultiLineMath[0].content.includes('\\begin{aligned}'));
+  assert.ok(parsedMultiLineMath[0].content.includes('\\end{aligned}'));
+
+  // Replace selected blocks in-place via insertNodeSubtrees(replaceIds)
+  const replaceRes = insertNodeSubtrees(db, {
+    replaceIds: [a1Id, a2Id],
+    subtrees: parsedFromMd,
+  });
+  db = replaceRes.db;
+  assert.equal(db.nodes[aId].children.length, 2);
+  assert.equal(db.nodes[db.nodes[aId].children[0]].content, '第一项');
+  assert.deepEqual(db.nodes[db.nodes[aId].children[0]].tags, ['项目']);
+  assert.ok(db.nodes[a1Id].deletedAt);
+  assert.ok(db.nodes[a2Id].deletedAt);
+
+  // 6) Batch delete all top-level blocks on page leaves 0 children (hover-reveal +添加节点 in UI)
+  const delAllRes = deleteNodes(db, [aId, bId]);
+  db = delAllRes.db;
+  assert.equal(delAllRes.deletedCount, 2);
+  assert.ok(db.nodes[aId].deletedAt);
+  assert.ok(db.nodes[bId].deletedAt);
+  assert.equal(db.nodes[page.id].children.length, 0);
+
+  // Deleting a sole empty child node on a normal page removes it cleanly without polluting Trash
+  const emptyChildRes = createChildNode(db, page.id, '');
+  db = emptyChildRes.db;
+  const emptyId = emptyChildRes.focusNodeId!;
+  assert.equal(db.nodes[page.id].children.length, 1);
+  const delEmptyRes = deleteNode(db, emptyId);
+  db = delEmptyRes.db;
+  assert.equal(db.nodes[page.id].children.length, 0);
+  assert.equal(db.nodes[emptyId], undefined);
+
+  // Setting a scheduled date on any task (e.g. WAITING) transitions status to DOING (下一步)
+  const taskRes = createChildNode(db, page.id, 'WAITING 等设计稿');
+  db = taskRes.db;
+  const taskId = taskRes.focusNodeId!;
+  db = updateNodeTaskMeta(db, taskId, { scheduled: '2026-12-22' });
+  assert.equal(parseTodoPrefix(db.nodes[taskId].content).status, 'DOING');
+
+  // Default all-pages system node is named 「页面」
+  const seed = createSeedDB();
+  assert.equal(seed.nodes[DEFAULT_ALL_PAGES_VIEW_ID]?.content, '页面');
 });

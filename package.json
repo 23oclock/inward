@@ -8,7 +8,16 @@
   ],
   "scripts": {
     "dev": "npm run dev --workspace=@inward/client",
-    "build": "npm run build --workspace=@inward/core && npm run build --workspace=@inward/client",
-    "test": "npm run test --workspace=@inward/core"
+    "sync-server": "npm run start --workspace=@inward/sync-server",
+    "tauri:dev": "npm run tauri:dev --workspace=@inward/client",
+    "tauri:build": "npm run tauri:build --workspace=@inward/client",
+    "tauri:android:init": "npm run tauri:android:init --workspace=@inward/client",
+    "tauri:android:build": "npm run tauri:android:build --workspace=@inward/client",
+    "build": "npm run build --workspace=@inward/core && npm run build --workspace=@inward/sync-server && npm run build --workspace=@inward/client",
+    "test": "npm run test --workspace=@inward/core && npm run test --workspace=@inward/sync-server"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1",
+    "@types/node": "^26.6.12"
   }
 }

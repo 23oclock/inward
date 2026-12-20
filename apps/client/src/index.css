@@ -5,9 +5,15 @@
   body,
   #root {
     height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
       "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   }
+}
+
+.inward-canvas-container {
+  overscroll-behavior: none;
 }
 
 /* Quiet auto-hiding scrollbars: invisible at rest, subtle pill on hover */
@@ -64,7 +70,23 @@
 .inward-strike,
 .inward-done {
   text-decoration: line-through;
+  text-decoration-skip-ink: none;
   color: #a8a29e;
+}
+
+.inward-done .inward-code,
+.inward-strike .inward-code {
+  font-family: inherit;
+  padding: 0;
+  border-radius: 3px;
+  box-shadow: 0 0 0 2px rgba(231, 229, 228, 0.72);
+}
+
+.inward-done .inward-code,
+.inward-done .inward-link,
+.inward-done .inward-block-ref,
+.inward-done .inward-tag {
+  color: inherit;
 }
 
 .inward-code {
@@ -72,59 +94,54 @@
   background-color: rgba(231, 229, 228, 0.72);
   color: #be123c;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 0.85em;
-  line-height: 1;
-  padding: 1px 4px;
-  margin: 0 2px;
+  font-size: 1em;
+  line-height: inherit;
+  padding: 0 4px;
   border-radius: 4px;
 }
 
 .inward-link {
   display: inline;
-  background-color: rgba(254, 243, 199, 0.78);
+  background-color: transparent;
   color: #92400e;
+  font-size: 1em;
   font-weight: 500;
-  line-height: 1;
-  padding: 1px 4px;
-  margin: 0 2px;
-  border-radius: 4px;
+  line-height: inherit;
   cursor: pointer;
+  transition: color 0.12s;
 }
 
 .inward-link:hover {
-  background-color: rgba(253, 230, 138, 0.85);
+  color: #b45309;
 }
 
 .inward-block-ref {
   display: inline;
-  background-color: rgba(245, 245, 244, 0.95);
-  color: #44403c;
-  line-height: 1;
-  padding: 1px 5px;
-  margin: 0 2px;
-  border-radius: 4px;
+  background-color: transparent;
+  color: #57534e;
+  font-size: 1em;
+  line-height: inherit;
   cursor: pointer;
+  transition: color 0.12s;
 }
 
 .inward-block-ref:hover {
-  background-color: rgba(254, 243, 199, 0.8);
   color: #92400e;
 }
 
 .inward-tag {
   display: inline;
-  background-color: rgba(231, 229, 228, 0.72);
-  color: #57534e;
-  font-size: 0.88em;
-  line-height: 1;
-  padding: 1px 6px;
-  margin: 0 2px;
-  border-radius: 9999px;
+  background-color: transparent;
+  color: rgba(146, 64, 14, 0.78);
+  font-size: 1em;
+  line-height: inherit;
+  padding: 0 2px;
+  margin: 0 1px;
   cursor: pointer;
 }
 
 .inward-tag:hover {
-  background-color: rgba(214, 211, 209, 0.78);
+  color: #78350f;
 }
 
 .inward-todo-btn {
@@ -209,7 +226,19 @@
 }
 
 .inward-math-inline .katex {
-  font-size: 1.02em;
+  font-size: 1em;
+}
+
+/* Keep table cells strictly locked to uniform single-line row height even with KaTeX formulas */
+.inward-table-cell .inward-math-inline {
+  vertical-align: middle;
+  line-height: 1;
+}
+
+.inward-table-cell .inward-math-inline .katex,
+.inward-table-cell .inward-math-inline .katex-html {
+  font-size: 0.92em;
+  line-height: 1;
 }
 
 .inward-math-block {
@@ -232,8 +261,8 @@
 
 .inward-math-source {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 0.85em;
-  line-height: 1;
+  font-size: 1em;
+  line-height: inherit;
   color: #7c2d12;
   background-color: rgba(254, 243, 199, 0.45);
   border-radius: 3px;
@@ -288,4 +317,70 @@
 .inward-heading-inline {
   font-weight: 600;
   color: #1c1917;
+}
+
+/* Right outer margin tag rail (Tufte margin-notes layout):
+   When main canvas is wide enough (>= 960px), tags on page titles and all outline nodes
+   align along a single clean vertical column in the right outer margin, keeping main text
+   width 100% invariant (zero reflow & zero vertical jump). Falls back seamlessly to right
+   edge of row on narrow screens, mobile, full-width mode, or when right sidebar is open. */
+.inward-canvas-container {
+  container-type: inline-size;
+}
+
+/* On narrow/non-margin views, keep hover-only '+' trigger out of text flow so it never squeezes text */
+.inward-tag-rail-empty {
+  position: absolute;
+  right: 0.25rem;
+  top: 0;
+}
+
+@container (min-width: 960px) {
+  .inward-margin-tags-host .inward-tag-rail {
+    position: absolute;
+    left: 100%;
+    right: auto;
+    top: 0;
+    padding-left: 1.25rem;
+    padding-top: 3px;
+    width: 8.75rem;
+    flex-wrap: nowrap;
+    justify-content: flex-start;
+    white-space: nowrap;
+  }
+
+  .inward-margin-tags-host .inward-tag-rail-title {
+    position: absolute;
+    left: 100%;
+    top: 50%;
+    transform: translateY(-50%);
+    padding-left: 1.25rem;
+    width: 8.75rem;
+    flex-wrap: nowrap;
+    justify-content: flex-start;
+    white-space: nowrap;
+  }
+}
+
+@container (min-width: 1120px) {
+  .inward-margin-tags-host .inward-tag-rail,
+  .inward-margin-tags-host .inward-tag-rail-title {
+    width: 12.5rem;
+  }
+}
+
+.inward-no-margin-tags .inward-tag-rail {
+  position: static !important;
+  left: auto !important;
+  top: auto !important;
+  transform: none !important;
+  padding-left: 0 !important;
+  width: auto !important;
+  justify-content: flex-end !important;
+}
+
+.inward-no-margin-tags .inward-tag-rail-empty {
+  position: absolute !important;
+  right: 0.25rem !important;
+  top: 0 !important;
 }

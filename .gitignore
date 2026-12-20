@@ -1,5 +1,8 @@
 node_modules/
 dist/
+apps/sync-server/data/
+apps/client/src-tauri/target/
+apps/client/src-tauri/gen/
 .DS_Store
 Thumbs.db
 *.log

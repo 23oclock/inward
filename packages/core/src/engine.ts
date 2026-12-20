@@ -1,14 +1,19 @@
 import type {
-  Block,
-  BlockOperationResult,
   GtdTaskBuckets,
   GtdTaskItem,
+  InwardClipboardPayload,
   InwardDB,
+  InwardNode,
   LinkedReferenceGroup,
-  Page,
+  NodeOperationResult,
+  PropertyDef,
+  PropertyValue,
   SearchResult,
+  SerializedNodeSubtree,
   TaskPriority,
   TodoStatus,
+  TrashSummary,
+  TrashedNodeItem,
 } from './types.ts';
 import {
   cycleGtdStatus,
@@ -16,11 +21,55 @@ import {
   extractPageRefs,
   extractTags,
   normalizeTitle,
+  parseHeadingPrefix,
   parseTodoPrefix,
   setTaskStatusInContent,
   splitWikiLinkTarget,
+  stripInlineTagsFromContent,
   toggleTodoStatus,
 } from './parser.ts';
+
+function mergeStructuredTags(
+  existingTags: string[],
+  prevContent: string,
+  nextContent: string,
+): string[] {
+  const prevInline = new Set(extractTags(prevContent));
+  const structuredOnly = existingTags.filter((t) => !prevInline.has(t));
+  const nextInline = extractTags(nextContent);
+  return Array.from(new Set([...structuredOnly, ...nextInline]));
+}
+
+function mergeRefsWithTags(content: string, tags: string[]): string[] {
+  return Array.from(new Set([...extractPageRefs(content), ...tags]));
+}
+
+/**
+ * Lift any inline `#tag` tokens out of a child node's content into `node.tags`
+ * so editing the node stays free of inline `#tag` syntax noise.
+ */
+export function liftNodeInlineTags(db: InwardDB, nodeId: string): InwardDB {
+  const node = db.nodes[nodeId];
+  if (!node || node.deletedAt || node.parentId === null) return db;
+  const { cleaned, tags: inlineTags } = stripInlineTagsFromContent(node.content);
+  if (inlineTags.length === 0 && cleaned === node.content) return db;
+  const nextTags = Array.from(new Set([...node.tags, ...inlineTags]));
+  const nextRefs = mergeRefsWithTags(cleaned, nextTags);
+  return {
+    ...db,
+    nodes: {
+      ...db.nodes,
+      [nodeId]: {
+        ...node,
+        content: cleaned,
+        tags: nextTags,
+        refs: nextRefs,
+        nodeRefs: extractBlockRefs(cleaned),
+        updatedAt: Date.now(),
+      },
+    },
+  };
+}
 
 export function createId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -38,62 +87,178 @@ export function getTodayDateString(date = new Date()): string {
 
 export function formatJournalDisplayTitle(dateStr: string): string {
   const [y, m, d] = dateStr.split('-').map(Number);
-  const dt = new Date(y, (m || 1) - 1, d || 1);
+  if (!y || !m || !d) return dateStr;
+  const dt = new Date(y, m - 1, d);
   const weekdays = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
   return `${dateStr} ${weekdays[dt.getDay()]}`;
 }
 
 export function createEmptyDB(): InwardDB {
   return {
-    version: 1,
-    pages: {},
-    blocks: {},
+    version: 2,
+    nodes: {},
+    propertyDefs: {},
   };
 }
 
-export function findPageByTitle(db: InwardDB, title: string): Page | undefined {
-  const target = normalizeTitle(title);
-  return Object.values(db.pages).find(
-    (p) => !p.deletedAt && p.normalizedTitle === target,
-  );
+export function isRootNode(node: InwardNode | undefined | null): boolean {
+  return Boolean(node && node.parentId === null);
 }
 
-export function ensurePage(
+export function isJournalNode(node: InwardNode | undefined | null): boolean {
+  return Boolean(node && (node.isJournal || node.journalDate));
+}
+
+export function isViewNode(node: InwardNode | undefined | null): boolean {
+  return Boolean(node && node.viewConfig);
+}
+
+export function isTaskNode(node: InwardNode | undefined | null): boolean {
+  return Boolean(node && !node.viewConfig && parseTodoPrefix(node.content).status !== null);
+}
+
+export function isPageNode(node: InwardNode | undefined | null): boolean {
+  return Boolean(node && node.parentId === null && !isJournalNode(node) && !isViewNode(node));
+}
+
+export function toggleNodeFavorite(
   db: InwardDB,
-  title: string,
-  options?: { isJournal?: boolean; journalDate?: string },
-): { db: InwardDB; page: Page } {
-  const trimmed = title.trim();
-  const existing = findPageByTitle(db, trimmed);
-  if (existing) {
-    return { db, page: existing };
+  nodeId: string,
+  forceValue?: boolean,
+): { db: InwardDB; favorited: boolean } {
+  const node = db.nodes[nodeId];
+  if (!node || node.deletedAt) return { db, favorited: false };
+  const nextFav = forceValue !== undefined ? forceValue : !Boolean(node.favorited);
+  return {
+    db: {
+      ...db,
+      nodes: {
+        ...db.nodes,
+        [nodeId]: {
+          ...node,
+          favorited: nextFav,
+          updatedAt: Date.now(),
+        },
+      },
+    },
+    favorited: nextFav,
+  };
+}
+
+export function toggleNodeFullWidth(
+  db: InwardDB,
+  nodeId: string,
+  forceValue?: boolean,
+): { db: InwardDB; fullWidth: boolean } {
+  const node = db.nodes[nodeId];
+  if (!node || node.deletedAt) return { db, fullWidth: false };
+  const nextWide = forceValue !== undefined ? forceValue : !Boolean(node.fullWidth);
+  return {
+    db: {
+      ...db,
+      nodes: {
+        ...db.nodes,
+        [nodeId]: {
+          ...node,
+          fullWidth: nextWide,
+          updatedAt: Date.now(),
+        },
+      },
+    },
+    fullWidth: nextWide,
+  };
+}
+
+export function getFavoritedNodes(db: InwardDB): InwardNode[] {
+  const rank = (n: InwardNode): number => {
+    if (n.id === '__tasks__') return 0;
+    if (n.id === '__all_pages__') return 1;
+    if (n.parentId === null && n.viewConfig) return 2;
+    if (n.parentId === null && !isJournalNode(n)) return 3;
+    if (isJournalNode(n)) return 4;
+    return 5;
+  };
+  return Object.values(db.nodes)
+    .filter((n) => !n.deletedAt && Boolean(n.favorited))
+    .sort((a, b) => {
+      const ra = rank(a);
+      const rb = rank(b);
+      if (ra !== rb) return ra - rb;
+      return a.createdAt - b.createdAt;
+    });
+}
+
+export function getNodeDisplayTitle(node: InwardNode): string {
+  if (node.isJournal && node.journalDate) {
+    return formatJournalDisplayTitle(node.journalDate);
   }
+  return node.content;
+}
 
-  const now = Date.now();
-  const pageId = createId();
-  const firstBlockId = createId();
-
-  const firstBlock: Block = {
-    id: firstBlockId,
-    pageId,
-    parentId: null,
+export function makeChildNode(
+  rootId: string,
+  parentId: string,
+  content = '',
+  now = Date.now(),
+  id = createId(),
+): InwardNode {
+  return {
+    id,
+    parentId,
+    rootId,
     children: [],
-    content: '',
+    content,
     collapsed: false,
-    refs: [],
-    tags: [],
+    refs: extractPageRefs(content),
+    nodeRefs: extractBlockRefs(content),
+    tags: extractTags(content),
+    properties: {},
     createdAt: now,
     updatedAt: now,
     deletedAt: null,
   };
+}
 
-  const page: Page = {
-    id: pageId,
-    title: trimmed,
+export function findRootNodeByTitle(
+  db: InwardDB,
+  title: string,
+): InwardNode | undefined {
+  const target = normalizeTitle(title);
+  return Object.values(db.nodes).find(
+    (n) => !n.deletedAt && n.parentId === null && n.normalizedTitle === target,
+  );
+}
+
+export function ensureRootNode(
+  db: InwardDB,
+  title: string,
+  options?: { isJournal?: boolean; journalDate?: string },
+): { db: InwardDB; node: InwardNode } {
+  const trimmed = title.trim();
+  const existing = findRootNodeByTitle(db, trimmed);
+  if (existing) {
+    return { db, node: existing };
+  }
+
+  const now = Date.now();
+  const rootId = createId();
+  const firstChildId = createId();
+  const firstChild = makeChildNode(rootId, rootId, '', now, firstChildId);
+
+  const rootNode: InwardNode = {
+    id: rootId,
+    parentId: null,
+    rootId,
+    children: [firstChildId],
+    content: trimmed,
     normalizedTitle: normalizeTitle(trimmed),
     isJournal: Boolean(options?.isJournal),
     journalDate: options?.journalDate,
-    rootBlockIds: [firstBlockId],
+    collapsed: false,
+    refs: extractPageRefs(trimmed),
+    nodeRefs: extractBlockRefs(trimmed),
+    tags: extractTags(trimmed),
+    properties: {},
     createdAt: now,
     updatedAt: now,
     deletedAt: null,
@@ -102,805 +267,869 @@ export function ensurePage(
   return {
     db: {
       ...db,
-      pages: { ...db.pages, [pageId]: page },
-      blocks: { ...db.blocks, [firstBlockId]: firstBlock },
+      nodes: {
+        ...db.nodes,
+        [rootId]: rootNode,
+        [firstChildId]: firstChild,
+      },
     },
-    page,
+    node: rootNode,
   };
 }
 
-export function ensureJournalPage(
+export function ensureJournalNode(
   db: InwardDB,
   dateStr = getTodayDateString(),
-): { db: InwardDB; page: Page } {
-  const existing = Object.values(db.pages).find(
-    (p) => !p.deletedAt && p.isJournal && p.journalDate === dateStr,
+): { db: InwardDB; node: InwardNode } {
+  const existing = Object.values(db.nodes).find(
+    (n) => !n.deletedAt && n.parentId === null && n.isJournal && n.journalDate === dateStr,
   );
-  if (existing) return { db, page: existing };
+  if (existing) return { db, node: existing };
 
-  return ensurePage(db, dateStr, { isJournal: true, journalDate: dateStr });
+  return ensureRootNode(db, dateStr, { isJournal: true, journalDate: dateStr });
 }
 
-export function renamePage(
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Rename a top-level page/tag node and automatically rewrite all [[Old Title]],
+ * [[Old Title|Alias]], and #OldTitle references across all active nodes.
+ */
+export function renameRootNode(
   db: InwardDB,
-  pageId: string,
+  rootId: string,
   newTitle: string,
 ): { db: InwardDB; error?: string } {
-  const page = db.pages[pageId];
-  if (!page || page.deletedAt) return { db, error: '页面不存在' };
-  if (page.isJournal) return { db, error: '日记日期标题不可修改' };
+  const root = db.nodes[rootId];
+  if (!root || root.deletedAt || root.parentId !== null) {
+    return { db, error: '页面不存在' };
+  }
+  if (root.isJournal) return { db, error: '日记日期标题不可修改' };
 
   const trimmed = newTitle.trim();
-  if (!trimmed) return { db, error: '页面标题不能为空' };
-  if (trimmed === page.title) return { db };
+  if (!trimmed) return { db, error: '标题不能为空' };
+  if (trimmed === root.content) return { db };
 
   const nextNorm = normalizeTitle(trimmed);
-  const conflict = Object.values(db.pages).find(
-    (p) => !p.deletedAt && p.id !== pageId && p.normalizedTitle === nextNorm,
+  const conflict = Object.values(db.nodes).find(
+    (n) => !n.deletedAt && n.parentId === null && n.id !== rootId && n.normalizedTitle === nextNorm,
   );
   if (conflict) {
-    return { db, error: `已存在同名页面「${conflict.title}」` };
+    return { db, error: `已存在同名节点「${conflict.content}」` };
   }
 
   const now = Date.now();
-  const oldNorm = page.normalizedTitle;
-  const nextBlocks: Record<string, Block> = { ...db.blocks };
+  const oldNorm = root.normalizedTitle ?? normalizeTitle(root.content);
+  const nextNodes: Record<string, InwardNode> = { ...db.nodes };
 
-  // Rewrite [[Old Title]] and [[Old Title|Alias]] references across all blocks
-  for (const b of Object.values(db.blocks)) {
-    if (b.deletedAt || !b.refs.includes(oldNorm)) continue;
-    const rewritten = b.content.replace(/\[\[([^\[\]]+)\]\]/g, (full, inner) => {
+  // Tag replacement regex (only when new title has no whitespace, otherwise fall back to [[newTitle]])
+  const tagSafe = !/\s/.test(trimmed);
+  const tagPattern = new RegExp(
+    `(^|\\s)#(${escapeRegExp(oldNorm)})(?=$|\\s|[^\\p{L}\\p{N}_/-])`,
+    'giu',
+  );
+
+  for (const n of Object.values(db.nodes)) {
+    if (n.deletedAt || n.id === rootId) continue;
+    const hasRef = n.refs.includes(oldNorm) || n.tags.includes(oldNorm);
+    if (!hasRef) continue;
+
+    let rewritten = n.content.replace(/\[\[([^\[\]]+)\]\]/g, (full, inner) => {
       const { target, alias } = splitWikiLinkTarget(inner);
       if (normalizeTitle(target) !== oldNorm) return full;
       return alias ? `[[${trimmed}|${alias}]]` : `[[${trimmed}]]`;
     });
-    if (rewritten !== b.content) {
-      nextBlocks[b.id] = {
-        ...b,
+
+    const hasInlineTag = extractTags(n.content).includes(oldNorm);
+    if (hasInlineTag) {
+      rewritten = rewritten.replace(tagPattern, (_full, lead: string) =>
+        tagSafe ? `${lead}#${trimmed}` : `${lead}[[${trimmed}]]`,
+      );
+    }
+
+    const nextStructuredTags = n.tags.includes(oldNorm)
+      ? Array.from(new Set(n.tags.map((t) => (t === oldNorm ? nextNorm : t))))
+      : n.tags;
+
+    if (rewritten !== n.content || nextStructuredTags !== n.tags) {
+      const mergedTags = mergeStructuredTags(nextStructuredTags, rewritten, rewritten);
+      nextNodes[n.id] = {
+        ...n,
         content: rewritten,
-        refs: extractPageRefs(rewritten),
-        blockRefs: extractBlockRefs(rewritten),
-        tags: extractTags(rewritten),
+        refs: mergeRefsWithTags(rewritten, mergedTags),
+        nodeRefs: extractBlockRefs(rewritten),
+        tags: mergedTags,
         updatedAt: now,
       };
     }
   }
 
+  const rootNextTags = Array.from(new Set([...root.tags, ...extractTags(trimmed)]));
+  nextNodes[rootId] = {
+    ...root,
+    content: trimmed,
+    normalizedTitle: nextNorm,
+    refs: mergeRefsWithTags(trimmed, rootNextTags),
+    nodeRefs: extractBlockRefs(trimmed),
+    tags: rootNextTags,
+    updatedAt: now,
+  };
+
   return {
-    db: {
-      ...db,
-      pages: {
-        ...db.pages,
-        [pageId]: {
-          ...page,
-          title: trimmed,
-          normalizedTitle: nextNorm,
-          updatedAt: now,
-        },
-      },
-      blocks: nextBlocks,
-    },
+    db: { ...db, nodes: nextNodes },
   };
 }
 
-export function createChildBlock(
+function rewriteSubtreeRootId(
+  nodes: Record<string, InwardNode>,
+  nodeId: string,
+  newRootId: string,
+  now: number,
+  seen = new Set<string>(),
+): void {
+  if (seen.has(nodeId)) return;
+  const n = nodes[nodeId];
+  if (!n) return;
+  seen.add(nodeId);
+  nodes[nodeId] = { ...n, rootId: newRootId, updatedAt: now };
+  for (const cid of n.children) {
+    rewriteSubtreeRootId(nodes, cid, newRootId, now, seen);
+  }
+}
+
+/**
+ * Promote any child node (with its subtree and properties) into a standalone top-level root node (Page).
+ */
+export function promoteNodeToRoot(
   db: InwardDB,
-  parentBlockId: string,
-): BlockOperationResult {
-  const parent = db.blocks[parentBlockId];
-  if (!parent || parent.deletedAt) return { db };
+  nodeId: string,
+): { db: InwardDB; rootNode?: InwardNode; error?: string } {
+  const node = db.nodes[nodeId];
+  if (!node || node.deletedAt) return { db, error: '节点不存在' };
+  if (node.parentId === null) return { db, rootNode: node };
+
+  const withoutTodo = parseTodoPrefix(node.content).rest;
+  const cleanTitle = parseHeadingPrefix(withoutTodo).rest.trim();
+  if (!cleanTitle) return { db, error: '空节点无法提升为独立页面' };
+
+  const norm = normalizeTitle(cleanTitle);
+  const conflict = Object.values(db.nodes).find(
+    (n) => !n.deletedAt && n.parentId === null && n.id !== nodeId && n.normalizedTitle === norm,
+  );
+  if (conflict) {
+    return { db, error: `已存在同名页面「${conflict.content}」` };
+  }
+
   const now = Date.now();
-  const newId = createId();
-  const newBlock: Block = {
-    id: newId,
-    pageId: parent.pageId,
-    parentId: parent.id,
-    children: [],
-    content: '',
+  const nextNodes: Record<string, InwardNode> = { ...db.nodes };
+  const oldParent = nextNodes[node.parentId];
+  if (oldParent) {
+    let nextParentChildren = oldParent.children.filter((id) => id !== nodeId);
+    // Keep old root page non-empty
+    if (oldParent.parentId === null && nextParentChildren.length === 0) {
+      const placeholder = makeChildNode(oldParent.id, oldParent.id, '', now);
+      nextNodes[placeholder.id] = placeholder;
+      nextParentChildren = [placeholder.id];
+    }
+    nextNodes[oldParent.id] = {
+      ...oldParent,
+      children: nextParentChildren,
+      updatedAt: now,
+    };
+  }
+
+  let promotedChildren = [...node.children];
+  if (promotedChildren.length === 0) {
+    const firstChild = makeChildNode(nodeId, nodeId, '', now);
+    nextNodes[firstChild.id] = firstChild;
+    promotedChildren = [firstChild.id];
+  }
+
+  const promotedTags = Array.from(new Set([...node.tags, ...extractTags(cleanTitle)]));
+  const promoted: InwardNode = {
+    ...node,
+    parentId: null,
+    rootId: nodeId,
+    content: cleanTitle,
+    normalizedTitle: norm,
+    children: promotedChildren,
     collapsed: false,
-    refs: [],
-    blockRefs: [],
-    tags: [],
-    createdAt: now,
+    refs: mergeRefsWithTags(cleanTitle, promotedTags),
+    nodeRefs: extractBlockRefs(cleanTitle),
+    tags: promotedTags,
     updatedAt: now,
-    deletedAt: null,
   };
+  nextNodes[nodeId] = promoted;
+
+  for (const cid of promotedChildren) {
+    rewriteSubtreeRootId(nextNodes, cid, nodeId, now);
+  }
+
+  return {
+    db: { ...db, nodes: nextNodes },
+    rootNode: nextNodes[nodeId],
+  };
+}
+
+export function createChildNode(
+  db: InwardDB,
+  parentId: string,
+  content = '',
+): NodeOperationResult {
+  const parent = db.nodes[parentId];
+  if (!parent || parent.deletedAt) return { db };
+
+  const now = Date.now();
+  const child = makeChildNode(parent.rootId, parentId, content, now);
+
   return {
     db: {
       ...db,
-      blocks: {
-        ...db.blocks,
-        [parent.id]: {
+      nodes: {
+        ...db.nodes,
+        [parentId]: {
           ...parent,
           collapsed: false,
-          children: [newId, ...parent.children],
+          children: [...parent.children, child.id],
           updatedAt: now,
         },
-        [newId]: newBlock,
+        [child.id]: child,
       },
     },
-    focusBlockId: newId,
-    cursorOffset: 0,
+    focusNodeId: child.id,
+    cursorOffset: content.length,
   };
 }
 
-export function getJournalPages(db: InwardDB): Page[] {
-  return Object.values(db.pages)
-    .filter((p) => !p.deletedAt && p.isJournal)
+export function getJournalNodes(db: InwardDB): InwardNode[] {
+  return Object.values(db.nodes)
+    .filter((n) => !n.deletedAt && n.parentId === null && n.isJournal)
     .sort((a, b) => (b.journalDate || '').localeCompare(a.journalDate || ''));
 }
 
-export function getAllNonJournalPages(db: InwardDB): Page[] {
-  return Object.values(db.pages)
-    .filter((p) => !p.deletedAt && !p.isJournal)
+export function getNonJournalRootNodes(db: InwardDB): InwardNode[] {
+  return Object.values(db.nodes)
+    .filter((n) => !n.deletedAt && n.parentId === null && !isJournalNode(n) && !n.isSystem)
     .sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
-export function getAllActivePages(db: InwardDB): Page[] {
-  return Object.values(db.pages)
-    .filter((p) => !p.deletedAt)
+export function getAllActiveRootNodes(db: InwardDB): InwardNode[] {
+  return Object.values(db.nodes)
+    .filter((n) => !n.deletedAt && n.parentId === null)
     .sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
-export function updateBlockContent(
+export function updateNodeContent(
   db: InwardDB,
-  blockId: string,
+  nodeId: string,
   content: string,
 ): InwardDB {
-  const block = db.blocks[blockId];
-  if (!block || block.deletedAt || block.content === content) return db;
+  const node = db.nodes[nodeId];
+  if (!node || node.deletedAt || node.content === content) return db;
 
   const now = Date.now();
-  const nextBlock: Block = {
-    ...block,
+  const nextTags = mergeStructuredTags(node.tags, node.content, content);
+  const updated: InwardNode = {
+    ...node,
     content,
-    refs: extractPageRefs(content),
-    blockRefs: extractBlockRefs(content),
-    tags: extractTags(content),
+    ...(node.parentId === null && !node.isJournal
+      ? { normalizedTitle: normalizeTitle(content) }
+      : {}),
+    refs: mergeRefsWithTags(content, nextTags),
+    nodeRefs: extractBlockRefs(content),
+    tags: nextTags,
     updatedAt: now,
   };
 
-  // Keep db.pages reference stable during typing so page-list views don't re-render
   return {
     ...db,
-    blocks: { ...db.blocks, [blockId]: nextBlock },
-  };
-}
-
-function getSiblingList(db: InwardDB, block: Block): string[] {
-  if (block.parentId) {
-    return db.blocks[block.parentId]?.children ?? [];
-  }
-  return db.pages[block.pageId]?.rootBlockIds ?? [];
-}
-
-function setSiblingList(
-  db: InwardDB,
-  pageId: string,
-  parentId: string | null,
-  nextList: string[],
-  now: number,
-): InwardDB {
-  if (parentId) {
-    const parent = db.blocks[parentId];
-    if (!parent) return db;
-    return {
-      ...db,
-      blocks: {
-        ...db.blocks,
-        [parentId]: { ...parent, children: nextList, updatedAt: now },
-      },
-    };
-  }
-
-  const page = db.pages[pageId];
-  if (!page) return db;
-  return {
-    ...db,
-    pages: {
-      ...db.pages,
-      [pageId]: { ...page, rootBlockIds: nextList, updatedAt: now },
+    nodes: {
+      ...db.nodes,
+      [nodeId]: updated,
     },
   };
 }
 
-/**
- * Enter key behavior (Logseq-style):
- * - If cursor is at the end and block has expanded children, insert as first child.
- * - Otherwise split content at cursorOffset and insert as next sibling.
- */
-export function splitBlock(
+function isDescendant(
   db: InwardDB,
-  blockId: string,
-  cursorOffset: number,
-): BlockOperationResult {
-  const block = db.blocks[blockId];
-  if (!block || block.deletedAt) return { db };
-
-  const now = Date.now();
-  const safeOffset = Math.max(0, Math.min(cursorOffset, block.content.length));
-  const before = block.content.slice(0, safeOffset);
-  const after = block.content.slice(safeOffset);
-  const newId = createId();
-
-  // Case 1: at end of a block with visible children -> insert as first child
-  if (
-    safeOffset === block.content.length &&
-    block.children.length > 0 &&
-    !block.collapsed
-  ) {
-    const newBlock: Block = {
-      id: newId,
-      pageId: block.pageId,
-      parentId: block.id,
-      children: [],
-      content: '',
-      collapsed: false,
-      refs: [],
-      tags: [],
-      createdAt: now,
-      updatedAt: now,
-      deletedAt: null,
-    };
-
-    return {
-      db: {
-        ...db,
-        blocks: {
-          ...db.blocks,
-          [block.id]: {
-            ...block,
-            children: [newId, ...block.children],
-            updatedAt: now,
-          },
-          [newId]: newBlock,
-        },
-      },
-      focusBlockId: newId,
-      cursorOffset: 0,
-    };
-  }
-
-  // Case 2: split into next sibling
-  const siblings = getSiblingList(db, block);
-  const idx = siblings.indexOf(blockId);
-  if (idx === -1) return { db };
-
-  const updatedCurrent: Block = {
-    ...block,
-    content: before,
-    refs: extractPageRefs(before),
-    tags: extractTags(before),
-    updatedAt: now,
-  };
-
-  const newBlock: Block = {
-    id: newId,
-    pageId: block.pageId,
-    parentId: block.parentId,
-    children: [],
-    content: after,
-    collapsed: false,
-    refs: extractPageRefs(after),
-    tags: extractTags(after),
-    createdAt: now,
-    updatedAt: now,
-    deletedAt: null,
-  };
-
-  const nextSiblings = [
-    ...siblings.slice(0, idx + 1),
-    newId,
-    ...siblings.slice(idx + 1),
-  ];
-
-  let nextDb: InwardDB = {
-    ...db,
-    blocks: {
-      ...db.blocks,
-      [blockId]: updatedCurrent,
-      [newId]: newBlock,
-    },
-  };
-  nextDb = setSiblingList(nextDb, block.pageId, block.parentId, nextSiblings, now);
-
-  return {
-    db: nextDb,
-    focusBlockId: newId,
-    cursorOffset: 0,
-  };
-}
-
-/**
- * Tab key: make block the last child of its previous sibling.
- */
-export function indentBlock(
-  db: InwardDB,
-  blockId: string,
-): BlockOperationResult {
-  const block = db.blocks[blockId];
-  if (!block || block.deletedAt) return { db };
-
-  const siblings = getSiblingList(db, block);
-  const idx = siblings.indexOf(blockId);
-  if (idx <= 0) return { db }; // Cannot indent first sibling
-
-  const prevSiblingId = siblings[idx - 1];
-  const prevSibling = db.blocks[prevSiblingId];
-  if (!prevSibling || prevSibling.deletedAt) return { db };
-
-  const now = Date.now();
-  const nextSiblings = siblings.filter((id) => id !== blockId);
-
-  let nextDb = setSiblingList(db, block.pageId, block.parentId, nextSiblings, now);
-  nextDb = {
-    ...nextDb,
-    blocks: {
-      ...nextDb.blocks,
-      [prevSiblingId]: {
-        ...nextDb.blocks[prevSiblingId],
-        collapsed: false,
-        children: [...nextDb.blocks[prevSiblingId].children, blockId],
-        updatedAt: now,
-      },
-      [blockId]: {
-        ...nextDb.blocks[blockId],
-        parentId: prevSiblingId,
-        updatedAt: now,
-      },
-    },
-  };
-
-  return { db: nextDb, focusBlockId: blockId };
-}
-
-/**
- * Shift+Tab key: move block up one level, right after its parent.
- * Any following siblings under the old parent become children of this block
- * so the linear document order is strictly preserved (Workflowy / Logseq rule).
- */
-export function outdentBlock(
-  db: InwardDB,
-  blockId: string,
-  stopAtRootId?: string | null,
-): BlockOperationResult {
-  const block = db.blocks[blockId];
-  if (!block || block.deletedAt || !block.parentId) return { db };
-  if (stopAtRootId && block.parentId === stopAtRootId) return { db };
-
-  const parent = db.blocks[block.parentId];
-  if (!parent) return { db };
-
-  const idxInParent = parent.children.indexOf(blockId);
-  if (idxInParent === -1) return { db };
-
-  const now = Date.now();
-  const keptParentChildren = parent.children.slice(0, idxInParent);
-  const adoptedFollowingSiblings = parent.children.slice(idxInParent + 1);
-
-  const grandSiblings = getSiblingList(db, parent);
-  const parentIdx = grandSiblings.indexOf(parent.id);
-  if (parentIdx === -1) return { db };
-
-  const nextGrandSiblings = [
-    ...grandSiblings.slice(0, parentIdx + 1),
-    blockId,
-    ...grandSiblings.slice(parentIdx + 1),
-  ];
-
-  const nextBlocks: Record<string, Block> = {
-    ...db.blocks,
-    [parent.id]: {
-      ...parent,
-      children: keptParentChildren,
-      updatedAt: now,
-    },
-    [blockId]: {
-      ...block,
-      parentId: parent.parentId,
-      children: [...block.children, ...adoptedFollowingSiblings],
-      collapsed: adoptedFollowingSiblings.length > 0 ? false : block.collapsed,
-      updatedAt: now,
-    },
-  };
-
-  for (const sibId of adoptedFollowingSiblings) {
-    const sib = nextBlocks[sibId];
-    if (sib) {
-      nextBlocks[sibId] = {
-        ...sib,
-        parentId: blockId,
-        updatedAt: now,
-      };
-    }
-  }
-
-  let nextDb: InwardDB = {
-    ...db,
-    blocks: nextBlocks,
-  };
-  nextDb = setSiblingList(
-    nextDb,
-    block.pageId,
-    parent.parentId,
-    nextGrandSiblings,
-    now,
-  );
-
-  return { db: nextDb, focusBlockId: blockId };
-}
-
-export function moveBlockUp(
-  db: InwardDB,
-  blockId: string,
-): BlockOperationResult {
-  const block = db.blocks[blockId];
-  if (!block || block.deletedAt) return { db };
-
-  const siblings = getSiblingList(db, block);
-  const idx = siblings.indexOf(blockId);
-  if (idx <= 0) return { db };
-
-  const next = [...siblings];
-  [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
-  return {
-    db: setSiblingList(db, block.pageId, block.parentId, next, Date.now()),
-    focusBlockId: blockId,
-  };
-}
-
-export function moveBlockDown(
-  db: InwardDB,
-  blockId: string,
-): BlockOperationResult {
-  const block = db.blocks[blockId];
-  if (!block || block.deletedAt) return { db };
-
-  const siblings = getSiblingList(db, block);
-  const idx = siblings.indexOf(blockId);
-  if (idx === -1 || idx >= siblings.length - 1) return { db };
-
-  const next = [...siblings];
-  [next[idx], next[idx + 1]] = [next[idx + 1], next[idx]];
-  return {
-    db: setSiblingList(db, block.pageId, block.parentId, next, Date.now()),
-    focusBlockId: blockId,
-  };
-}
-
-function isDescendantOf(db: InwardDB, candidateId: string, ancestorId: string): boolean {
-  let cur = db.blocks[candidateId];
+  ancestorId: string,
+  candidateId: string,
+): boolean {
+  let cur = db.nodes[candidateId];
   const seen = new Set<string>();
   while (cur && cur.parentId && !seen.has(cur.parentId)) {
     if (cur.parentId === ancestorId) return true;
     seen.add(cur.parentId);
-    cur = db.blocks[cur.parentId];
+    cur = db.nodes[cur.parentId];
   }
   return false;
 }
 
 /**
- * Drag-and-drop move: move sourceBlockId before, after, or inside targetBlockId.
- * Supports moving across levels and even across pages (e.g. Right Sidebar -> Main View).
+ * Enter key: split a non-root node at cursorOffset.
+ * - If the node has expanded children and cursor is at the end, create a new first child.
+ * - Otherwise insert a new sibling right below under node.parentId.
  */
-export function moveBlockToTarget(
+export function splitNode(
   db: InwardDB,
-  sourceBlockId: string,
-  targetBlockId: string,
-  position: 'before' | 'after' | 'inside',
-): BlockOperationResult {
-  if (sourceBlockId === targetBlockId) return { db };
-  const source = db.blocks[sourceBlockId];
-  const target = db.blocks[targetBlockId];
-  if (!source || source.deletedAt || !target || target.deletedAt) return { db };
-  if (isDescendantOf(db, targetBlockId, sourceBlockId)) return { db };
+  nodeId: string,
+  cursorOffset: number,
+): NodeOperationResult {
+  const node = db.nodes[nodeId];
+  if (!node || node.deletedAt) return { db };
+  if (node.parentId === null) {
+    return createChildNode(db, nodeId);
+  }
+
+  const parent = db.nodes[node.parentId];
+  if (!parent || parent.deletedAt) return { db };
 
   const now = Date.now();
+  const safeOffset = Math.max(0, Math.min(cursorOffset, node.content.length));
+  const before = node.content.slice(0, safeOffset);
+  const after = node.content.slice(safeOffset);
 
-  // 1. Remove from old parent/page list
-  const oldSiblings = getSiblingList(db, source).filter((id) => id !== sourceBlockId);
-  let nextDb = setSiblingList(db, source.pageId, source.parentId, oldSiblings, now);
-
-  // Ensure old page never ends up with 0 root blocks
-  const oldPage = nextDb.pages[source.pageId];
-  if (oldPage && oldPage.rootBlockIds.length === 0) {
-    const placeholderId = createId();
-    nextDb = {
-      ...nextDb,
-      pages: {
-        ...nextDb.pages,
-        [oldPage.id]: { ...oldPage, rootBlockIds: [placeholderId], updatedAt: now },
-      },
-      blocks: {
-        ...nextDb.blocks,
-        [placeholderId]: {
-          id: placeholderId,
-          pageId: oldPage.id,
-          parentId: null,
-          children: [],
-          content: '',
-          collapsed: false,
-          refs: [],
-          blockRefs: [],
-          tags: [],
-          createdAt: now,
-          updatedAt: now,
-          deletedAt: null,
+  // If node has visible expanded children and cursor is at end, create a new first child
+  if (node.children.length > 0 && !node.collapsed && safeOffset === node.content.length) {
+    const newChild = makeChildNode(node.rootId, node.id, '', now);
+    return {
+      db: {
+        ...db,
+        nodes: {
+          ...db.nodes,
+          [node.id]: {
+            ...node,
+            children: [newChild.id, ...node.children],
+            updatedAt: now,
+          },
+          [newChild.id]: newChild,
         },
       },
+      focusNodeId: newChild.id,
+      cursorOffset: 0,
     };
   }
 
-  // 2. Insert at target position
-  const newParentId = position === 'inside' ? target.id : target.parentId;
-  const newPageId = target.pageId;
+  const newSibling = makeChildNode(node.rootId, parent.id, after, now);
+  const idx = parent.children.indexOf(nodeId);
+  const nextSiblings = [...parent.children];
+  nextSiblings.splice(idx + 1, 0, newSibling.id);
 
-  if (position === 'inside') {
-    const latestTarget = nextDb.blocks[target.id];
-    const nextChildren = [...latestTarget.children.filter((id) => id !== sourceBlockId), sourceBlockId];
-    nextDb = {
-      ...nextDb,
-      blocks: {
-        ...nextDb.blocks,
-        [target.id]: {
-          ...latestTarget,
-          collapsed: false,
-          children: nextChildren,
-          updatedAt: now,
-        },
-      },
-    };
-  } else {
-    const targetSiblings = getSiblingList(nextDb, target).filter((id) => id !== sourceBlockId);
-    const targetIdx = targetSiblings.indexOf(targetBlockId);
-    if (targetIdx === -1) return { db };
-    const insertIdx = position === 'before' ? targetIdx : targetIdx + 1;
-    const nextSiblings = [
-      ...targetSiblings.slice(0, insertIdx),
-      sourceBlockId,
-      ...targetSiblings.slice(insertIdx),
-    ];
-    nextDb = setSiblingList(nextDb, newPageId, newParentId, nextSiblings, now);
-  }
-
-  // 3. Update source parentId and subtree pageId if moved across pages
-  const subtreeIds: string[] = [];
-  collectSubtreeIds(nextDb, sourceBlockId, subtreeIds);
-  const nextBlocks = { ...nextDb.blocks };
-  for (const id of subtreeIds) {
-    const b = nextBlocks[id];
-    if (!b) continue;
-    nextBlocks[id] = {
-      ...b,
-      pageId: newPageId,
-      ...(id === sourceBlockId ? { parentId: newParentId } : {}),
-      updatedAt: now,
-    };
-  }
+  const splitTags = mergeStructuredTags(node.tags, node.content, before);
+  const updatedNode: InwardNode = {
+    ...node,
+    content: before,
+    refs: mergeRefsWithTags(before, splitTags),
+    nodeRefs: extractBlockRefs(before),
+    tags: splitTags,
+    updatedAt: now,
+  };
 
   return {
-    db: { ...nextDb, blocks: nextBlocks },
-    focusBlockId: sourceBlockId,
+    db: {
+      ...db,
+      nodes: {
+        ...db.nodes,
+        [parent.id]: {
+          ...parent,
+          children: nextSiblings,
+          updatedAt: now,
+        },
+        [node.id]: updatedNode,
+        [newSibling.id]: newSibling,
+      },
+    },
+    focusNodeId: newSibling.id,
+    cursorOffset: 0,
   };
 }
 
-export function toggleCollapse(db: InwardDB, blockId: string): InwardDB {
-  const block = db.blocks[blockId];
-  if (!block || block.deletedAt || block.children.length === 0) return db;
+/**
+ * Tab: indent node to become the last child of its immediate previous sibling.
+ */
+export function indentNode(
+  db: InwardDB,
+  nodeId: string,
+  cursorOffset?: number,
+): NodeOperationResult {
+  const node = db.nodes[nodeId];
+  if (!node || node.deletedAt || !node.parentId) return { db };
+
+  const parent = db.nodes[node.parentId];
+  if (!parent || parent.deletedAt) return { db };
+
+  const idx = parent.children.indexOf(nodeId);
+  if (idx <= 0) return { db };
+
+  const prevSiblingId = parent.children[idx - 1];
+  const prevSibling = db.nodes[prevSiblingId];
+  if (!prevSibling || prevSibling.deletedAt) return { db };
+
+  const now = Date.now();
+  return {
+    db: {
+      ...db,
+      nodes: {
+        ...db.nodes,
+        [parent.id]: {
+          ...parent,
+          children: parent.children.filter((id) => id !== nodeId),
+          updatedAt: now,
+        },
+        [prevSiblingId]: {
+          ...prevSibling,
+          collapsed: false,
+          children: [...prevSibling.children, nodeId],
+          updatedAt: now,
+        },
+        [nodeId]: {
+          ...node,
+          parentId: prevSiblingId,
+          updatedAt: now,
+        },
+      },
+    },
+    focusNodeId: nodeId,
+    cursorOffset: cursorOffset ?? node.content.length,
+  };
+}
+
+/**
+ * Shift+Tab: outdent node to become the next sibling of its current parent.
+ * Direct children of a top-level root node or zoomed node cannot outdent.
+ * Following siblings under the old parent are adopted as children to preserve document order.
+ */
+export function outdentNode(
+  db: InwardDB,
+  nodeId: string,
+  zoomRootId?: string | null,
+  cursorOffset?: number,
+): NodeOperationResult {
+  const node = db.nodes[nodeId];
+  if (!node || node.deletedAt || !node.parentId) return { db };
+
+  if (zoomRootId && node.parentId === zoomRootId) {
+    return { db };
+  }
+
+  const parent = db.nodes[node.parentId];
+  if (!parent || parent.deletedAt || parent.parentId === null) {
+    // Already a direct child of a top-level page root
+    return { db };
+  }
+
+  const grandParent = db.nodes[parent.parentId];
+  if (!grandParent || grandParent.deletedAt) return { db };
+
+  const now = Date.now();
+  const nodeIdx = parent.children.indexOf(nodeId);
+  if (nodeIdx === -1) return { db };
+
+  const keptParentChildren = parent.children.slice(0, nodeIdx);
+  const adoptedFollowingSiblings = parent.children.slice(nodeIdx + 1);
+
+  const parentIdx = grandParent.children.indexOf(parent.id);
+  const nextGrandChildren = [...grandParent.children];
+  nextGrandChildren.splice(parentIdx + 1, 0, nodeId);
+
+  const nextNodes: Record<string, InwardNode> = {
+    ...db.nodes,
+    [grandParent.id]: {
+      ...grandParent,
+      children: nextGrandChildren,
+      updatedAt: now,
+    },
+    [parent.id]: {
+      ...parent,
+      children: keptParentChildren,
+      updatedAt: now,
+    },
+    [nodeId]: {
+      ...node,
+      parentId: grandParent.id,
+      collapsed: adoptedFollowingSiblings.length > 0 ? false : node.collapsed,
+      children: [...node.children, ...adoptedFollowingSiblings],
+      updatedAt: now,
+    },
+  };
+
+  for (const sibId of adoptedFollowingSiblings) {
+    const sib = nextNodes[sibId];
+    if (sib) {
+      nextNodes[sibId] = { ...sib, parentId: nodeId, updatedAt: now };
+    }
+  }
+
+  return {
+    db: { ...db, nodes: nextNodes },
+    focusNodeId: nodeId,
+    cursorOffset: cursorOffset ?? node.content.length,
+  };
+}
+
+export function moveNodeUp(
+  db: InwardDB,
+  nodeId: string,
+  cursorOffset?: number,
+): NodeOperationResult {
+  const node = db.nodes[nodeId];
+  if (!node || node.deletedAt || !node.parentId) return { db };
+  const parent = db.nodes[node.parentId];
+  if (!parent || parent.deletedAt) return { db };
+
+  const idx = parent.children.indexOf(nodeId);
+  if (idx <= 0) return { db };
+
+  const nextChildren = [...parent.children];
+  [nextChildren[idx - 1], nextChildren[idx]] = [nextChildren[idx], nextChildren[idx - 1]];
+  const now = Date.now();
+
+  return {
+    db: {
+      ...db,
+      nodes: {
+        ...db.nodes,
+        [parent.id]: { ...parent, children: nextChildren, updatedAt: now },
+      },
+    },
+    focusNodeId: nodeId,
+    cursorOffset: cursorOffset ?? node.content.length,
+  };
+}
+
+export function moveNodeDown(
+  db: InwardDB,
+  nodeId: string,
+  cursorOffset?: number,
+): NodeOperationResult {
+  const node = db.nodes[nodeId];
+  if (!node || node.deletedAt || !node.parentId) return { db };
+  const parent = db.nodes[node.parentId];
+  if (!parent || parent.deletedAt) return { db };
+
+  const idx = parent.children.indexOf(nodeId);
+  if (idx === -1 || idx >= parent.children.length - 1) return { db };
+
+  const nextChildren = [...parent.children];
+  [nextChildren[idx], nextChildren[idx + 1]] = [nextChildren[idx + 1], nextChildren[idx]];
+  const now = Date.now();
+
+  return {
+    db: {
+      ...db,
+      nodes: {
+        ...db.nodes,
+        [parent.id]: { ...parent, children: nextChildren, updatedAt: now },
+      },
+    },
+    focusNodeId: nodeId,
+    cursorOffset: cursorOffset ?? node.content.length,
+  };
+}
+
+export function moveNodeToTarget(
+  db: InwardDB,
+  sourceId: string,
+  targetId: string,
+  position: 'before' | 'after' | 'inside',
+): NodeOperationResult {
+  if (sourceId === targetId) return { db };
+  const source = db.nodes[sourceId];
+  const target = db.nodes[targetId];
+  if (!source || source.deletedAt || !source.parentId || !target || target.deletedAt) {
+    return { db };
+  }
+  if (isDescendant(db, sourceId, targetId)) return { db };
+  if (position !== 'inside' && target.parentId === null) return { db };
+
+  const oldParent = db.nodes[source.parentId];
+  if (!oldParent) return { db };
+
+  const now = Date.now();
+  const nextNodes: Record<string, InwardNode> = { ...db.nodes };
+
+  // 1. Detach from old parent
+  let nextOldChildren = oldParent.children.filter((id) => id !== sourceId);
+  if (
+    oldParent.parentId === null &&
+    nextOldChildren.length === 0 &&
+    source.rootId !== target.rootId
+  ) {
+    const placeholder = makeChildNode(oldParent.id, oldParent.id, '', now);
+    nextNodes[placeholder.id] = placeholder;
+    nextOldChildren = [placeholder.id];
+  }
+  nextNodes[oldParent.id] = {
+    ...oldParent,
+    children: nextOldChildren,
+    updatedAt: now,
+  };
+
+  // 2. Attach to new parent
+  const newParentId = position === 'inside' ? targetId : target.parentId!;
+  const newParent = nextNodes[newParentId];
+  if (!newParent) return { db };
+
+  const nextTargetChildren = [...newParent.children.filter((id) => id !== sourceId)];
+  if (position === 'inside') {
+    nextTargetChildren.push(sourceId);
+  } else {
+    const tIdx = nextTargetChildren.indexOf(targetId);
+    const insertIdx = position === 'before' ? tIdx : tIdx + 1;
+    nextTargetChildren.splice(insertIdx === -1 ? nextTargetChildren.length : insertIdx, 0, sourceId);
+  }
+
+  nextNodes[newParentId] = {
+    ...newParent,
+    collapsed: position === 'inside' ? false : newParent.collapsed,
+    children: nextTargetChildren,
+    updatedAt: now,
+  };
+
+  // 3. Update source parentId & subtree rootId if moved across roots
+  nextNodes[sourceId] = {
+    ...nextNodes[sourceId],
+    parentId: newParentId,
+    updatedAt: now,
+  };
+  if (source.rootId !== target.rootId) {
+    rewriteSubtreeRootId(nextNodes, sourceId, target.rootId, now);
+  }
+
+  return {
+    db: { ...db, nodes: nextNodes },
+    focusNodeId: sourceId,
+    cursorOffset: source.content.length,
+  };
+}
+
+export function toggleCollapse(db: InwardDB, nodeId: string): InwardDB {
+  const node = db.nodes[nodeId];
+  if (!node || node.deletedAt || node.children.length === 0) return db;
   return {
     ...db,
-    blocks: {
-      ...db.blocks,
-      [blockId]: {
-        ...block,
-        collapsed: !block.collapsed,
-        updatedAt: Date.now(),
-      },
+    nodes: {
+      ...db.nodes,
+      [nodeId]: { ...node, collapsed: !node.collapsed },
     },
   };
 }
 
-const ACTIVE_TASK_STATUSES = new Set<TodoStatus>([
-  'TODO',
-  'DOING',
-  'WAITING',
-  'SOMEDAY',
-]);
-
-function cascadeTaskStatusToDescendants(
-  db: InwardDB,
+function cascadeTerminalStatusToActiveSubtasks(
+  nodes: Record<string, InwardNode>,
   parentId: string,
-  targetStatus: 'DONE' | 'CANCELED',
+  terminalStatus: 'DONE' | 'CANCELED',
   now: number,
-): InwardDB {
-  const parent = db.blocks[parentId];
-  if (!parent || parent.children.length === 0) return db;
-
-  const descendantIds: string[] = [];
+  seen = new Set<string>(),
+): void {
+  const parent = nodes[parentId];
+  if (!parent) return;
   for (const cid of parent.children) {
-    collectSubtreeIds(db, cid, descendantIds);
-  }
+    if (seen.has(cid)) continue;
+    seen.add(cid);
+    const child = nodes[cid];
+    if (!child || child.deletedAt) continue;
 
-  let nextDb = db;
-  for (const id of descendantIds) {
-    const b = nextDb.blocks[id];
-    if (!b || b.deletedAt) continue;
-    const { status } = parseTodoPrefix(b.content);
-    // Only cascade to active subtasks; preserve plain notes, DONE, and CANCELED history
-    if (!status || !ACTIVE_TASK_STATUSES.has(status)) continue;
-    const nextContent = setTaskStatusInContent(b.content, targetStatus);
-    nextDb = updateBlockContent(nextDb, id, nextContent);
-    nextDb = {
-      ...nextDb,
-      blocks: {
-        ...nextDb.blocks,
-        [id]: {
-          ...nextDb.blocks[id],
-          completedAt: now,
-        },
-      },
-    };
+    const childStatus = parseTodoPrefix(child.content).status;
+    if (
+      childStatus === 'TODO' ||
+      childStatus === 'DOING' ||
+      childStatus === 'WAITING' ||
+      childStatus === 'SOMEDAY'
+    ) {
+      const nextContent = setTaskStatusInContent(child.content, terminalStatus);
+      const childTags = mergeStructuredTags(child.tags, child.content, nextContent);
+      nodes[cid] = {
+        ...child,
+        content: nextContent,
+        refs: mergeRefsWithTags(nextContent, childTags),
+        nodeRefs: extractBlockRefs(nextContent),
+        tags: childTags,
+        completedAt: terminalStatus === 'DONE' ? now : null,
+        updatedAt: now,
+      };
+    }
+
+    if (child.children.length > 0) {
+      cascadeTerminalStatusToActiveSubtasks(nodes, cid, terminalStatus, now, seen);
+    }
   }
-  return nextDb;
 }
 
-export function toggleBlockTodo(db: InwardDB, blockId: string): InwardDB {
-  const block = db.blocks[blockId];
-  if (!block || block.deletedAt) return db;
+export function toggleNodeTodo(db: InwardDB, nodeId: string): InwardDB {
+  const node = db.nodes[nodeId];
+  if (!node || node.deletedAt) return db;
+  const nextContent = toggleTodoStatus(node.content);
+  const nextStatus = parseTodoPrefix(nextContent).status;
   const now = Date.now();
-  const nextContent = toggleTodoStatus(block.content);
-  const { status } = parseTodoPrefix(nextContent);
-  let nextDb = updateBlockContent(db, blockId, nextContent);
-  nextDb = {
-    ...nextDb,
-    blocks: {
-      ...nextDb.blocks,
-      [blockId]: {
-        ...nextDb.blocks[blockId],
-        completedAt: status === 'DONE' ? now : null,
-      },
+  const nextTags = mergeStructuredTags(node.tags, node.content, nextContent);
+  const nextNodes: Record<string, InwardNode> = {
+    ...db.nodes,
+    [nodeId]: {
+      ...node,
+      content: nextContent,
+      refs: mergeRefsWithTags(nextContent, nextTags),
+      nodeRefs: extractBlockRefs(nextContent),
+      tags: nextTags,
+      completedAt: nextStatus === 'DONE' ? now : null,
+      updatedAt: now,
     },
   };
-  if (status === 'DONE') {
-    nextDb = cascadeTaskStatusToDescendants(nextDb, blockId, 'DONE', now);
+  if (nextStatus === 'DONE') {
+    cascadeTerminalStatusToActiveSubtasks(nextNodes, nodeId, 'DONE', now);
   }
-  return nextDb;
+  return { ...db, nodes: nextNodes };
 }
 
-export function cycleBlockTaskStatus(db: InwardDB, blockId: string): InwardDB {
-  const block = db.blocks[blockId];
-  if (!block || block.deletedAt) return db;
+export function cycleNodeTaskStatus(db: InwardDB, nodeId: string): InwardDB {
+  const node = db.nodes[nodeId];
+  if (!node || node.deletedAt) return db;
+  const nextContent = cycleGtdStatus(node.content);
+  const nextStatus = parseTodoPrefix(nextContent).status;
   const now = Date.now();
-  const nextContent = cycleGtdStatus(block.content);
-  const { status } = parseTodoPrefix(nextContent);
-  let nextDb = updateBlockContent(db, blockId, nextContent);
-  nextDb = {
-    ...nextDb,
-    blocks: {
-      ...nextDb.blocks,
-      [blockId]: {
-        ...nextDb.blocks[blockId],
-        completedAt: status === 'DONE' ? now : null,
-      },
+  const nextTags = mergeStructuredTags(node.tags, node.content, nextContent);
+  const nextNodes: Record<string, InwardNode> = {
+    ...db.nodes,
+    [nodeId]: {
+      ...node,
+      content: nextContent,
+      refs: mergeRefsWithTags(nextContent, nextTags),
+      nodeRefs: extractBlockRefs(nextContent),
+      tags: nextTags,
+      completedAt: nextStatus === 'DONE' ? now : null,
+      updatedAt: now,
     },
   };
-  if (status === 'DONE') {
-    nextDb = cascadeTaskStatusToDescendants(nextDb, blockId, 'DONE', now);
+  if (nextStatus === 'DONE') {
+    cascadeTerminalStatusToActiveSubtasks(nextNodes, nodeId, 'DONE', now);
   }
-  return nextDb;
+  return { ...db, nodes: nextNodes };
 }
 
-export function setBlockTaskStatus(
+export function setNodeTaskStatus(
   db: InwardDB,
-  blockId: string,
-  nextStatus: TodoStatus | null,
+  nodeId: string,
+  status: TodoStatus | null,
 ): InwardDB {
-  const block = db.blocks[blockId];
-  if (!block || block.deletedAt) return db;
+  const node = db.nodes[nodeId];
+  if (!node || node.deletedAt) return db;
+  const nextContent = setTaskStatusInContent(node.content, status);
   const now = Date.now();
-  const nextContent = setTaskStatusInContent(block.content, nextStatus);
-  let nextDb = updateBlockContent(db, blockId, nextContent);
-  nextDb = {
-    ...nextDb,
-    blocks: {
-      ...nextDb.blocks,
-      [blockId]: {
-        ...nextDb.blocks[blockId],
-        completedAt:
-          nextStatus === 'DONE' || nextStatus === 'CANCELED' ? now : null,
-      },
+  const nextTags = mergeStructuredTags(node.tags, node.content, nextContent);
+  const nextNodes: Record<string, InwardNode> = {
+    ...db.nodes,
+    [nodeId]: {
+      ...node,
+      content: nextContent,
+      refs: mergeRefsWithTags(nextContent, nextTags),
+      nodeRefs: extractBlockRefs(nextContent),
+      tags: nextTags,
+      completedAt: status === 'DONE' ? now : null,
+      updatedAt: now,
     },
   };
-  if (nextStatus === 'DONE' || nextStatus === 'CANCELED') {
-    nextDb = cascadeTaskStatusToDescendants(nextDb, blockId, nextStatus, now);
+  if (status === 'DONE' || status === 'CANCELED') {
+    cascadeTerminalStatusToActiveSubtasks(nextNodes, nodeId, status, now);
   }
-  return nextDb;
+  return { ...db, nodes: nextNodes };
 }
 
 export function getSubtaskProgress(
   db: InwardDB,
-  blockId: string,
+  nodeId: string,
 ): { total: number; done: number; noteCount: number } {
-  const block = db.blocks[blockId];
-  if (!block || block.deletedAt || block.children.length === 0) {
+  const node = db.nodes[nodeId];
+  if (!node || node.deletedAt || node.children.length === 0) {
     return { total: 0, done: 0, noteCount: 0 };
-  }
-  const descendantIds: string[] = [];
-  for (const cid of block.children) {
-    collectSubtreeIds(db, cid, descendantIds);
   }
   let total = 0;
   let done = 0;
   let noteCount = 0;
-  for (const id of descendantIds) {
-    const b = db.blocks[id];
-    if (!b || b.deletedAt) continue;
-    const { status } = parseTodoPrefix(b.content);
-    if (status) {
-      if (status !== 'CANCELED') {
+  const seen = new Set<string>();
+  const walk = (ids: string[]) => {
+    for (const id of ids) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const n = db.nodes[id];
+      if (!n || n.deletedAt) continue;
+      const st = parseTodoPrefix(n.content).status;
+      if (st && st !== 'CANCELED') {
         total++;
-        if (status === 'DONE') done++;
+        if (st === 'DONE') done++;
+      } else if (!st && n.content.trim()) {
+        noteCount++;
       }
-    } else if (b.content.trim()) {
-      noteCount++;
+      if (n.children.length > 0) walk(n.children);
     }
-  }
+  };
+  walk(node.children);
   return { total, done, noteCount };
 }
 
-export function updateBlockTaskMeta(
+export function updateNodeTaskMeta(
   db: InwardDB,
-  blockId: string,
+  nodeId: string,
   meta: {
     scheduled?: string | null;
     deadline?: string | null;
     priority?: TaskPriority | null;
   },
 ): InwardDB {
-  const block = db.blocks[blockId];
-  if (!block || block.deletedAt) return db;
+  const node = db.nodes[nodeId];
+  if (!node || node.deletedAt) return db;
 
-  let nextDb = db;
-  const { status } = parseTodoPrefix(block.content);
-  const settingSchedule = Boolean(meta.scheduled);
-  const hasAnyMeta = Boolean(meta.scheduled || meta.deadline || meta.priority);
-
-  if (settingSchedule && (!status || status === 'TODO' || status === 'SOMEDAY')) {
-    // Assigning a scheduled date promotes a plain/TODO/SOMEDAY block to DOING
-    nextDb = updateBlockContent(
-      db,
-      blockId,
-      setTaskStatusInContent(block.content, 'DOING'),
-    );
-  } else if (!status && hasAnyMeta) {
-    nextDb = updateBlockContent(
-      db,
-      blockId,
-      setTaskStatusInContent(block.content, 'TODO'),
-    );
+  const now = Date.now();
+  const currentStatus = parseTodoPrefix(node.content).status;
+  let nextContent = node.content;
+  if (meta.scheduled && currentStatus !== 'DOING') {
+    nextContent = setTaskStatusInContent(node.content, 'DOING');
+  } else if (!currentStatus && (meta.deadline || meta.priority)) {
+    nextContent = setTaskStatusInContent(node.content, 'TODO');
   }
 
-  const latest = nextDb.blocks[blockId];
+  const nextTags = mergeStructuredTags(node.tags, node.content, nextContent);
   return {
-    ...nextDb,
-    blocks: {
-      ...nextDb.blocks,
-      [blockId]: {
-        ...latest,
-        scheduled: meta.scheduled !== undefined ? meta.scheduled : latest.scheduled,
-        deadline: meta.deadline !== undefined ? meta.deadline : latest.deadline,
-        priority: meta.priority !== undefined ? meta.priority : latest.priority,
-        updatedAt: Date.now(),
+    ...db,
+    nodes: {
+      ...db.nodes,
+      [nodeId]: {
+        ...node,
+        content: nextContent,
+        refs: mergeRefsWithTags(nextContent, nextTags),
+        nodeRefs: extractBlockRefs(nextContent),
+        tags: nextTags,
+        scheduled: meta.scheduled !== undefined ? meta.scheduled : node.scheduled ?? null,
+        deadline: meta.deadline !== undefined ? meta.deadline : node.deadline ?? null,
+        priority: meta.priority !== undefined ? meta.priority : node.priority ?? null,
+        updatedAt: now,
       },
     },
   };
 }
 
-const PRIORITY_RANK: Record<TaskPriority, number> = {
-  high: 0,
-  medium: 1,
-  low: 2,
+const PRIORITY_WEIGHT: Record<TaskPriority, number> = {
+  high: 3,
+  medium: 2,
+  low: 1,
 };
+
+function hasActiveTaskAncestor(db: InwardDB, node: InwardNode): boolean {
+  let cur = node.parentId ? db.nodes[node.parentId] : undefined;
+  const seen = new Set<string>();
+  while (cur && !cur.deletedAt && !seen.has(cur.id)) {
+    seen.add(cur.id);
+    if (cur.parentId !== null) {
+      const st = parseTodoPrefix(cur.content).status;
+      if (st && st !== 'DONE' && st !== 'CANCELED') {
+        return true;
+      }
+    }
+    cur = cur.parentId ? db.nodes[cur.parentId] : undefined;
+  }
+  return false;
+}
 
 export function getGtdTasks(
   db: InwardDB,
@@ -918,246 +1147,535 @@ export function getGtdTasks(
     all: [],
   };
 
-  const hasActiveTaskAncestor = (blockId: string): boolean => {
-    const ancestors = getAncestors(db, blockId);
-    return ancestors.some((a) => {
-      const { status } = parseTodoPrefix(a.content);
-      return Boolean(status && ACTIVE_TASK_STATUSES.has(status));
-    });
-  };
-
-  for (const block of Object.values(db.blocks)) {
-    if (block.deletedAt) continue;
-    const { status, rest } = parseTodoPrefix(block.content);
+  for (const node of Object.values(db.nodes)) {
+    if (node.deletedAt || node.parentId === null) continue;
+    const { status, rest } = parseTodoPrefix(node.content);
     if (!status) continue;
-    const page = db.pages[block.pageId];
-    if (!page || page.deletedAt) continue;
+    const root = db.nodes[node.rootId];
+    if (!root || root.deletedAt) continue;
 
-    const scheduled = block.scheduled || null;
-    const deadline = block.deadline || null;
-    const isOverdue =
+    const isOverdue = Boolean(
       status !== 'DONE' &&
-      status !== 'CANCELED' &&
-      status !== 'SOMEDAY' &&
-      Boolean(
-        (scheduled && scheduled < todayStr) || (deadline && deadline < todayStr),
-      );
+        status !== 'CANCELED' &&
+        ((node.scheduled && node.scheduled < todayStr) ||
+          (node.deadline && node.deadline < todayStr)),
+    );
 
     const item: GtdTaskItem = {
-      block,
-      page,
+      node,
+      root,
       status,
       text: rest.trim(),
       isOverdue,
     };
 
+    const nestedUnderActiveTask = hasActiveTaskAncestor(db, node);
     buckets.all.push(item);
 
     if (status === 'DONE') {
-      buckets.done.push(item);
+      if (!nestedUnderActiveTask) buckets.done.push(item);
       continue;
     }
-
     if (status === 'CANCELED') {
-      buckets.canceled.push(item);
+      if (!nestedUnderActiveTask) buckets.canceled.push(item);
       continue;
     }
 
-    const isDueOrScheduledToday =
-      (scheduled && scheduled <= todayStr) || (deadline && deadline <= todayStr);
-    const nestedUnderActiveTask = hasActiveTaskAncestor(block.id);
+    const dueTodayOrOverdue = Boolean(
+      isOverdue || node.scheduled === todayStr || node.deadline === todayStr,
+    );
+    const hasFutureSchedule = Boolean(
+      (node.scheduled && node.scheduled > todayStr) ||
+        (node.deadline && node.deadline > todayStr),
+    );
 
-    // Subtasks tucked under an active parent task stay collapsed under their parent
-    // unless explicitly scheduled/due today so urgent subtasks still surface.
-    if (nestedUnderActiveTask && !isDueOrScheduledToday) {
-      continue;
+    if (dueTodayOrOverdue) {
+      buckets.today.push(item);
+    }
+    if (hasFutureSchedule && !dueTodayOrOverdue) {
+      buckets.scheduled.push(item);
     }
 
-    if (status === 'SOMEDAY') {
-      buckets.someday.push(item);
-      continue;
-    }
+    if (nestedUnderActiveTask) continue;
 
     if (status === 'DOING') {
       buckets.doing.push(item);
-    }
-    if (status === 'WAITING') {
+    } else if (status === 'WAITING') {
       buckets.waiting.push(item);
-    }
-
-    const isFuture =
-      (scheduled && scheduled > todayStr) || (deadline && deadline > todayStr);
-
-    if (isDueOrScheduledToday) {
-      buckets.today.push(item);
-    } else if (isFuture) {
-      buckets.scheduled.push(item);
-    } else if (status === 'TODO') {
+    } else if (status === 'SOMEDAY') {
+      buckets.someday.push(item);
+    } else if (status === 'TODO' && !node.scheduled && !node.deadline) {
       buckets.inbox.push(item);
     }
   }
 
   const sortActive = (a: GtdTaskItem, b: GtdTaskItem) => {
     if (a.isOverdue !== b.isOverdue) return a.isOverdue ? -1 : 1;
-    const pa = a.block.priority ? PRIORITY_RANK[a.block.priority] : 3;
-    const pb = b.block.priority ? PRIORITY_RANK[b.block.priority] : 3;
-    if (pa !== pb) return pa - pb;
-    const da = a.block.deadline || a.block.scheduled || '9999-99-99';
-    const dbDate = b.block.deadline || b.block.scheduled || '9999-99-99';
-    if (da !== dbDate) return da.localeCompare(dbDate);
-    return b.block.updatedAt - a.block.updatedAt;
+    const pa = a.node.priority ? PRIORITY_WEIGHT[a.node.priority] : 0;
+    const pb = b.node.priority ? PRIORITY_WEIGHT[b.node.priority] : 0;
+    if (pa !== pb) return pb - pa;
+    return b.node.updatedAt - a.node.updatedAt;
   };
 
-  buckets.inbox.sort(sortActive);
   buckets.today.sort(sortActive);
   buckets.doing.sort(sortActive);
   buckets.waiting.sort(sortActive);
   buckets.someday.sort(sortActive);
+  buckets.inbox.sort(sortActive);
   buckets.scheduled.sort((a, b) => {
-    const da = a.block.scheduled || a.block.deadline || '9999-99-99';
-    const dbDate = b.block.scheduled || b.block.deadline || '9999-99-99';
+    const da = a.node.scheduled || a.node.deadline || '9999-99-99';
+    const dbDate = b.node.scheduled || b.node.deadline || '9999-99-99';
     return da.localeCompare(dbDate) || sortActive(a, b);
   });
   const sortFinished = (a: GtdTaskItem, b: GtdTaskItem) =>
-    (b.block.completedAt ?? b.block.updatedAt) -
-    (a.block.completedAt ?? a.block.updatedAt);
+    (b.node.completedAt ?? b.node.updatedAt) -
+    (a.node.completedAt ?? a.node.updatedAt);
   buckets.done.sort(sortFinished);
   buckets.canceled.sort(sortFinished);
 
   return buckets;
 }
 
-function collectSubtreeIds(db: InwardDB, blockId: string, out: string[]): void {
-  const b = db.blocks[blockId];
-  if (!b) return;
-  out.push(blockId);
-  for (const cid of b.children) {
-    collectSubtreeIds(db, cid, out);
+function collectSubtreeIds(
+  db: InwardDB,
+  nodeId: string,
+  out: string[],
+  seen = new Set<string>(),
+): void {
+  if (seen.has(nodeId)) return;
+  const n = db.nodes[nodeId];
+  if (!n) return;
+  seen.add(nodeId);
+  out.push(nodeId);
+  for (const cid of n.children) {
+    collectSubtreeIds(db, cid, out, seen);
   }
 }
 
-export function deleteBlock(
+function collectDeletedSubtreeIds(
   db: InwardDB,
-  blockId: string,
-  visibleOrder?: string[],
-): BlockOperationResult {
-  const block = db.blocks[blockId];
-  if (!block || block.deletedAt) return { db };
-
-  const page = db.pages[block.pageId];
-  if (!page) return { db };
-
-  // Never leave a page with zero blocks; clear content instead
-  if (
-    block.parentId === null &&
-    page.rootBlockIds.length === 1 &&
-    page.rootBlockIds[0] === blockId
-  ) {
-    return {
-      db: updateBlockContent(db, blockId, ''),
-      focusBlockId: blockId,
-      cursorOffset: 0,
-    };
+  nodeId: string,
+  deletedAt: number,
+  out: string[],
+  seen = new Set<string>(),
+): void {
+  if (seen.has(nodeId)) return;
+  const n = db.nodes[nodeId];
+  if (!n || n.deletedAt !== deletedAt) return;
+  seen.add(nodeId);
+  out.push(nodeId);
+  for (const cid of n.children) {
+    collectDeletedSubtreeIds(db, cid, deletedAt, out, seen);
   }
+}
+
+/**
+ * Unified soft-delete for any node (top-level Page / Historical Journal / Tag, or child Block).
+ * Today's journal root node is protected from deletion.
+ */
+export function deleteNode(
+  db: InwardDB,
+  nodeId: string,
+  visibleOrder?: string[],
+  options?: { todayDate?: string },
+): NodeOperationResult & { error?: string } {
+  const node = db.nodes[nodeId];
+  if (!node || node.deletedAt) return { db, error: '节点不存在' };
 
   const now = Date.now();
-  const siblings = getSiblingList(db, block);
-  const nextSiblings = siblings.filter((id) => id !== blockId);
 
-  let focusBlockId: string | undefined;
-  if (visibleOrder) {
-    const pos = visibleOrder.indexOf(blockId);
-    if (pos > 0) focusBlockId = visibleOrder[pos - 1];
-    else if (pos === 0 && visibleOrder.length > 1) focusBlockId = visibleOrder[1];
+  // Case 1: Deleting a top-level root node (Page / Historical Journal / Tag / Custom View)
+  if (node.parentId === null) {
+    if (node.isSystem) {
+      return { db, error: '系统内置视图不可删除' };
+    }
+    const today = options?.todayDate ?? getTodayDateString();
+    if (isJournalNode(node) && node.journalDate === today) {
+      return { db, error: '今日日记不可删除' };
+    }
+
+    const nextNodes: Record<string, InwardNode> = { ...db.nodes };
+    for (const n of Object.values(db.nodes)) {
+      if (n.rootId === nodeId && !n.deletedAt) {
+        nextNodes[n.id] = { ...n, deletedAt: now, updatedAt: now };
+      }
+    }
+    return { db: { ...db, nodes: nextNodes } };
   }
 
-  const toDelete: string[] = [];
-  collectSubtreeIds(db, blockId, toDelete);
+  // Case 2: Deleting a child node (including the sole/last child of any page or tag page)
+  const parent = db.nodes[node.parentId];
+  if (!parent || parent.deletedAt) return { db };
 
-  let nextDb = setSiblingList(db, block.pageId, block.parentId, nextSiblings, now);
-  const nextBlocks = { ...nextDb.blocks };
-  for (const id of toDelete) {
-    if (nextBlocks[id]) {
-      nextBlocks[id] = { ...nextBlocks[id], deletedAt: now, updatedAt: now };
+  let focusNodeId: string | undefined;
+  if (visibleOrder) {
+    const pos = visibleOrder.indexOf(nodeId);
+    if (pos > 0) focusNodeId = visibleOrder[pos - 1];
+    else if (pos === 0 && visibleOrder.length > 1) focusNodeId = visibleOrder[1];
+  }
+
+  const isEmptyLeaf = isUntouchedEmptyPlaceholder(node);
+  const toDelete: string[] = [];
+  collectSubtreeIds(db, nodeId, toDelete);
+
+  const nextNodes: Record<string, InwardNode> = {
+    ...db.nodes,
+    [parent.id]: {
+      ...parent,
+      children: parent.children.filter((id) => id !== nodeId),
+      updatedAt: now,
+    },
+  };
+  if (isEmptyLeaf) {
+    delete nextNodes[nodeId];
+  } else {
+    for (const id of toDelete) {
+      if (nextNodes[id] && !nextNodes[id].deletedAt) {
+        nextNodes[id] = { ...nextNodes[id], deletedAt: now, updatedAt: now };
+      }
     }
   }
-  nextDb = { ...nextDb, blocks: nextBlocks };
 
-  const prevBlock = focusBlockId ? nextDb.blocks[focusBlockId] : undefined;
+  const prevNode = focusNodeId ? nextNodes[focusNodeId] : undefined;
   return {
-    db: nextDb,
-    focusBlockId,
-    cursorOffset: prevBlock ? prevBlock.content.length : 0,
+    db: { ...db, nodes: nextNodes },
+    focusNodeId: prevNode ? focusNodeId : undefined,
+    cursorOffset: prevNode ? prevNode.content.length : 0,
   };
 }
 
 /**
- * Backspace at cursor 0: merge with previous visible block if possible.
+ * Backspace at cursor 0: merge with previous visible node without polluting Trash.
  */
-export function mergeBlockWithPrev(
+export function mergeNodeWithPrev(
   db: InwardDB,
-  blockId: string,
+  nodeId: string,
   visibleOrder: string[],
-): BlockOperationResult {
-  const block = db.blocks[blockId];
-  if (!block || block.deletedAt) return { db };
+): NodeOperationResult {
+  const node = db.nodes[nodeId];
+  if (!node || node.deletedAt || node.parentId === null) return { db };
 
-  const idx = visibleOrder.indexOf(blockId);
+  const idx = visibleOrder.indexOf(nodeId);
   if (idx <= 0) {
-    // At very top of view: if empty and has siblings, delete; else do nothing
-    if (block.content === '' && block.children.length === 0) {
-      return deleteBlock(db, blockId, visibleOrder);
+    if (node.content === '' && node.children.length === 0) {
+      return deleteNode(db, nodeId, visibleOrder);
     }
     return { db };
   }
 
   const prevId = visibleOrder[idx - 1];
-  const prevBlock = db.blocks[prevId];
-  if (!prevBlock || prevBlock.deletedAt) return { db };
+  const prevNode = db.nodes[prevId];
+  if (!prevNode || prevNode.deletedAt || prevNode.parentId === null) return { db };
+  if (node.children.length > 0) return { db };
 
-  // If current block has children, only allow merge if empty? Safer: don't destroy children
-  if (block.children.length > 0) {
-    return { db };
+  const mergeOffset = prevNode.content.length;
+  const mergedContent = prevNode.content + node.content;
+
+  let nextDb = updateNodeContent(db, prevId, mergedContent);
+  if (node.tags.length > 0) {
+    const updatedPrev = nextDb.nodes[prevId];
+    const mergedTags = Array.from(new Set([...updatedPrev.tags, ...node.tags]));
+    nextDb = {
+      ...nextDb,
+      nodes: {
+        ...nextDb.nodes,
+        [prevId]: {
+          ...updatedPrev,
+          tags: mergedTags,
+          refs: mergeRefsWithTags(updatedPrev.content, mergedTags),
+        },
+      },
+    };
   }
-
-  const mergeOffset = prevBlock.content.length;
-  const mergedContent = prevBlock.content + block.content;
-
-  let nextDb = updateBlockContent(db, prevId, mergedContent);
-  const del = deleteBlock(nextDb, blockId, visibleOrder);
+  if (node.content !== '') {
+    nextDb = updateNodeContent(nextDb, nodeId, '');
+  }
+  const del = deleteNode(nextDb, nodeId, visibleOrder);
   return {
     db: del.db,
-    focusBlockId: prevId,
+    focusNodeId: prevId,
     cursorOffset: mergeOffset,
   };
 }
 
-export function getVisibleFlatBlocks(
+export function getTrashItems(db: InwardDB): TrashSummary {
+  const roots: TrashedNodeItem[] = [];
+  const children: TrashedNodeItem[] = [];
+
+  for (const n of Object.values(db.nodes)) {
+    if (!n.deletedAt) continue;
+
+    if (n.parentId === null) {
+      let meaningfulChildren = 0;
+      for (const child of Object.values(db.nodes)) {
+        if (
+          child.id !== n.id &&
+          child.rootId === n.id &&
+          child.deletedAt === n.deletedAt &&
+          child.content.trim().length > 0
+        ) {
+          meaningfulChildren++;
+        }
+      }
+      roots.push({
+        node: n,
+        ownerRoot: null,
+        descendantCount: meaningfulChildren,
+        deletedAt: n.deletedAt,
+      });
+      continue;
+    }
+
+    const ownerRoot = db.nodes[n.rootId];
+    if (!ownerRoot || ownerRoot.deletedAt) continue;
+
+    const parent = db.nodes[n.parentId];
+    if (parent && parent.deletedAt === n.deletedAt) continue;
+
+    const subtreeIds: string[] = [];
+    collectDeletedSubtreeIds(db, n.id, n.deletedAt, subtreeIds);
+    const hasMeaningful = subtreeIds.some(
+      (id) =>
+        (db.nodes[id]?.content.trim().length ?? 0) > 0 ||
+        Object.keys(db.nodes[id]?.properties || {}).length > 0,
+    );
+    if (!hasMeaningful) continue;
+
+    children.push({
+      node: n,
+      ownerRoot,
+      descendantCount: Math.max(0, subtreeIds.length - 1),
+      deletedAt: n.deletedAt,
+    });
+  }
+
+  roots.sort((a, b) => b.deletedAt - a.deletedAt);
+  children.sort((a, b) => b.deletedAt - a.deletedAt);
+
+  return {
+    roots,
+    children,
+    totalCount: roots.length + children.length,
+  };
+}
+
+export function restoreNode(
   db: InwardDB,
-  rootBlockIds: string[],
+  nodeId: string,
+): { db: InwardDB; restoredNode?: InwardNode; error?: string } {
+  const node = db.nodes[nodeId];
+  if (!node || !node.deletedAt) return { db, error: '节点不在回收站中' };
+
+  const now = Date.now();
+  const deletedAt = node.deletedAt;
+
+  // Case 1: Restore top-level root node
+  if (node.parentId === null) {
+    if (node.isJournal && node.journalDate) {
+      const conflict = Object.values(db.nodes).find(
+        (n) =>
+          !n.deletedAt &&
+          n.parentId === null &&
+          n.id !== nodeId &&
+          n.isJournal &&
+          n.journalDate === node.journalDate,
+      );
+      if (conflict) {
+        return { db, error: `日期 ${node.journalDate} 的日记已存在，无法直接恢复` };
+      }
+    }
+
+    let restoredTitle = node.content;
+    let restoredNorm = node.normalizedTitle ?? normalizeTitle(node.content);
+    if (!node.isJournal) {
+      const hasConflict = (norm: string) =>
+        Object.values(db.nodes).some(
+          (n) => !n.deletedAt && n.parentId === null && n.id !== nodeId && n.normalizedTitle === norm,
+        );
+      if (hasConflict(restoredNorm)) {
+        let suffix = 1;
+        while (true) {
+          const candidate =
+            suffix === 1 ? `${node.content} (恢复)` : `${node.content} (恢复 ${suffix})`;
+          const candNorm = normalizeTitle(candidate);
+          if (!hasConflict(candNorm)) {
+            restoredTitle = candidate;
+            restoredNorm = candNorm;
+            break;
+          }
+          suffix++;
+        }
+      }
+    }
+
+    const nextNodes: Record<string, InwardNode> = { ...db.nodes };
+    for (const n of Object.values(db.nodes)) {
+      if (n.rootId === nodeId && n.deletedAt === deletedAt) {
+        nextNodes[n.id] = { ...n, deletedAt: null, updatedAt: now };
+      }
+    }
+
+    let nextRootChildren = node.children.filter(
+      (cid) => nextNodes[cid] && !nextNodes[cid].deletedAt,
+    );
+    if (nextRootChildren.length === 0) {
+      const placeholder = makeChildNode(nodeId, nodeId, '', now);
+      nextNodes[placeholder.id] = placeholder;
+      nextRootChildren = [placeholder.id];
+    }
+
+    const restoredRoot: InwardNode = {
+      ...nextNodes[nodeId],
+      content: restoredTitle,
+      normalizedTitle: restoredNorm,
+      children: nextRootChildren,
+      deletedAt: null,
+      updatedAt: now,
+    };
+    nextNodes[nodeId] = restoredRoot;
+
+    return { db: { ...db, nodes: nextNodes }, restoredNode: restoredRoot };
+  }
+
+  // Case 2: Restore child node subtree
+  const ownerRoot = db.nodes[node.rootId];
+  if (!ownerRoot || ownerRoot.deletedAt) {
+    return { db, error: '所属页面也在回收站中，请先恢复页面' };
+  }
+
+  const subtreeIds: string[] = [];
+  collectDeletedSubtreeIds(db, nodeId, deletedAt, subtreeIds);
+  const subtreeSet = new Set(subtreeIds);
+
+  const nextNodes: Record<string, InwardNode> = { ...db.nodes };
+  for (const id of subtreeIds) {
+    const b = nextNodes[id];
+    if (!b) continue;
+    nextNodes[id] = {
+      ...b,
+      children: b.children.filter(
+        (cid) => subtreeSet.has(cid) || (nextNodes[cid] && !nextNodes[cid].deletedAt),
+      ),
+      deletedAt: null,
+      updatedAt: now,
+    };
+  }
+
+  const origParent = nextNodes[node.parentId];
+  const attachParent =
+    origParent && !origParent.deletedAt && origParent.rootId === ownerRoot.id
+      ? origParent
+      : nextNodes[ownerRoot.id];
+
+  let nextParentChildren = [...attachParent.children];
+  // If restoring directly onto ownerRoot that only has 1 untouched empty placeholder, replace it cleanly
+  if (attachParent.parentId === null && nextParentChildren.length === 1) {
+    const loneId = nextParentChildren[0];
+    const lone = nextNodes[loneId];
+    if (
+      lone &&
+      !lone.deletedAt &&
+      lone.content === '' &&
+      lone.children.length === 0 &&
+      Object.keys(lone.properties || {}).length === 0
+    ) {
+      delete nextNodes[loneId];
+      nextParentChildren = [];
+    }
+  }
+  if (!nextParentChildren.includes(nodeId)) {
+    nextParentChildren.push(nodeId);
+  }
+
+  nextNodes[attachParent.id] = {
+    ...attachParent,
+    collapsed: false,
+    children: nextParentChildren,
+    updatedAt: now,
+  };
+  nextNodes[nodeId] = {
+    ...nextNodes[nodeId],
+    parentId: attachParent.id,
+  };
+
+  return { db: { ...db, nodes: nextNodes }, restoredNode: nextNodes[nodeId] };
+}
+
+export function purgeNode(db: InwardDB, nodeId: string): InwardDB {
+  const node = db.nodes[nodeId];
+  if (!node || !node.deletedAt) return db;
+
+  const nextNodes: Record<string, InwardNode> = { ...db.nodes };
+  if (node.parentId === null) {
+    for (const n of Object.values(db.nodes)) {
+      if (n.rootId === nodeId) {
+        delete nextNodes[n.id];
+      }
+    }
+    return { ...db, nodes: nextNodes };
+  }
+
+  const toPurge: string[] = [];
+  const collectAnyDeleted = (id: string, seen = new Set<string>()) => {
+    if (seen.has(id)) return;
+    const n = nextNodes[id];
+    if (!n || !n.deletedAt) return;
+    seen.add(id);
+    toPurge.push(id);
+    for (const cid of n.children) collectAnyDeleted(cid, seen);
+  };
+  collectAnyDeleted(nodeId);
+  for (const id of toPurge) {
+    delete nextNodes[id];
+  }
+  return { ...db, nodes: nextNodes };
+}
+
+export function emptyTrash(db: InwardDB): InwardDB {
+  const activeRootIds = new Set<string>();
+  for (const n of Object.values(db.nodes)) {
+    if (!n.deletedAt && n.parentId === null) {
+      activeRootIds.add(n.id);
+    }
+  }
+  const nextNodes: Record<string, InwardNode> = {};
+  for (const [id, n] of Object.entries(db.nodes)) {
+    if (!n.deletedAt && activeRootIds.has(n.rootId)) {
+      nextNodes[id] = n;
+    }
+  }
+  return { ...db, nodes: nextNodes };
+}
+
+export function getVisibleFlatNodes(
+  db: InwardDB,
+  childIds: string[],
 ): string[] {
   const result: string[] = [];
   const walk = (ids: string[]) => {
     for (const id of ids) {
-      const b = db.blocks[id];
-      if (!b || b.deletedAt) continue;
+      const n = db.nodes[id];
+      if (!n || n.deletedAt) continue;
       result.push(id);
-      if (!b.collapsed && b.children.length > 0) {
-        walk(b.children);
+      if (!n.collapsed && n.children.length > 0) {
+        walk(n.children);
       }
     }
   };
-  walk(rootBlockIds);
+  walk(childIds);
   return result;
 }
 
-export function getAncestors(db: InwardDB, blockId: string): Block[] {
-  const ancestors: Block[] = [];
-  let current = db.blocks[blockId];
+/**
+ * Returns all ancestors from the owning top-level root down to node's immediate parent.
+ */
+export function getAncestors(db: InwardDB, nodeId: string): InwardNode[] {
+  const ancestors: InwardNode[] = [];
+  let current = db.nodes[nodeId];
   const seen = new Set<string>();
   while (current && current.parentId && !seen.has(current.parentId)) {
     seen.add(current.parentId);
-    const parent = db.blocks[current.parentId];
+    const parent = db.nodes[current.parentId];
     if (!parent || parent.deletedAt) break;
     ancestors.unshift(parent);
     current = parent;
@@ -1167,64 +1685,73 @@ export function getAncestors(db: InwardDB, blockId: string): Block[] {
 
 export function getLinkedReferences(
   db: InwardDB,
-  pageId: string,
+  rootId: string,
 ): LinkedReferenceGroup[] {
-  const targetPage = db.pages[pageId];
-  if (!targetPage || targetPage.deletedAt) return [];
+  const target = db.nodes[rootId];
+  if (!target || target.deletedAt || target.parentId !== null) return [];
 
-  const targetNorm = targetPage.normalizedTitle;
+  const targetNorm = target.normalizedTitle ?? normalizeTitle(target.content);
   const groups = new Map<string, LinkedReferenceGroup>();
 
-  for (const block of Object.values(db.blocks)) {
-    if (block.deletedAt) continue;
-    if (block.pageId === pageId) continue;
-    if (!block.refs.includes(targetNorm)) continue;
+  for (const node of Object.values(db.nodes)) {
+    if (node.deletedAt || node.parentId === null) continue;
+    if (node.rootId === rootId) continue;
+    if (!node.refs.includes(targetNorm)) continue;
 
-    const sourcePage = db.pages[block.pageId];
-    if (!sourcePage || sourcePage.deletedAt) continue;
+    const sourceRoot = db.nodes[node.rootId];
+    if (!sourceRoot || sourceRoot.deletedAt) continue;
 
-    let group = groups.get(sourcePage.id);
+    let group = groups.get(sourceRoot.id);
     if (!group) {
-      group = { sourcePage, items: [] };
-      groups.set(sourcePage.id, group);
+      group = { sourceRoot, items: [] };
+      groups.set(sourceRoot.id, group);
     }
+    const allAncestors = getAncestors(db, node.id);
+    // Exclude sourceRoot itself from inline block breadcrumbs
+    const blockAncestors = allAncestors.filter((a) => a.parentId !== null);
     group.items.push({
-      block,
-      ancestors: getAncestors(db, block.id),
+      node,
+      ancestors: blockAncestors,
     });
   }
 
   return Array.from(groups.values()).sort(
-    (a, b) => b.sourcePage.updatedAt - a.sourcePage.updatedAt,
+    (a, b) => b.sourceRoot.updatedAt - a.sourceRoot.updatedAt,
   );
 }
 
-export function getBlockReferences(db: InwardDB, targetBlockId: string): Block[] {
-  return Object.values(db.blocks).filter(
-    (b) =>
-      !b.deletedAt &&
-      b.id !== targetBlockId &&
-      (b.blockRefs?.includes(targetBlockId) || b.content.includes(`[[${targetBlockId}]]`)),
+export function getNodeReferences(db: InwardDB, targetNodeId: string): InwardNode[] {
+  return Object.values(db.nodes).filter(
+    (n) =>
+      !n.deletedAt &&
+      n.id !== targetNodeId &&
+      (n.nodeRefs.includes(targetNodeId) || n.content.includes(`[[${targetNodeId}]]`)),
   );
 }
 
-export function searchBlocksForRef(
+export function searchNodesForRef(
   db: InwardDB,
   query: string,
-  excludeBlockId?: string,
+  excludeNodeId?: string,
   limit = 5,
-): Array<{ block: Block; page: Page }> {
+): Array<{ node: InwardNode; root: InwardNode }> {
   const q = query.trim().toLowerCase();
-  const matches: Array<{ block: Block; page: Page }> = [];
-  const activeBlocks = Object.values(db.blocks)
-    .filter((b) => !b.deletedAt && b.id !== excludeBlockId && b.content.trim().length > 0)
+  const matches: Array<{ node: InwardNode; root: InwardNode }> = [];
+  const candidates = Object.values(db.nodes)
+    .filter(
+      (n) =>
+        !n.deletedAt &&
+        n.parentId !== null &&
+        n.id !== excludeNodeId &&
+        n.content.trim().length > 0,
+    )
     .sort((a, b) => b.updatedAt - a.updatedAt);
 
-  for (const block of activeBlocks) {
-    if (q && !block.content.toLowerCase().includes(q)) continue;
-    const page = db.pages[block.pageId];
-    if (!page || page.deletedAt) continue;
-    matches.push({ block, page });
+  for (const node of candidates) {
+    if (q && !node.content.toLowerCase().includes(q)) continue;
+    const root = db.nodes[node.rootId];
+    if (!root || root.deletedAt) continue;
+    matches.push({ node, root });
     if (matches.length >= limit) break;
   }
   return matches;
@@ -1235,33 +1762,550 @@ export function searchAll(db: InwardDB, query: string): SearchResult[] {
   if (!q) return [];
 
   const results: SearchResult[] = [];
-  const pages = Object.values(db.pages).filter((p) => !p.deletedAt);
+  const activeNodes = Object.values(db.nodes).filter((n) => !n.deletedAt);
 
-  for (const page of pages) {
-    if (page.normalizedTitle.includes(q)) {
-      results.push({
-        type: 'page',
-        page,
-        snippet: page.isJournal
-          ? formatJournalDisplayTitle(page.journalDate || page.title)
-          : page.title,
-      });
+  for (const node of activeNodes) {
+    if (node.parentId === null) {
+      const norm = node.normalizedTitle ?? normalizeTitle(node.content);
+      if (norm.includes(q)) {
+        results.push({
+          kind: 'root',
+          root: node,
+          node,
+          snippet: getNodeDisplayTitle(node),
+        });
+      }
     }
   }
 
-  for (const block of Object.values(db.blocks)) {
-    if (block.deletedAt || !block.content.trim()) continue;
-    if (block.content.toLowerCase().includes(q)) {
-      const page = db.pages[block.pageId];
-      if (!page || page.deletedAt) continue;
+  for (const node of activeNodes) {
+    if (node.parentId === null || !node.content.trim()) continue;
+    if (node.content.toLowerCase().includes(q)) {
+      const root = db.nodes[node.rootId];
+      if (!root || root.deletedAt) continue;
       results.push({
-        type: 'block',
-        page,
-        block,
-        snippet: block.content.slice(0, 120),
+        kind: 'node',
+        root,
+        node,
+        snippet: node.content.slice(0, 120),
       });
     }
   }
 
   return results.slice(0, 30);
+}
+
+/**
+ * Filter a list of candidate block IDs down to minimal, non-overlapping active non-root subtree roots.
+ * When all selected blocks share a parent, their order follows the parent's `children` order.
+ */
+export function normalizeSelectedBlockIds(
+  db: InwardDB,
+  nodeIds: string[],
+): string[] {
+  const uniqueActive: string[] = [];
+  const seen = new Set<string>();
+  for (const id of nodeIds) {
+    if (seen.has(id)) continue;
+    const node = db.nodes[id];
+    if (!node || node.deletedAt || node.parentId === null) continue;
+    seen.add(id);
+    uniqueActive.push(id);
+  }
+  if (uniqueActive.length <= 1) return uniqueActive;
+
+  const idSet = new Set(uniqueActive);
+  const minimal = uniqueActive.filter((id) => {
+    let cur = db.nodes[id]?.parentId ?? null;
+    const visited = new Set<string>();
+    while (cur && !visited.has(cur)) {
+      if (idSet.has(cur)) return false;
+      visited.add(cur);
+      cur = db.nodes[cur]?.parentId ?? null;
+    }
+    return true;
+  });
+
+  if (minimal.length <= 1) return minimal;
+
+  const firstParentId = db.nodes[minimal[0]]?.parentId;
+  if (
+    firstParentId &&
+    minimal.every((id) => db.nodes[id]?.parentId === firstParentId)
+  ) {
+    const parent = db.nodes[firstParentId];
+    if (parent) {
+      const minimalSet = new Set(minimal);
+      return parent.children.filter((cid) => minimalSet.has(cid));
+    }
+  }
+
+  return minimal;
+}
+
+/**
+ * Progressive Ctrl+A upward outliner selection:
+ * 1) No block selected -> current anchor block (or all children of scopeRootId if none/root)
+ * 2) Subset of siblings -> all active siblings under the same parent
+ * 3) All siblings under a non-scope parent -> step up to that parent block
+ * 4) All direct children of scopeRootId -> stay at ceiling
+ */
+export function expandSelectionUpward(
+  db: InwardDB,
+  currentSelectedIds: string[],
+  anchorBlockId: string | null,
+  scopeRootId: string | null,
+): string[] {
+  const getActiveChildren = (parentId: string | null): string[] => {
+    if (!parentId) return [];
+    const parent = db.nodes[parentId];
+    if (!parent || parent.deletedAt) return [];
+    return parent.children.filter((cid) => {
+      const c = db.nodes[cid];
+      return Boolean(c && !c.deletedAt);
+    });
+  };
+
+  let resolvedScopeId: string | null =
+    scopeRootId && db.nodes[scopeRootId] && !db.nodes[scopeRootId].deletedAt
+      ? scopeRootId
+      : null;
+
+  if (!resolvedScopeId && anchorBlockId) {
+    const anchor = db.nodes[anchorBlockId];
+    if (anchor && !anchor.deletedAt) {
+      resolvedScopeId = anchor.rootId;
+    }
+  }
+
+  const normalized = normalizeSelectedBlockIds(db, currentSelectedIds);
+
+  if (!resolvedScopeId && normalized.length > 0) {
+    resolvedScopeId = db.nodes[normalized[0]]?.rootId ?? null;
+  }
+
+  if (normalized.length === 0) {
+    if (anchorBlockId) {
+      const anchor = db.nodes[anchorBlockId];
+      if (
+        anchor &&
+        !anchor.deletedAt &&
+        anchor.parentId !== null &&
+        anchorBlockId !== resolvedScopeId
+      ) {
+        return [anchorBlockId];
+      }
+    }
+    return getActiveChildren(resolvedScopeId);
+  }
+
+  const firstParentId = db.nodes[normalized[0]]?.parentId ?? null;
+  if (
+    firstParentId &&
+    normalized.every((id) => db.nodes[id]?.parentId === firstParentId)
+  ) {
+    const activeSiblings = getActiveChildren(firstParentId);
+    if (normalized.length < activeSiblings.length) {
+      return activeSiblings;
+    }
+    const parent = db.nodes[firstParentId];
+    if (
+      !parent ||
+      parent.deletedAt ||
+      firstParentId === resolvedScopeId ||
+      parent.parentId === null
+    ) {
+      return activeSiblings;
+    }
+    return [firstParentId];
+  }
+
+  return getActiveChildren(resolvedScopeId);
+}
+
+/**
+ * Atomically soft-delete one or more selected child subtrees (single timestamp, single undo step).
+ * Preserves non-view root pages with an empty placeholder child when all their children are deleted.
+ */
+export function deleteNodes(
+  db: InwardDB,
+  nodeIds: string[],
+  visibleOrder?: string[],
+): NodeOperationResult & { deletedCount: number } {
+  const normalized = normalizeSelectedBlockIds(db, nodeIds);
+  if (normalized.length === 0) return { db, deletedCount: 0 };
+
+  if (normalized.length === 1) {
+    const res = deleteNode(db, normalized[0], visibleOrder);
+    return {
+      db: res.db,
+      focusNodeId: res.focusNodeId,
+      cursorOffset: res.cursorOffset,
+      deletedCount: res.db === db ? 0 : 1,
+    };
+  }
+
+  const now = Date.now();
+  const toDelete: string[] = [];
+  for (const id of normalized) {
+    collectSubtreeIds(db, id, toDelete);
+  }
+  const toDeleteSet = new Set(toDelete);
+
+  let focusNodeId: string | undefined;
+  if (visibleOrder && visibleOrder.length > 0) {
+    const positions = normalized
+      .map((id) => visibleOrder.indexOf(id))
+      .filter((p) => p >= 0);
+    if (positions.length > 0) {
+      const firstPos = Math.min(...positions);
+      for (let i = firstPos - 1; i >= 0; i--) {
+        if (!toDeleteSet.has(visibleOrder[i])) {
+          focusNodeId = visibleOrder[i];
+          break;
+        }
+      }
+      if (!focusNodeId) {
+        for (let i = firstPos + 1; i < visibleOrder.length; i++) {
+          if (!toDeleteSet.has(visibleOrder[i])) {
+            focusNodeId = visibleOrder[i];
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  const nextNodes: Record<string, InwardNode> = { ...db.nodes };
+  const affectedParentIds = new Set<string>();
+  const removedRootSet = new Set(normalized);
+
+  for (const id of normalized) {
+    const node = nextNodes[id];
+    if (node?.parentId) {
+      affectedParentIds.add(node.parentId);
+    }
+  }
+
+  for (const parentId of affectedParentIds) {
+    const parent = nextNodes[parentId];
+    if (!parent || parent.deletedAt) continue;
+    const remaining = parent.children.filter((cid) => !removedRootSet.has(cid));
+
+    nextNodes[parentId] = {
+      ...parent,
+      children: remaining,
+      updatedAt: now,
+    };
+  }
+
+  for (const id of toDelete) {
+    const n = nextNodes[id];
+    if (!n || n.deletedAt) continue;
+    if (removedRootSet.has(id) && isUntouchedEmptyPlaceholder(n)) {
+      delete nextNodes[id];
+    } else {
+      nextNodes[id] = { ...n, deletedAt: now, updatedAt: now };
+    }
+  }
+
+  if (!focusNodeId) {
+    for (const parentId of affectedParentIds) {
+      const p = nextNodes[parentId];
+      if (p && !p.deletedAt && p.parentId !== null) {
+        focusNodeId = p.id;
+        break;
+      }
+    }
+  }
+
+  const focusNode = focusNodeId ? nextNodes[focusNodeId] : undefined;
+  return {
+    db: { ...db, nodes: nextNodes },
+    focusNodeId,
+    cursorOffset: focusNode ? focusNode.content.length : 0,
+    deletedCount: normalized.length,
+  };
+}
+
+/**
+ * Serialize one or more selected block subtrees into a lossless clipboard payload
+ * preserving hierarchy, tags, properties, task metadata, and embedded view configs.
+ */
+export function serializeNodesToPayload(
+  db: InwardDB,
+  nodeIds: string[],
+): InwardClipboardPayload {
+  const normalized = normalizeSelectedBlockIds(db, nodeIds);
+  const usedPropDefs: Record<string, PropertyDef> = {};
+
+  const walk = (id: string, seen = new Set<string>()): SerializedNodeSubtree | null => {
+    if (seen.has(id)) return null;
+    const node = db.nodes[id];
+    if (!node || node.deletedAt) return null;
+    seen.add(id);
+
+    const props: Record<string, PropertyValue> = {};
+    for (const [propId, val] of Object.entries(node.properties || {})) {
+      if (val === null || val === undefined) continue;
+      props[propId] = Array.isArray(val) ? [...val] : val;
+      const def = db.propertyDefs[propId];
+      if (def) {
+        usedPropDefs[propId] = {
+          ...def,
+          ...(def.options ? { options: def.options.map((o) => ({ ...o })) } : {}),
+        };
+      }
+    }
+
+    const children: SerializedNodeSubtree[] = [];
+    for (const cid of node.children) {
+      const childSubtree = walk(cid, seen);
+      if (childSubtree) children.push(childSubtree);
+    }
+
+    return {
+      content: node.content,
+      ...(node.collapsed ? { collapsed: true } : {}),
+      ...(node.tags.length > 0 ? { tags: [...node.tags] } : {}),
+      ...(node.scheduled ? { scheduled: node.scheduled } : {}),
+      ...(node.deadline ? { deadline: node.deadline } : {}),
+      ...(node.priority ? { priority: node.priority } : {}),
+      ...(Object.keys(props).length > 0 ? { properties: props } : {}),
+      ...(node.viewConfig
+        ? { viewConfig: JSON.parse(JSON.stringify(node.viewConfig)) }
+        : {}),
+      children,
+    };
+  };
+
+  const nodes: SerializedNodeSubtree[] = [];
+  for (const id of normalized) {
+    const sub = walk(id);
+    if (sub) nodes.push(sub);
+  }
+
+  return {
+    format: 'inward-nodes-v1',
+    nodes,
+    ...(Object.keys(usedPropDefs).length > 0 ? { propertyDefs: usedPropDefs } : {}),
+  };
+}
+
+function isUntouchedEmptyPlaceholder(node: InwardNode | undefined): boolean {
+  if (!node || node.deletedAt) return false;
+  return (
+    node.content === '' &&
+    node.children.length === 0 &&
+    node.tags.length === 0 &&
+    !node.scheduled &&
+    !node.deadline &&
+    !node.priority &&
+    !node.viewConfig &&
+    Object.keys(node.properties || {}).length === 0
+  );
+}
+
+/**
+ * Insert serialized node subtrees into a parent node at `insertIndex` (or replace `replaceIds` in-place).
+ * Generates fresh IDs for every inserted node and lifts any inline `#tag` tokens into `node.tags`.
+ */
+export function insertNodeSubtrees(
+  db: InwardDB,
+  options: {
+    parentId?: string;
+    insertIndex?: number;
+    replaceIds?: string[];
+    subtrees: SerializedNodeSubtree[];
+    propertyDefs?: Record<string, PropertyDef>;
+    idGenerator?: () => string;
+  },
+): NodeOperationResult & { insertedIds: string[] } {
+  const { subtrees } = options;
+  if (!subtrees || subtrees.length === 0) {
+    return { db, insertedIds: [] };
+  }
+
+  const idGen = options.idGenerator ?? createId;
+  const now = Date.now();
+  const nextNodes: Record<string, InwardNode> = { ...db.nodes };
+  const nextPropertyDefs: Record<string, PropertyDef> = { ...db.propertyDefs };
+
+  // Reconcile any property definitions referenced in the clipboard payload
+  const propIdMap = new Map<string, string>();
+  if (options.propertyDefs) {
+    for (const [origId, def] of Object.entries(options.propertyDefs)) {
+      if (nextPropertyDefs[origId]) {
+        propIdMap.set(origId, origId);
+        continue;
+      }
+      const normName = def.name.trim().toLowerCase();
+      const existingByName = Object.values(nextPropertyDefs).find(
+        (d) => d.name.trim().toLowerCase() === normName,
+      );
+      if (existingByName) {
+        propIdMap.set(origId, existingByName.id);
+      } else {
+        const newPropId = idGen();
+        nextPropertyDefs[newPropId] = {
+          ...def,
+          id: newPropId,
+          createdAt: now,
+          ...(def.options ? { options: def.options.map((o) => ({ ...o })) } : {}),
+        };
+        propIdMap.set(origId, newPropId);
+      }
+    }
+  }
+
+  const normalizedReplaceIds = options.replaceIds
+    ? normalizeSelectedBlockIds(db, options.replaceIds)
+    : [];
+
+  let targetParentId = options.parentId ?? null;
+  let targetInsertIndex = options.insertIndex;
+
+  if (normalizedReplaceIds.length > 0) {
+    const firstReplaced = nextNodes[normalizedReplaceIds[0]];
+    if (!firstReplaced || !firstReplaced.parentId) {
+      return { db, insertedIds: [] };
+    }
+    targetParentId = firstReplaced.parentId;
+    const firstParent = nextNodes[targetParentId];
+    if (!firstParent || firstParent.deletedAt) {
+      return { db, insertedIds: [] };
+    }
+
+    const replaceSet = new Set(normalizedReplaceIds);
+    const firstIdx = firstParent.children.indexOf(normalizedReplaceIds[0]);
+    targetInsertIndex = firstIdx >= 0 ? firstIdx : firstParent.children.length;
+
+    // Remove replaced nodes from their parents and soft-delete (or drop empty placeholders)
+    const affectedParents = new Set<string>();
+    for (const rid of normalizedReplaceIds) {
+      const rn = nextNodes[rid];
+      if (rn?.parentId) affectedParents.add(rn.parentId);
+    }
+    for (const pid of affectedParents) {
+      const p = nextNodes[pid];
+      if (!p) continue;
+      nextNodes[pid] = {
+        ...p,
+        children: p.children.filter((cid) => !replaceSet.has(cid)),
+        updatedAt: now,
+      };
+    }
+
+    for (const rid of normalizedReplaceIds) {
+      const rn = nextNodes[rid];
+      if (!rn) continue;
+      if (isUntouchedEmptyPlaceholder(rn)) {
+        delete nextNodes[rid];
+      } else {
+        const subtreeIds: string[] = [];
+        collectSubtreeIds(db, rid, subtreeIds);
+        for (const sid of subtreeIds) {
+          const sn = nextNodes[sid];
+          if (sn && !sn.deletedAt) {
+            nextNodes[sid] = { ...sn, deletedAt: now, updatedAt: now };
+          }
+        }
+      }
+    }
+  }
+
+  if (!targetParentId) return { db, insertedIds: [] };
+  const targetParent = nextNodes[targetParentId];
+  if (!targetParent || targetParent.deletedAt) return { db, insertedIds: [] };
+
+  const targetRootId =
+    targetParent.parentId === null ? targetParent.id : targetParent.rootId;
+
+  // When appending to a root page that only has a single untouched empty placeholder, replace it cleanly
+  let baseChildren = [...targetParent.children];
+  if (
+    normalizedReplaceIds.length === 0 &&
+    targetInsertIndex === undefined &&
+    targetParent.parentId === null &&
+    baseChildren.length === 1 &&
+    isUntouchedEmptyPlaceholder(nextNodes[baseChildren[0]])
+  ) {
+    delete nextNodes[baseChildren[0]];
+    baseChildren = [];
+  }
+
+  const buildNode = (
+    sub: SerializedNodeSubtree,
+    parentId: string,
+  ): string => {
+    const id = idGen();
+    const { cleaned, tags: inlineTags } = stripInlineTagsFromContent(sub.content);
+    const mergedTags = Array.from(
+      new Set([
+        ...(sub.tags ?? []).map((t) => normalizeTitle(t)).filter(Boolean),
+        ...inlineTags,
+      ]),
+    );
+    const mappedProps: Record<string, PropertyValue> = {};
+    if (sub.properties) {
+      for (const [origPropId, val] of Object.entries(sub.properties)) {
+        const resolvedId = propIdMap.get(origPropId) ?? origPropId;
+        if (!nextPropertyDefs[resolvedId]) continue;
+        mappedProps[resolvedId] = Array.isArray(val) ? [...val] : val;
+      }
+    }
+
+    const childIds = (sub.children ?? []).map((child) => buildNode(child, id));
+    const node: InwardNode = {
+      id,
+      parentId,
+      rootId: targetRootId,
+      children: childIds,
+      content: cleaned,
+      collapsed: Boolean(sub.collapsed),
+      refs: mergeRefsWithTags(cleaned, mergedTags),
+      nodeRefs: extractBlockRefs(cleaned),
+      tags: mergedTags,
+      properties: mappedProps,
+      ...(sub.scheduled ? { scheduled: sub.scheduled } : {}),
+      ...(sub.deadline ? { deadline: sub.deadline } : {}),
+      ...(sub.priority ? { priority: sub.priority } : {}),
+      ...(sub.viewConfig
+        ? { viewConfig: JSON.parse(JSON.stringify(sub.viewConfig)) }
+        : {}),
+      createdAt: now,
+      updatedAt: now,
+      deletedAt: null,
+    };
+    nextNodes[id] = node;
+    return id;
+  };
+
+  const insertedIds = subtrees.map((sub) => buildNode(sub, targetParentId));
+  const clampedIdx =
+    targetInsertIndex === undefined
+      ? baseChildren.length
+      : Math.max(0, Math.min(targetInsertIndex, baseChildren.length));
+  baseChildren.splice(clampedIdx, 0, ...insertedIds);
+
+  nextNodes[targetParentId] = {
+    ...targetParent,
+    collapsed: false,
+    children: baseChildren,
+    updatedAt: now,
+  };
+
+  const lastInsertedId = insertedIds[insertedIds.length - 1];
+  const lastInserted = lastInsertedId ? nextNodes[lastInsertedId] : undefined;
+
+  return {
+    db: {
+      ...db,
+      nodes: nextNodes,
+      propertyDefs: nextPropertyDefs,
+    },
+    insertedIds,
+    focusNodeId: lastInsertedId,
+    cursorOffset: lastInserted ? lastInserted.content.length : 0,
+  };
 }

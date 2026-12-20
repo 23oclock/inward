@@ -1,4 +1,5 @@
 import React, { useEffect, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { Calendar, Clock, Flag, X } from 'lucide-react';
 import {
   type TaskPriority,
@@ -13,6 +14,8 @@ interface TaskMetaPopoverProps {
   onClose: () => void;
   align?: 'left' | 'right';
   placement?: 'down' | 'up';
+  /** Optional viewport anchor rect for rendering via portal (prevents table overflow clipping) */
+  anchorRect?: { top: number; bottom: number; left: number; right: number } | null;
 }
 
 function addDays(days: number): string {
@@ -43,15 +46,19 @@ export const TaskMetaPopover: React.FC<TaskMetaPopoverProps> = ({
   onClose,
   align = 'left',
   placement = 'down',
+  anchorRect = null,
 }) => {
-  const block = useInwardStore((s) => s.db.blocks[blockId]);
+  const block = useInwardStore((s) => s.db.nodes[blockId]);
   const setTaskStatus = useInwardStore((s) => s.setTaskStatus);
   const updateTaskMeta = useInwardStore((s) => s.updateTaskMeta);
   const ref = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const onPointerDown = (e: PointerEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      if (target.closest('[data-task-meta-trigger="true"]')) return;
+      if (ref.current && !ref.current.contains(target)) {
         onClose();
       }
     };
@@ -73,15 +80,33 @@ export const TaskMetaPopover: React.FC<TaskMetaPopoverProps> = ({
   const tomorrow = addDays(1);
   const nextWeek = addDays(7);
 
-  return (
+  const popoverStyle: React.CSSProperties | undefined = anchorRect
+    ? (() => {
+        const estHeight = 220;
+        const spaceBelow = window.innerHeight - anchorRect.bottom;
+        const top =
+          spaceBelow < estHeight && anchorRect.top > estHeight
+            ? Math.max(8, anchorRect.top - estHeight)
+            : anchorRect.bottom + 4;
+        const left = Math.min(Math.max(8, anchorRect.left), window.innerWidth - 236);
+        return { top, left };
+      })()
+    : undefined;
+
+  const content = (
     <div
       ref={ref}
       data-block-interactive="true"
       onMouseDown={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
-      className={`absolute z-40 w-[228px] rounded-lg border border-stone-200 bg-white p-2 text-[11px] shadow-lg ${
-        placement === 'up' ? 'bottom-full mb-1.5' : 'top-full mt-1'
-      } ${align === 'right' ? 'right-0' : 'left-0'}`}
+      style={popoverStyle}
+      className={`${
+        anchorRect
+          ? 'fixed z-[100]'
+          : `absolute z-40 ${
+              placement === 'up' ? 'bottom-full mb-1.5' : 'top-full mt-1'
+            } ${align === 'right' ? 'right-0' : 'left-0'}`
+      } w-[228px] rounded-lg border border-stone-200 bg-white p-2 text-[11px] shadow-lg`}
     >
       {/* Compact status pills */}
       <div className="flex flex-wrap gap-1 pb-2">
@@ -203,4 +228,6 @@ export const TaskMetaPopover: React.FC<TaskMetaPopoverProps> = ({
       </div>
     </div>
   );
+
+  return anchorRect ? createPortal(content, document.body) : content;
 };

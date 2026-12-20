@@ -1,11 +1,13 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { Copy, Database, Download, Upload, X } from 'lucide-react';
+import { Copy, Database, Download, FolderOutput, Upload, X } from 'lucide-react';
 import {
   exportAllToMarkdownBundle,
-  exportPageToMarkdown,
+  exportRootToMarkdown,
+  getNodeDisplayTitle,
   getTodayDateString,
 } from '@inward/core';
 import { useInwardStore } from '../store/useInwardStore';
+import { exportVaultToLocalFolder, isTauriRuntime } from '../utils/nativeStorage';
 
 export const ExportModal: React.FC = () => {
   const db = useInwardStore((s) => s.db);
@@ -20,15 +22,16 @@ export const ExportModal: React.FC = () => {
   const [importText, setImportText] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const activePage = activePageId ? db.pages[activePageId] : null;
+  const activePage = activePageId ? db.nodes[activePageId] : null;
   const pageMarkdown = useMemo(
-    () => (activePageId ? exportPageToMarkdown(db, activePageId) : ''),
+    () => (activePageId ? exportRootToMarkdown(db, activePageId) : ''),
     [db, activePageId],
   );
 
   const stats = useMemo(() => {
-    const pagesCount = Object.values(db.pages).filter((p) => !p.deletedAt).length;
-    const blocksCount = Object.values(db.blocks).filter((b) => !b.deletedAt).length;
+    const activeNodes = Object.values(db.nodes).filter((n) => !n.deletedAt);
+    const pagesCount = activeNodes.filter((n) => n.parentId === null).length;
+    const blocksCount = activeNodes.filter((n) => n.parentId !== null).length;
     return { pagesCount, blocksCount };
   }, [db]);
 
@@ -54,7 +57,7 @@ export const ExportModal: React.FC = () => {
   };
 
   const handleDownloadCurrent = () => {
-    const name = activePage?.title || 'inward-note';
+    const name = activePage ? getNodeDisplayTitle(activePage) : 'inward-note';
     downloadFile(`${name}.md`, pageMarkdown, 'text/markdown;charset=utf-8');
     showToast(`已导出 ${name}.md`);
   };
@@ -157,6 +160,20 @@ export const ExportModal: React.FC = () => {
                 <Download size={15} />
                 导出全部笔记
               </button>
+              {isTauriRuntime() && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void exportVaultToLocalFolder(db).then((r) => {
+                      if (r.message) showToast(r.message);
+                    });
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-sm font-medium text-amber-900 hover:bg-amber-100"
+                >
+                  <FolderOutput size={15} />
+                  镜像到本地文件夹
+                </button>
+              )}
             </div>
           </div>
         ) : tab === 'import' ? (

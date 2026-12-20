@@ -4,23 +4,27 @@ import {
   EditorState,
   Prec,
   RangeSetBuilder,
+  StateField,
 } from '@codemirror/state';
 import {
   Decoration,
   type DecorationSet,
   EditorView,
-  ViewPlugin,
-  type ViewUpdate,
   WidgetType,
   keymap,
   placeholder as cmPlaceholder,
 } from '@codemirror/view';
 import {
+  type InwardClipboardPayload,
   type TodoStatus,
   parseHeadingPrefix,
   parseTodoPrefix,
   tokenizeInline,
 } from '@inward/core';
+import {
+  isSimpleSingleNodePayload,
+  readBlocksFromClipboardData,
+} from '../utils/blockClipboard';
 import { renderMathToHtml } from '../utils/katexRender';
 import { renderPlainInlineToHtml } from './RichInlineContent';
 import {
@@ -242,14 +246,14 @@ class MathWidget extends WidgetType {
 }
 
 function buildLivePreviewDecorations(
-  view: EditorView,
+  state: EditorState,
   onToggleTodo: () => void,
   onCycleTaskStatus: () => void,
   resolveBlockPreview: (blockId: string) => { html: string; text: string },
   onClickBlockRef: (blockId: string, shiftKey: boolean) => void,
 ): DecorationSet {
-  const docText = view.state.doc.toString();
-  const sel = view.state.selection.main;
+  const docText = state.doc.toString();
+  const sel = state.selection.main;
   const selFrom = Math.min(sel.from, sel.to);
   const selTo = Math.max(sel.from, sel.to);
 
@@ -302,8 +306,8 @@ function buildLivePreviewDecorations(
 
   if (headingLevel) {
     const headingClass = `inward-heading inward-h${headingLevel}`;
-    for (let ln = 1; ln <= view.state.doc.lines; ln++) {
-      const line = view.state.doc.line(ln);
+    for (let ln = 1; ln <= state.doc.lines; ln++) {
+      const line = state.doc.line(ln);
       ranges.push({
         from: line.from,
         to: line.from,
@@ -535,6 +539,15 @@ interface LiveBlockEditorProps {
   onEscape: () => void;
   onToggleTodo: () => void;
   onCycleTaskStatus: () => void;
+  onDeleteBlock: () => void;
+  onExpandSelection: () => void;
+  onPasteNodes: (input: {
+    payload: InwardClipboardPayload | null;
+    plainText: string;
+    selectionFrom: number;
+    selectionTo: number;
+    docLength: number;
+  }) => boolean;
   resolveBlockPreview: (blockId: string) => { html: string; text: string };
   onClickBlockRef: (blockId: string, shiftKey: boolean) => void;
   onAutocompleteKey: (key: 'ArrowDown' | 'ArrowUp' | 'Enter' | 'Tab' | 'Escape') => void;
@@ -639,6 +652,9 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
   onEscape,
   onToggleTodo,
   onCycleTaskStatus,
+  onDeleteBlock,
+  onExpandSelection,
+  onPasteNodes,
   resolveBlockPreview,
   onClickBlockRef,
   onAutocompleteKey,
@@ -652,12 +668,16 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
   const [activeMath, setActiveMath] = useState<{
     formula: string;
     displayMode: boolean;
+    left: number;
+    top: number;
   } | null>(null);
 
   const [latexQuery, setLatexQuery] = useState<{
     query: string;
     from: number;
     to: number;
+    left: number;
+    bottom: number;
   } | null>(null);
   const [latexIdx, setLatexIdx] = useState(0);
 
@@ -700,6 +720,9 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
     onEscape,
     onToggleTodo,
     onCycleTaskStatus,
+    onDeleteBlock,
+    onExpandSelection,
+    onPasteNodes,
     resolveBlockPreview,
     onClickBlockRef,
     onAutocompleteKey,
@@ -724,6 +747,9 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
     onEscape,
     onToggleTodo,
     onCycleTaskStatus,
+    onDeleteBlock,
+    onExpandSelection,
+    onPasteNodes,
     resolveBlockPreview,
     onClickBlockRef,
     onAutocompleteKey,
@@ -734,32 +760,32 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
     const parent = containerRef.current;
     if (!parent) return;
 
-    const livePreviewPlugin = ViewPlugin.fromClass(
-      class {
-        decorations: DecorationSet;
-        constructor(view: EditorView) {
-          this.decorations = buildLivePreviewDecorations(
-            view,
+    // Use a StateField (not ViewPlugin) so decorations that replace line breaks
+    // (e.g. multi-line `$$...\n...$$` display math) are valid in CodeMirror 6.
+    const livePreviewField = StateField.define<DecorationSet>({
+      create(editorState) {
+        return buildLivePreviewDecorations(
+          editorState,
+          () => cbRef.current.onToggleTodo(),
+          () => cbRef.current.onCycleTaskStatus(),
+          (id) => cbRef.current.resolveBlockPreview(id),
+          (id, shift) => cbRef.current.onClickBlockRef(id, shift),
+        );
+      },
+      update(decos, tr) {
+        if (tr.docChanged || tr.selection) {
+          return buildLivePreviewDecorations(
+            tr.state,
             () => cbRef.current.onToggleTodo(),
             () => cbRef.current.onCycleTaskStatus(),
             (id) => cbRef.current.resolveBlockPreview(id),
             (id, shift) => cbRef.current.onClickBlockRef(id, shift),
           );
         }
-        update(update: ViewUpdate) {
-          if (update.docChanged || update.selectionSet) {
-            this.decorations = buildLivePreviewDecorations(
-              update.view,
-              () => cbRef.current.onToggleTodo(),
-              () => cbRef.current.onCycleTaskStatus(),
-              (id) => cbRef.current.resolveBlockPreview(id),
-              (id, shift) => cbRef.current.onClickBlockRef(id, shift),
-            );
-          }
-        }
+        return decos;
       },
-      { decorations: (v) => v.decorations },
-    );
+      provide: (field) => EditorView.decorations.from(field),
+    });
 
     // LaTeX Suite auto-pairing for $, {, (, [ and smart overtype inside math
     const mathInputHandler = EditorView.inputHandler.of(
@@ -825,6 +851,24 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
 
     const outlinerKeymap = Prec.highest(
       keymap.of([
+        {
+          key: 'Mod-a',
+          run: (view) => {
+            if (view.composing) return false;
+            const docLen = view.state.doc.length;
+            const sel = view.state.selection.main;
+            const isAllTextSelected =
+              docLen === 0 || (sel.from === 0 && sel.to === docLen);
+            if (!isAllTextSelected) {
+              view.dispatch({
+                selection: EditorSelection.single(0, docLen),
+              });
+              return true;
+            }
+            cbRef.current.onExpandSelection();
+            return true;
+          },
+        },
         {
           key: 'Mod-Enter',
           run: (view) => {
@@ -932,6 +976,14 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
               }
             }
             cbRef.current.onOutdent(sel.head);
+            return true;
+          },
+        },
+        {
+          key: 'Mod-Shift-Backspace',
+          run: (view) => {
+            if (view.composing) return false;
+            cbRef.current.onDeleteBlock();
             return true;
           },
         },
@@ -1096,25 +1148,78 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
       ]),
     );
 
-    const syncMathUi = (text: string, from: number, to: number) => {
+    const syncMathUi = (editorView: EditorView, text: string, from: number, to: number) => {
       const range = findMathRangeAt(text, Math.min(from, to), Math.max(from, to));
-      if (range && range.formula.trim()) {
-        setActiveMath((prev) =>
-          prev?.formula === range.formula && prev?.displayMode === range.displayMode
-            ? prev
-            : { formula: range.formula, displayMode: range.displayMode },
-        );
-      } else {
+      const hasPreview = Boolean(range && range.formula.trim());
+      const cmdQuery =
+        range && from === to ? detectLatexCommandQuery(text, from, range) : null;
+
+      if (!hasPreview) {
         setActiveMath((prev) => (prev === null ? null : null));
       }
-
-      if (range && from === to) {
-        const cmdQuery = detectLatexCommandQuery(text, from, range);
-        setLatexQuery(cmdQuery);
-        if (cmdQuery) setLatexIdx(0);
-      } else {
+      if (!cmdQuery) {
         setLatexQuery(null);
+      } else {
+        setLatexIdx(0);
       }
+
+      if (!hasPreview && !cmdQuery) return;
+
+      editorView.requestMeasure({
+        read(v) {
+          const container = containerRef.current;
+          const cRect = container?.getBoundingClientRect();
+          if (!cRect) return { left: 0, top: 0, bottom: 24, cmdLeft: 0 };
+          const docLen = v.state.doc.length;
+          const headPos = Math.max(0, Math.min(to, docLen));
+          const startPos = Math.max(0, Math.min(range!.from, docLen));
+          const headCoords = v.coordsAtPos(headPos);
+          const startCoords = v.coordsAtPos(startPos);
+          const anchor = headCoords ?? startCoords;
+          if (!anchor) return { left: 0, top: 0, bottom: 24, cmdLeft: 0 };
+
+          const sameLine = Boolean(
+            startCoords && headCoords && Math.abs(startCoords.top - headCoords.top) < 6,
+          );
+          const rawLeft = (sameLine ? startCoords!.left : anchor.left) - cRect.left;
+          const clampedLeft = Math.max(0, Math.min(rawLeft, Math.max(0, cRect.width - 160)));
+          const cmdRawLeft = (headCoords ?? anchor).left - cRect.left;
+          const clampedCmdLeft = Math.max(
+            0,
+            Math.min(cmdRawLeft, Math.max(0, cRect.width - 256)),
+          );
+          return {
+            left: Math.round(clampedLeft),
+            top: Math.max(0, Math.round(anchor.top - cRect.top)),
+            bottom: Math.max(24, Math.round(anchor.bottom - cRect.top)),
+            cmdLeft: Math.round(clampedCmdLeft),
+          };
+        },
+        write(pos) {
+          if (hasPreview && range) {
+            setActiveMath((prev) =>
+              prev?.formula === range.formula &&
+              prev?.displayMode === range.displayMode &&
+              prev?.left === pos.left &&
+              prev?.top === pos.top
+                ? prev
+                : {
+                    formula: range.formula,
+                    displayMode: range.displayMode,
+                    left: pos.left,
+                    top: pos.top,
+                  },
+            );
+          }
+          if (cmdQuery) {
+            setLatexQuery({
+              ...cmdQuery,
+              left: pos.cmdLeft,
+              bottom: pos.bottom,
+            });
+          }
+        },
+      });
     };
 
     const isYen = (ch: string | undefined) => ch === '￥' || ch === '¥';
@@ -1192,7 +1297,7 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
       if (update.docChanged || update.selectionSet) {
         const text = update.state.doc.toString();
         const sel = update.state.selection.main;
-        syncMathUi(text, sel.from, sel.to);
+        syncMathUi(update.view, text, sel.from, sel.to);
       }
       if (update.docChanged) {
         const text = update.state.doc.toString();
@@ -1206,6 +1311,74 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
     });
 
     const blurHandler = EditorView.domEventHandlers({
+      paste: (event, view) => {
+        const { payload, plainText } = readBlocksFromClipboardData(
+          event.clipboardData,
+        );
+        if (!payload && !plainText) return false;
+
+        const docText = view.state.doc.toString();
+        const docLength = docText.length;
+        const sel = view.state.selection.main;
+        const selFrom = Math.min(sel.from, sel.to);
+        const selTo = Math.max(sel.from, sel.to);
+
+        // Structured Inward clipboard nodes
+        if (payload) {
+          const isFullSelected = docLength > 0 && selFrom === 0 && selTo === docLength;
+          if (
+            isSimpleSingleNodePayload(payload) &&
+            docLength > 0 &&
+            !isFullSelected
+          ) {
+            // Single plain leaf node pasted mid-sentence -> insert clean text inline
+            const inlineText = payload.nodes[0].content;
+            event.preventDefault();
+            view.dispatch({
+              changes: { from: selFrom, to: selTo, insert: inlineText },
+              selection: EditorSelection.cursor(selFrom + inlineText.length),
+            });
+            return true;
+          }
+          const handled = cbRef.current.onPasteNodes({
+            payload,
+            plainText,
+            selectionFrom: selFrom,
+            selectionTo: selTo,
+            docLength,
+          });
+          if (handled) {
+            event.preventDefault();
+            return true;
+          }
+          return false;
+        }
+
+        // External plain text / Markdown: keep native paste inside display math $$...$$
+        const mathRange = findMathRangeAt(docText, selFrom, selTo);
+        if (mathRange && mathRange.displayMode) {
+          return false;
+        }
+
+        const hasMultiLineOrBullets =
+          plainText.includes('\n') || /^\s*[-*+]\s+/.test(plainText);
+        if (!hasMultiLineOrBullets) {
+          return false;
+        }
+
+        const handled = cbRef.current.onPasteNodes({
+          payload: null,
+          plainText,
+          selectionFrom: selFrom,
+          selectionTo: selTo,
+          docLength,
+        });
+        if (handled) {
+          event.preventDefault();
+          return true;
+        }
+        return false;
+      },
       compositionend: (_event, view) => {
         setTimeout(() => {
           const cur = viewRef.current;
@@ -1236,7 +1409,7 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
         inwardTheme,
         EditorView.lineWrapping,
         cmPlaceholder(placeholder),
-        livePreviewPlugin,
+        livePreviewField,
         mathInputHandler,
         outlinerKeymap,
         updateListener,
@@ -1247,7 +1420,7 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
     const view = new EditorView({ state, parent });
     viewRef.current = view;
 
-    syncMathUi(value, initialPos, initialPos);
+    syncMathUi(view, value, initialPos, initialPos);
 
     view.contentDOM.focus({ preventScroll: true });
 
@@ -1320,30 +1493,38 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
     <div className="relative w-full">
       <div ref={containerRef} className="w-full" />
 
-      {/* Floating paper-integrated KaTeX live preview always anchored cleanly above the line (0px shift, never collides with \ menu or mobile keyboard) */}
+      {/* Clean floating KaTeX live preview anchored directly above the active formula / editing line */}
       {activeMath && (
-        <div className="pointer-events-none absolute bottom-full left-0 z-30 mb-1.5 max-w-full overflow-x-auto rounded-lg border border-stone-200/75 bg-[#fbfaf8]/95 px-3 py-1.5 backdrop-blur-md shadow-[0_6px_20px_rgba(28,25,23,0.07)]">
-          <div className="flex items-center gap-2">
-            <span className="h-3.5 w-0.5 shrink-0 rounded-full bg-amber-500/70" />
-            <div
-              className={
-                activeMath.displayMode
-                  ? 'inward-math-block !m-0 !p-0'
-                  : 'inward-math-inline !m-0'
-              }
-              dangerouslySetInnerHTML={{
-                __html: renderMathToHtml(activeMath.formula, activeMath.displayMode),
-              }}
-            />
-          </div>
+        <div
+          style={{
+            left: `${activeMath.left}px`,
+            top: `${activeMath.top}px`,
+            transform: 'translateY(calc(-100% - 6px))',
+          }}
+          className="pointer-events-none absolute z-30 max-w-full overflow-x-auto rounded-md border border-stone-200/70 bg-[#fbfaf8]/96 px-2.5 py-1 shadow-xs backdrop-blur-sm"
+        >
+          <div
+            className={
+              activeMath.displayMode
+                ? 'inward-math-block !m-0 !p-0'
+                : 'inward-math-inline !m-0'
+            }
+            dangerouslySetInnerHTML={{
+              __html: renderMathToHtml(activeMath.formula, activeMath.displayMode),
+            }}
+          />
         </div>
       )}
 
       {/* LaTeX \ Command Autocomplete Popup */}
-      {showLatexMenu && (
+      {showLatexMenu && latexQuery && (
         <div
           data-block-interactive="true"
-          className="absolute left-0 top-full z-40 mt-1.5 w-64 rounded-lg border border-stone-200/90 bg-[#fbfaf8]/98 p-1 shadow-lg backdrop-blur-md"
+          style={{
+            left: `${latexQuery.left}px`,
+            top: `${latexQuery.bottom + 4}px`,
+          }}
+          className="absolute z-40 w-64 rounded-lg border border-stone-200/90 bg-[#fbfaf8]/98 p-1 shadow-lg backdrop-blur-md"
         >
           {latexSuggestions.map((item, idx) => (
             <button

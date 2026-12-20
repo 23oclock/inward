@@ -1,34 +1,48 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
-  BookOpen,
-  Calendar,
-  CheckSquare,
   Home,
   PanelLeft,
   PanelRight,
   Search,
+  Star,
+  Trash2,
+  X,
 } from 'lucide-react';
-import { getAllNonJournalPages } from '@inward/core';
+import {
+  type InwardNode,
+  getFavoritedNodes,
+  getNodeDisplayTitle,
+  getNonJournalRootNodes,
+} from '@inward/core';
 import { useInwardStore } from './store/useInwardStore';
 import { PageEditorView } from './components/PageEditorView';
+import { MobileChatComposer } from './components/MobileChatComposer';
+import { DesktopWindowControls } from './components/DesktopWindowControls';
 import { SearchModal } from './components/SearchModal';
 import { ExportModal } from './components/ExportModal';
+import { TrashModal } from './components/TrashModal';
+import { SyncModal } from './components/SyncModal';
 import { RightSidebar } from './components/RightSidebar';
 import { RichInlineContent } from './components/RichInlineContent';
 import { SettingsMenu } from './components/SettingsMenu';
+import { confirmAndDeletePage } from './utils/confirmDeletePage';
+import {
+  isSyntheticClipboardCopy,
+  readBlocksFromClipboardData,
+} from './utils/blockClipboard';
 
 export const App: React.FC = () => {
   const init = useInwardStore((s) => s.init);
   const ready = useInwardStore((s) => s.ready);
-  const dbPages = useInwardStore((s) => s.db.pages);
+  const db = useInwardStore((s) => s.db);
   const viewMode = useInwardStore((s) => s.viewMode);
   const activePageId = useInwardStore((s) => s.activePageId);
+  const zoomedBlockId = useInwardStore((s) => s.zoomedBlockId);
   const deviceOverride = useInwardStore((s) => s.deviceOverride);
   const openJournals = useInwardStore((s) => s.openJournals);
-  const openTasks = useInwardStore((s) => s.openTasks);
-  const openAllPages = useInwardStore((s) => s.openAllPages);
+  const toggleFavoriteNode = useInwardStore((s) => s.toggleFavoriteNode);
   const openPageById = useInwardStore((s) => s.openPageById);
   const setSearchOpen = useInwardStore((s) => s.setSearchOpen);
   const rightSidebarOpen = useInwardStore((s) => s.rightSidebarOpen);
@@ -46,13 +60,74 @@ export const App: React.FC = () => {
   const toastMessage = useInwardStore((s) => s.toastMessage);
 
   const [leftSidebarOpen, setLeftSidebarOpen] = useState(true);
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [leftSidebarWidth, setLeftSidebarWidth] = useState<number>(() => {
+    if (typeof window === 'undefined') return 224;
+    const saved = Number(window.localStorage.getItem('inward_left_sidebar_width'));
+    return Number.isFinite(saved) && saved >= 180 && saved <= 420 ? saved : 224;
+  });
   const [windowWidth, setWindowWidth] = useState(
     typeof window !== 'undefined' ? window.innerWidth : 1200,
   );
+  const desktopMainRef = useRef<HTMLElement | null>(null);
+  const [marqueeRect, setMarqueeRect] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
+
+  const startResizeLeftSidebar = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const startX = e.clientX;
+    const startW = leftSidebarWidth;
+    let latestW = startW;
+    document.body.style.userSelect = 'none';
+    document.body.style.cursor = 'col-resize';
+
+    const onMove = (ev: PointerEvent) => {
+      latestW = Math.max(180, Math.min(420, Math.round(startW + (ev.clientX - startX))));
+      setLeftSidebarWidth(latestW);
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      document.body.style.userSelect = '';
+      document.body.style.cursor = '';
+      try {
+        window.localStorage.setItem('inward_left_sidebar_width', String(latestW));
+      } catch {
+        // ignore storage errors
+      }
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
 
   useEffect(() => {
     void init();
   }, [init]);
+
+  // Background auto-sync on window focus, online reconnect, and periodic 30s poll
+  useEffect(() => {
+    if (!ready) return;
+    const triggerIfEnabled = () => {
+      const s = useInwardStore.getState();
+      if (s.syncConfig.provider !== 'none' && s.syncConfig.autoSync) {
+        void s.syncNow(false);
+      }
+    };
+    triggerIfEnabled();
+    const timer = setInterval(triggerIfEnabled, 30000);
+    window.addEventListener('focus', triggerIfEnabled);
+    window.addEventListener('online', triggerIfEnabled);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('focus', triggerIfEnabled);
+      window.removeEventListener('online', triggerIfEnabled);
+    };
+  }, [ready]);
 
   useEffect(() => {
     const onResize = () => setWindowWidth(window.innerWidth);
@@ -60,16 +135,34 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
-  // Global shortcuts: Escape clear focus/selection, Ctrl/Cmd+K search, Ctrl/Cmd+Z undo/redo, Alt+←/→ back/forward
+  // Global shortcuts & outliner block selection/clipboard:
+  // Escape clear focus/selection, Ctrl+A upward selection, Ctrl+C/X/V copy/cut/paste,
+  // Backspace/Delete remove selected blocks, Ctrl+K search, Ctrl+Z undo/redo, Alt+←/→ back/forward
   useEffect(() => {
+    const isEditableElement = (el: Element | null): boolean => {
+      if (!el) return false;
+      const tag = el.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+      if ((el as HTMLElement).isContentEditable) return true;
+      return Boolean(el.closest('[contenteditable="true"]'));
+    };
+
+    const hasOpenModal = (s: ReturnType<typeof useInwardStore.getState>) =>
+      s.searchOpen || s.exportOpen || s.trashOpen || s.syncOpen;
+
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      const state = useInwardStore.getState();
+      const modalOpen = hasOpenModal(state);
+      const inEditable = isEditableElement(document.activeElement);
+
       if (e.key === 'Escape') {
-        const state = useInwardStore.getState();
-        if (!state.searchOpen && !state.exportOpen && state.activeBlockId) {
+        if (!modalOpen && (state.selectedBlockIds.length > 0 || state.activeBlockId)) {
           selectBlock(null);
         }
         return;
       }
+
       if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
         if (e.key === 'ArrowLeft') {
           e.preventDefault();
@@ -82,12 +175,47 @@ export const App: React.FC = () => {
           return;
         }
       }
+
+      // Block-selection mode keys (without Ctrl/Meta/Alt):
+      // Delete/Backspace to delete, Enter to edit, Shift+↑/↓ to extend selection, Tab/Shift+Tab to batch indent/outdent
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && !modalOpen && !inEditable) {
+        if (
+          e.shiftKey &&
+          (e.key === 'ArrowUp' || e.key === 'ArrowDown') &&
+          (state.selectedBlockIds.length > 0 || state.activeBlockId)
+        ) {
+          e.preventDefault();
+          state.extendBlockSelectionByStep(e.key === 'ArrowDown' ? 'down' : 'up');
+          return;
+        }
+        if (e.key === 'Tab' && state.selectedBlockIds.length > 0) {
+          e.preventDefault();
+          if (e.shiftKey) state.outdentSelectedBlocks();
+          else state.indentSelectedBlocks();
+          return;
+        }
+        if (
+          (e.key === 'Backspace' || e.key === 'Delete') &&
+          state.selectedBlockIds.length > 0
+        ) {
+          e.preventDefault();
+          state.deleteSelectedBlocks();
+          return;
+        }
+        if (e.key === 'Enter' && state.selectedBlockIds.length === 1) {
+          e.preventDefault();
+          state.startEditingBlock(state.selectedBlockIds[0]);
+          return;
+        }
+      }
+
       const mod = e.ctrlKey || e.metaKey;
       if (!mod) return;
       const key = e.key.toLowerCase();
       const inPlainInput =
         document.activeElement?.tagName === 'TEXTAREA' ||
         document.activeElement?.tagName === 'INPUT';
+
       if (key === 'k') {
         e.preventDefault();
         setSearchOpen(true);
@@ -95,18 +223,161 @@ export const App: React.FC = () => {
         e.preventDefault();
         if (e.shiftKey) redo();
         else undo();
+      } else if (key === 'a' && !e.shiftKey && !e.altKey && !modalOpen && !inEditable) {
+        e.preventDefault();
+        state.expandBlockSelection();
+      } else if (
+        key === 'c' &&
+        !e.shiftKey &&
+        !e.altKey &&
+        !modalOpen &&
+        !inEditable &&
+        state.selectedBlockIds.length > 0 &&
+        !window.getSelection()?.toString()
+      ) {
+        e.preventDefault();
+        state.copySelectedBlocks();
+      } else if (
+        key === 'x' &&
+        !e.shiftKey &&
+        !e.altKey &&
+        !modalOpen &&
+        !inEditable &&
+        state.selectedBlockIds.length > 0
+      ) {
+        e.preventDefault();
+        state.cutSelectedBlocks();
+      } else if (e.key === 'Backspace' && e.shiftKey && !inPlainInput && !modalOpen) {
+        if (state.selectedBlockIds.length > 0 && !inEditable) {
+          e.preventDefault();
+          state.deleteSelectedBlocks();
+        } else if (state.activeBlockId && !state.isEditingBlock) {
+          e.preventDefault();
+          state.removeBlock(state.activeBlockId);
+        }
       }
     };
+
+    const onCopy = (e: ClipboardEvent) => {
+      if (e.defaultPrevented || isSyntheticClipboardCopy()) return;
+      const state = useInwardStore.getState();
+      if (
+        hasOpenModal(state) ||
+        isEditableElement(document.activeElement) ||
+        state.selectedBlockIds.length === 0 ||
+        window.getSelection()?.toString()
+      ) {
+        return;
+      }
+      e.preventDefault();
+      state.copySelectedBlocks(e.clipboardData);
+    };
+
+    const onCut = (e: ClipboardEvent) => {
+      if (e.defaultPrevented || isSyntheticClipboardCopy()) return;
+      const state = useInwardStore.getState();
+      if (
+        hasOpenModal(state) ||
+        isEditableElement(document.activeElement) ||
+        state.selectedBlockIds.length === 0
+      ) {
+        return;
+      }
+      e.preventDefault();
+      state.cutSelectedBlocks(e.clipboardData);
+    };
+
+    const onPaste = (e: ClipboardEvent) => {
+      if (e.defaultPrevented) return;
+      const state = useInwardStore.getState();
+      if (hasOpenModal(state) || isEditableElement(document.activeElement)) {
+        return;
+      }
+      const { payload, plainText } = readBlocksFromClipboardData(e.clipboardData);
+      if (!payload && !plainText.trim()) return;
+      if (state.pasteNodesIntoSelection({ payload, plainText })) {
+        e.preventDefault();
+      }
+    };
+
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('copy', onCopy);
+    window.addEventListener('cut', onCut);
+    window.addEventListener('paste', onPaste);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('copy', onCopy);
+      window.removeEventListener('cut', onCut);
+      window.removeEventListener('paste', onPaste);
+    };
   }, [setSearchOpen, undo, redo, goBack, goForward, selectBlock]);
 
   const handleBlankAreaMouseDown = (e: React.MouseEvent<HTMLElement>) => {
     const target = e.target as HTMLElement | null;
     if (!target || target.closest('[data-block-interactive="true"]')) return;
-    if (useInwardStore.getState().activeBlockId) {
+    const st = useInwardStore.getState();
+    if (st.activeBlockId || st.selectedBlockIds.length > 0) {
       selectBlock(null);
     }
+    if (st.mobileComposerMode.kind === 'reply') {
+      st.setMobileComposerMode({ kind: 'create' });
+    }
+
+    // Desktop marquee box-selection when dragging from blank canvas or margins
+    if (
+      e.button !== 0 ||
+      !desktopMainRef.current ||
+      target.closest('button, input, textarea, select, a, table, [data-no-marquee="true"]')
+    ) {
+      return;
+    }
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let dragging = false;
+
+    const onMove = (ev: MouseEvent) => {
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      if (!dragging && Math.hypot(dx, dy) < 6) return;
+      if (!dragging) {
+        dragging = true;
+        document.body.style.userSelect = 'none';
+      }
+      const left = Math.min(startX, ev.clientX);
+      const top = Math.min(startY, ev.clientY);
+      const width = Math.abs(dx);
+      const height = Math.abs(dy);
+      setMarqueeRect({ left, top, width, height });
+
+      const container = desktopMainRef.current;
+      if (!container) return;
+      const right = left + width;
+      const bottom = top + height;
+      const els = container.querySelectorAll<HTMLElement>('[data-marquee-block-id]');
+      const hitIds: string[] = [];
+      els.forEach((el) => {
+        const id = el.dataset.marqueeBlockId;
+        if (!id) return;
+        const r = el.getBoundingClientRect();
+        if (r.bottom >= top && r.top <= bottom && r.right >= left && r.left <= right) {
+          hitIds.push(id);
+        }
+      });
+      useInwardStore.getState().setSelectedBlocks(hitIds);
+    };
+
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      if (dragging) {
+        document.body.style.userSelect = '';
+        setMarqueeRect(null);
+      }
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
   };
 
   const isMobile =
@@ -115,10 +386,14 @@ export const App: React.FC = () => {
   const isSimulatedMobileFrame = deviceOverride === 'mobile' && windowWidth >= 768;
   const canSwitchDevice = windowWidth >= 768;
 
-  const pages = useMemo(
-    () => getAllNonJournalPages({ version: 1, pages: dbPages, blocks: {} }),
-    [dbPages],
-  );
+  const pages = useMemo(() => getNonJournalRootNodes(db), [db]);
+  const favoritedNodes = useMemo(() => getFavoritedNodes(db), [db]);
+
+  const activeCanvasNode: InwardNode | null =
+    viewMode === 'page'
+      ? (zoomedBlockId ? db.nodes[zoomedBlockId] : activePageId ? db.nodes[activePageId] : null) ??
+        null
+      : null;
 
   if (!ready) {
     return <div className="h-full" />;
@@ -145,6 +420,22 @@ export const App: React.FC = () => {
         <ArrowRight size={16} />
       </button>
     </div>
+  );
+
+  const favoriteToggleButton = activeCanvasNode && !activeCanvasNode.deletedAt && (
+    <button
+      type="button"
+      onClick={() => toggleFavoriteNode(activeCanvasNode.id)}
+      title={activeCanvasNode.favorited ? '取消收藏' : '收藏到左侧栏'}
+      aria-label={activeCanvasNode.favorited ? '取消收藏' : '收藏到左侧栏'}
+      className={`rounded-md p-1.5 transition-colors hover:bg-stone-200/60 ${
+        activeCanvasNode.favorited
+          ? 'text-amber-500 hover:text-amber-600'
+          : 'text-stone-400 hover:text-amber-500'
+      }`}
+    >
+      <Star size={16} fill={activeCanvasNode.favorited ? 'currentColor' : 'none'} />
+    </button>
   );
 
   const homeButton = (
@@ -184,12 +475,30 @@ export const App: React.FC = () => {
           : 'w-full'
       }`}
     >
-      <header className="flex h-12 shrink-0 items-center justify-between px-3">
-        <div className="flex items-center gap-1.5">
+      <header className="flex h-12 shrink-0 items-center justify-between px-2.5">
+        <div className="flex items-center gap-0.5">
+          <button
+            type="button"
+            onClick={() => setMobileDrawerOpen(true)}
+            title="菜单"
+            aria-label="打开菜单"
+            className="rounded-md p-1.5 text-stone-500 transition-colors active:bg-stone-200/70"
+          >
+            <PanelLeft size={18} />
+          </button>
           {navHistoryButtons}
-          <span className="text-[15px] font-semibold tracking-tight text-stone-900">Inward</span>
         </div>
         <div className="flex items-center gap-0.5">
+          <button
+            type="button"
+            onClick={() => setSearchOpen(true)}
+            title="搜索"
+            aria-label="搜索"
+            className="rounded-md p-1.5 text-stone-500 transition-colors active:bg-stone-200/70"
+          >
+            <Search size={16} />
+          </button>
+          {favoriteToggleButton}
           {homeButton}
           {rightSidebarButton}
           <SettingsMenu isMobile={true} canSwitchDevice={canSwitchDevice} />
@@ -198,121 +507,273 @@ export const App: React.FC = () => {
 
       <main
         onMouseDown={handleBlankAreaMouseDown}
-        className="flex-1 overflow-y-auto [scrollbar-gutter:stable]"
+        className="flex-1 overflow-x-hidden overflow-y-auto [scrollbar-gutter:stable]"
       >
         <PageEditorView isMobile={true} />
       </main>
 
+      {/* Mobile Left Navigation Drawer (Favorites + Recent Pages) */}
+      {mobileDrawerOpen && (
+        <div
+          className={`${
+            isSimulatedMobileFrame ? 'absolute' : 'fixed'
+          } inset-0 z-40 flex bg-black/25 backdrop-blur-[1px]`}
+          onClick={() => setMobileDrawerOpen(false)}
+        >
+          <aside
+            className="flex h-full w-[78%] max-w-[280px] flex-col bg-[#f6f4f0] shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex h-12 shrink-0 items-center justify-between px-3.5">
+              <button
+                type="button"
+                onClick={() => {
+                  openJournals();
+                  setMobileDrawerOpen(false);
+                }}
+                className="flex items-center gap-1.5 rounded-md px-1.5 py-1 text-[13px] font-medium text-stone-700 active:bg-stone-200/70"
+              >
+                <Home size={15} />
+                <span>今日日记</span>
+              </button>
+              <button
+                type="button"
+                aria-label="关闭菜单"
+                onClick={() => setMobileDrawerOpen(false)}
+                className="rounded-md p-1.5 text-stone-400 active:bg-stone-200/70"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            {favoritedNodes.length > 0 && (
+              <div className="mt-1 px-2">
+                <div className="mb-1 px-2.5 text-[11px] font-medium text-stone-400">收藏</div>
+                <div className="space-y-0.5">
+                  {favoritedNodes.map((node) => {
+                    const isActive =
+                      viewMode === 'page' &&
+                      ((node.parentId !== null && zoomedBlockId === node.id) ||
+                        (node.parentId === null &&
+                          activePageId === node.id &&
+                          !zoomedBlockId));
+                    const label = getNodeDisplayTitle(node) || '未命名节点';
+                    return (
+                      <button
+                        key={node.id}
+                        type="button"
+                        onClick={() => {
+                          openPageById(node.id);
+                          setMobileDrawerOpen(false);
+                        }}
+                        className={`flex w-full items-center rounded-md px-2.5 py-2 text-left text-[13.5px] transition-colors ${
+                          isActive
+                            ? 'bg-stone-200/75 font-medium text-stone-900'
+                            : 'text-stone-700 active:bg-stone-200/60'
+                        }`}
+                      >
+                        <span className="truncate">
+                          <RichInlineContent
+                            content={label}
+                            stripTodoPrefix={false}
+                            inlineOnly={true}
+                            interactiveLinks={false}
+                          />
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <div className="mt-4 flex-1 overflow-y-auto px-2 pb-6">
+              <div className="mb-1 px-2.5 text-[11px] font-medium text-stone-400">最近</div>
+              <div className="space-y-0.5">
+                {pages.map((p) => (
+                  <div
+                    key={p.id}
+                    className={`flex items-center rounded-md transition-colors ${
+                      viewMode === 'page' && activePageId === p.id && !zoomedBlockId
+                        ? 'bg-stone-200/75 font-medium text-stone-900'
+                        : 'text-stone-700 active:bg-stone-200/60'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        openPageById(p.id);
+                        setMobileDrawerOpen(false);
+                      }}
+                      className="flex min-w-0 flex-1 items-center px-2.5 py-2 text-left text-[13.5px]"
+                    >
+                      <span className="truncate">
+                        <RichInlineContent
+                          content={p.content}
+                          stripTodoPrefix={false}
+                          inlineOnly={true}
+                          interactiveLinks={false}
+                        />
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      title="删除"
+                      aria-label={`删除 ${p.content}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        confirmAndDeletePage(p.id);
+                      }}
+                      className="mr-1 shrink-0 rounded p-1.5 text-stone-400 active:bg-rose-50 active:text-rose-600"
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </aside>
+        </div>
+      )}
+
       <RightSidebar isMobile={true} isSimulatedMobileFrame={isSimulatedMobileFrame} />
 
-      <nav
-        className="safe-bottom fixed bottom-0 left-0 right-0 z-20 flex h-14 items-center justify-around border-t border-stone-200/80 bg-[#fbfaf8]/95 backdrop-blur"
-        style={isSimulatedMobileFrame ? { position: 'absolute' } : undefined}
-      >
-        {[
-          { label: '日记', icon: <Calendar size={20} />, active: viewMode === 'journals', onClick: openJournals },
-          { label: '任务', icon: <CheckSquare size={20} />, active: viewMode === 'tasks', onClick: openTasks },
-          { label: '页面', icon: <BookOpen size={20} />, active: viewMode === 'all-pages', onClick: openAllPages },
-          { label: '搜索', icon: <Search size={20} />, active: false, onClick: () => setSearchOpen(true) },
-        ].map((tab) => (
-          <button
-            key={tab.label}
-            type="button"
-            onClick={tab.onClick}
-            className={`flex flex-col items-center gap-0.5 px-6 py-1 text-[11px] ${
-              tab.active ? 'text-stone-900' : 'text-stone-400'
-            }`}
-          >
-            {tab.icon}
-            <span>{tab.label}</span>
-          </button>
-        ))}
-      </nav>
+      <MobileChatComposer isSimulatedMobileFrame={isSimulatedMobileFrame} />
     </div>
   );
 
-  const navItemClass = (active: boolean) =>
-    `flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left text-[13px] transition-colors ${
-      active
-        ? 'bg-stone-200/70 font-medium text-stone-900'
-        : 'text-stone-600 hover:bg-stone-200/50 hover:text-stone-900'
-    }`;
+  const isTauriDesktop =
+    typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window && !isMobile;
 
   const renderDesktopShell = () => (
-    <div className="flex h-full w-full overflow-hidden bg-[#fbfaf8]">
+    <div className="relative flex h-full w-full overflow-hidden bg-[#fbfaf8]">
+      {isTauriDesktop && <DesktopWindowControls />}
       {leftSidebarOpen && (
-        <aside className="flex w-56 shrink-0 flex-col border-r border-stone-200/70 bg-[#f6f4f0]">
-          <div className="flex h-12 items-center px-4">
-            <button
-              type="button"
-              onClick={openJournals}
-              className="text-[15px] font-semibold tracking-tight text-stone-900 hover:text-stone-600"
-            >
-              Inward
-            </button>
-          </div>
-
-          <div className="space-y-0.5 px-2">
-            <button
-              type="button"
-              onClick={() => setSearchOpen(true)}
-              className="flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left text-[13px] text-stone-500 hover:bg-stone-200/50 hover:text-stone-900"
-            >
-              <Search size={15} />
-              <span className="flex-1">搜索</span>
-              <kbd className="text-[11px] text-stone-400">Ctrl K</kbd>
-            </button>
-            <button
-              type="button"
-              onClick={openJournals}
-              className={navItemClass(viewMode === 'journals')}
-            >
-              <Calendar size={15} />
-              <span>日记</span>
-            </button>
-            <button
-              type="button"
-              onClick={openTasks}
-              className={navItemClass(viewMode === 'tasks')}
-            >
-              <CheckSquare size={15} />
-              <span>任务</span>
-            </button>
-            <button
-              type="button"
-              onClick={openAllPages}
-              className={navItemClass(viewMode === 'all-pages')}
-            >
-              <BookOpen size={15} />
-              <span>所有页面</span>
-            </button>
-          </div>
+        <aside
+          style={{ width: `${leftSidebarWidth}px` }}
+          className="relative flex h-full shrink-0 flex-col border-r border-stone-200/70 bg-[#f6f4f0]"
+        >
+          <div
+            data-tauri-drag-region
+            className="h-3.5 shrink-0 select-none"
+          />
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            title="拖拽调整左侧栏宽度，双击重置"
+            onPointerDown={startResizeLeftSidebar}
+            onDoubleClick={() => {
+              setLeftSidebarWidth(224);
+              try {
+                window.localStorage.removeItem('inward_left_sidebar_width');
+              } catch {
+                // ignore
+              }
+            }}
+            className="absolute top-0 right-0 bottom-0 z-30 w-1.5 cursor-col-resize bg-transparent transition-colors hover:bg-amber-400/60 active:bg-amber-500/80"
+          />
+          {favoritedNodes.length > 0 && (
+            <div className="mt-1 px-2">
+              <div className="mb-1 px-2.5 text-[11px] font-medium text-stone-400">收藏</div>
+              <div className="space-y-0.5">
+                {favoritedNodes.map((node) => {
+                  const isActive =
+                    viewMode === 'page' &&
+                    ((node.parentId !== null && zoomedBlockId === node.id) ||
+                      (node.parentId === null &&
+                        activePageId === node.id &&
+                        !zoomedBlockId));
+                  const label = getNodeDisplayTitle(node) || '未命名节点';
+                  return (
+                    <div
+                      key={node.id}
+                      className={`group flex items-center rounded-md transition-colors ${
+                        isActive
+                          ? 'bg-stone-200/70 font-medium text-stone-900'
+                          : 'text-stone-600 hover:bg-stone-200/50 hover:text-stone-900'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => openPageById(node.id)}
+                        className="flex min-w-0 flex-1 items-center px-2.5 py-1.5 text-left text-[13px]"
+                      >
+                        <span className="truncate">
+                          <RichInlineContent
+                            content={label}
+                            stripTodoPrefix={false}
+                            inlineOnly={true}
+                            interactiveLinks={false}
+                          />
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        title="取消收藏"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleFavoriteNode(node.id);
+                        }}
+                        className="mr-1 shrink-0 rounded p-1 text-amber-500 opacity-0 transition-opacity hover:bg-stone-200/70 group-hover:opacity-100 focus:opacity-100"
+                      >
+                        <Star size={11} fill="currentColor" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           <div className="mt-5 flex-1 overflow-y-auto px-2 pb-4">
             <div className="mb-1 px-2.5 text-[11px] font-medium text-stone-400">最近</div>
             {pages.map((p) => (
-              <button
+              <div
                 key={p.id}
-                type="button"
-                onClick={() => openPageById(p.id)}
-                className={navItemClass(viewMode === 'page' && activePageId === p.id)}
+                className={`group flex items-center rounded-md transition-colors ${
+                  viewMode === 'page' && activePageId === p.id && !zoomedBlockId
+                    ? 'bg-stone-200/70 font-medium text-stone-900'
+                    : 'text-stone-600 hover:bg-stone-200/50 hover:text-stone-900'
+                }`}
               >
-                <span className="truncate">
-                  <RichInlineContent
-                    content={p.title}
-                    stripTodoPrefix={false}
-                    inlineOnly={true}
-                    interactiveLinks={false}
-                  />
-                </span>
-              </button>
+                <button
+                  type="button"
+                  onClick={() => openPageById(p.id)}
+                  className="flex min-w-0 flex-1 items-center px-2.5 py-1.5 text-left text-[13px]"
+                >
+                  <span className="truncate">
+                    <RichInlineContent
+                      content={p.content}
+                      stripTodoPrefix={false}
+                      inlineOnly={true}
+                      interactiveLinks={false}
+                    />
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  title="删除"
+                  aria-label={`删除 ${p.content}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    confirmAndDeletePage(p.id);
+                  }}
+                  className="mr-1 shrink-0 rounded p-1 text-stone-400 opacity-0 transition-opacity hover:bg-rose-50 hover:text-rose-600 group-hover:opacity-100 focus:opacity-100"
+                >
+                  <Trash2 size={12} />
+                </button>
+              </div>
             ))}
           </div>
         </aside>
       )}
 
-      <div className="flex flex-1 flex-col overflow-hidden">
-        <header className="flex h-12 shrink-0 items-center justify-between px-3">
+      {/* Center canvas: fills remaining width between left & right sidebars */}
+      <div className="relative flex h-full min-w-0 flex-1 flex-col overflow-hidden">
+        <header
+          data-tauri-drag-region
+          className="relative z-20 flex h-12 shrink-0 items-center justify-between px-3 select-none"
+        >
           <div className="flex items-center gap-1">
             <button
               type="button"
@@ -324,7 +785,12 @@ export const App: React.FC = () => {
             </button>
             {navHistoryButtons}
           </div>
-          <div className="flex items-center gap-0.5">
+          <div
+            className={`flex items-center gap-0.5 ${
+              isTauriDesktop && !rightSidebarOpen ? 'mr-[112px]' : ''
+            }`}
+          >
+            {favoriteToggleButton}
             {homeButton}
             {rightSidebarButton}
             <SettingsMenu isMobile={false} canSwitchDevice={canSwitchDevice} />
@@ -332,11 +798,34 @@ export const App: React.FC = () => {
         </header>
 
         <main
+          ref={desktopMainRef}
           onMouseDown={handleBlankAreaMouseDown}
-          className="flex-1 overflow-y-auto [scrollbar-gutter:stable]"
+          className="inward-canvas-container flex-1 overflow-x-hidden overflow-y-auto [scrollbar-gutter:stable]"
         >
           <PageEditorView isMobile={false} />
         </main>
+
+        {marqueeRect && (
+          <div
+            style={{
+              left: marqueeRect.left,
+              top: marqueeRect.top,
+              width: marqueeRect.width,
+              height: marqueeRect.height,
+            }}
+            className="pointer-events-none fixed z-40 rounded border border-amber-500/60 bg-amber-200/20"
+          />
+        )}
+
+        <button
+          type="button"
+          onClick={() => setSearchOpen(true)}
+          title="搜索 (Ctrl + K)"
+          aria-label="搜索"
+          className="absolute right-4 bottom-4 z-30 flex h-8 w-8 items-center justify-center rounded-full border border-stone-200/80 bg-[#fbfaf8]/90 text-stone-500 shadow-xs backdrop-blur-sm transition-colors hover:border-stone-300 hover:bg-white hover:text-stone-900"
+        >
+          <Search size={14} />
+        </button>
       </div>
 
       <RightSidebar isMobile={false} />
@@ -348,6 +837,8 @@ export const App: React.FC = () => {
       {isMobile ? renderMobileShell() : renderDesktopShell()}
       <SearchModal />
       <ExportModal />
+      <TrashModal />
+      <SyncModal />
 
       {toastMessage && (
         <div className="fixed bottom-20 left-1/2 z-50 -translate-x-1/2 rounded-full bg-stone-900/90 px-4 py-2 text-xs text-white shadow-lg sm:bottom-6">

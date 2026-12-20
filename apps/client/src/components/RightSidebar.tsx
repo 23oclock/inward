@@ -1,16 +1,17 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
   ExternalLink,
   X,
 } from 'lucide-react';
-import { formatJournalDisplayTitle } from '@inward/core';
+import { getNodeDisplayTitle } from '@inward/core';
 import {
   type RightSidebarItem,
   useInwardStore,
 } from '../store/useInwardStore';
 import { BlockNode } from './BlockNode';
+import { NodeViewSection } from './NodeViewSection';
 import { RichInlineContent } from './RichInlineContent';
 
 interface RightSidebarProps {
@@ -22,42 +23,31 @@ const SidebarSection: React.FC<{
   item: RightSidebarItem;
   isMobile: boolean;
 }> = ({ item, isMobile }) => {
-  const page = useInwardStore((s) =>
-    item.type === 'page' ? s.db.pages[item.targetId] : null,
-  );
-  const block = useInwardStore((s) =>
-    item.type === 'block' ? s.db.blocks[item.targetId] : null,
-  );
-  const blockParentPage = useInwardStore((s) =>
-    item.type === 'block' && s.db.blocks[item.targetId]
-      ? s.db.pages[s.db.blocks[item.targetId].pageId]
-      : null,
-  );
+  const node = useInwardStore((s) => s.db.nodes[item.nodeId]);
+  const ownerRoot = useInwardStore((s) => {
+    const n = s.db.nodes[item.nodeId];
+    return n ? s.db.nodes[n.rootId] : null;
+  });
   const toggleRightSidebarItem = useInwardStore((s) => s.toggleRightSidebarItem);
   const closeRightSidebarItem = useInwardStore((s) => s.closeRightSidebarItem);
   const openPageById = useInwardStore((s) => s.openPageById);
   const zoomToBlock = useInwardStore((s) => s.zoomToBlock);
   const setRightSidebarOpen = useInwardStore((s) => s.setRightSidebarOpen);
 
-  if (item.type === 'page' && (!page || page.deletedAt)) return null;
-  if (item.type === 'block' && (!block || block.deletedAt)) return null;
+  if (!node || node.deletedAt) return null;
 
-  const title =
-    item.type === 'page' && page
-      ? page.isJournal && page.journalDate
-        ? formatJournalDisplayTitle(page.journalDate)
-        : page.title
-      : blockParentPage
-        ? blockParentPage.isJournal && blockParentPage.journalDate
-          ? formatJournalDisplayTitle(blockParentPage.journalDate)
-          : blockParentPage.title
-        : '引用块';
+  const isRoot = node.parentId === null;
+  const title = isRoot
+    ? getNodeDisplayTitle(node)
+    : ownerRoot
+      ? getNodeDisplayTitle(ownerRoot)
+      : '引用节点';
 
   const handleOpenInMain = () => {
-    if (item.type === 'page' && page) {
-      openPageById(page.id);
-    } else if (item.type === 'block' && block) {
-      zoomToBlock(block.id);
+    if (isRoot) {
+      openPageById(node.id);
+    } else {
+      zoomToBlock(node.id);
     }
     if (isMobile) setRightSidebarOpen(false);
   };
@@ -117,15 +107,20 @@ const SidebarSection: React.FC<{
 
       {!item.collapsed && (
         <div className={isMobile ? 'px-3' : 'pl-6 pr-4'}>
-          {item.type === 'page' && page ? (
+          {isRoot ? (
             <div>
-              {page.rootBlockIds.map((bid) => (
-                <BlockNode key={bid} blockId={bid} isMobile={isMobile} />
+              {node.viewConfig && (
+                <div className="mb-2">
+                  <NodeViewSection nodeId={node.id} isMobile={true} compact={true} />
+                </div>
+              )}
+              {node.children.map((cid) => (
+                <BlockNode key={cid} blockId={cid} isMobile={isMobile} />
               ))}
             </div>
-          ) : item.type === 'block' && block ? (
-            <BlockNode blockId={block.id} isMobile={isMobile} />
-          ) : null}
+          ) : (
+            <BlockNode blockId={node.id} isMobile={isMobile} />
+          )}
         </div>
       )}
     </section>
@@ -141,7 +136,42 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
   const setRightSidebarOpen = useInwardStore((s) => s.setRightSidebarOpen);
   const selectBlock = useInwardStore((s) => s.selectBlock);
 
+  const [width, setWidth] = useState<number>(() => {
+    if (typeof window === 'undefined') return 360;
+    const saved = Number(window.localStorage.getItem('inward_right_sidebar_width'));
+    return Number.isFinite(saved) && saved >= 260 && saved <= 760 ? saved : 360;
+  });
+
   if (!open) return null;
+
+  const startResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const startX = e.clientX;
+    const startW = width;
+    let latestW = startW;
+    const maxW = Math.max(320, Math.min(760, window.innerWidth - 360));
+    document.body.style.userSelect = 'none';
+    document.body.style.cursor = 'col-resize';
+
+    const onMove = (ev: PointerEvent) => {
+      latestW = Math.max(260, Math.min(maxW, Math.round(startW + (startX - ev.clientX))));
+      setWidth(latestW);
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      document.body.style.userSelect = '';
+      document.body.style.cursor = '';
+      try {
+        window.localStorage.setItem('inward_right_sidebar_width', String(latestW));
+      } catch {
+        // ignore storage errors
+      }
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
 
   const handleBlankMouseDown = (e: React.MouseEvent<HTMLElement>) => {
     const target = e.target as HTMLElement | null;
@@ -204,9 +234,35 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
   }
 
   return (
-    <aside className="flex h-full w-[340px] shrink-0 flex-col border-l border-stone-200/70 bg-[#f8f7f4] xl:w-[380px]">
-      <div className="flex h-12 shrink-0 items-center px-6">
-        <span className="text-[12px] font-medium text-stone-400">参考侧栏</span>
+    <aside
+      style={{ width: `${width}px` }}
+      className="relative flex h-full shrink-0 flex-col border-l border-stone-200/70 bg-[#f8f7f4]"
+    >
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        title="拖拽调整右侧栏宽度，双击重置"
+        onPointerDown={startResize}
+        onDoubleClick={() => {
+          setWidth(360);
+          try {
+            window.localStorage.removeItem('inward_right_sidebar_width');
+          } catch {
+            // ignore
+          }
+        }}
+        className="absolute top-0 left-0 bottom-0 z-30 w-1.5 cursor-col-resize bg-transparent transition-colors hover:bg-amber-400/60 active:bg-amber-500/80"
+      />
+      <div
+        data-tauri-drag-region
+        className="flex h-12 shrink-0 items-center px-6"
+      >
+        <span
+          data-tauri-drag-region
+          className="text-[12px] font-medium text-stone-400"
+        >
+          参考侧栏
+        </span>
       </div>
       {listBody}
     </aside>

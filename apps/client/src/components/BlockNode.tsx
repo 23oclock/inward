@@ -1,4 +1,5 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Calendar,
   Check,
@@ -7,19 +8,30 @@ import {
   ChevronRight,
   CircleDot,
   Clock,
+  Copy,
+  FilePlus2,
   FileText,
+  Maximize2,
+  PanelRight,
+  Plus,
   Sigma,
+  SlidersHorizontal,
   Sparkles,
+  Star,
+  Table2,
+  Trash2,
   X,
 } from 'lucide-react';
 import {
   type TodoStatus,
-  formatJournalDisplayTitle,
-  getAllActivePages,
+  DEFAULT_TASKS_VIEW_ID,
+  getAllActiveRootNodes,
+  getAncestors,
+  getNodeDisplayTitle,
   getTodayDateString,
   parseHeadingPrefix,
   parseTodoPrefix,
-  searchBlocksForRef,
+  searchNodesForRef,
   setTaskStatusInContent,
   tokenizeInline,
 } from '@inward/core';
@@ -31,6 +43,9 @@ import {
 import { TaskMetaPopover } from './TaskMetaPopover';
 import { RichInlineContent, renderRichInlineToHtml } from './RichInlineContent';
 import { renderMathToHtml } from '../utils/katexRender';
+import { PropertyCell } from './PropertyCell';
+import { AddPropertyPopover } from './NodePropertiesBar';
+import { NodeViewSection } from './NodeViewSection';
 
 interface BlockNodeProps {
   blockId: string;
@@ -52,7 +67,7 @@ interface SlashCommandItem {
   label: string;
   hint: string;
   keywords: string;
-  kind: 'status' | 'insert';
+  kind: 'status' | 'insert' | 'delete' | 'property' | 'view';
   status?: TodoStatus;
   insertText?: string;
   cursorDelta?: number;
@@ -116,6 +131,27 @@ const SLASH_COMMANDS: SlashCommandItem[] = [
     keywords: 'date today 今天 日期',
     kind: 'insert',
   },
+  {
+    id: 'embed-view',
+    label: '嵌入多维表格视图',
+    hint: 'View',
+    keywords: 'view table query database 视图 表格 查询 嵌入',
+    kind: 'view',
+  },
+  {
+    id: 'property',
+    label: '添加节点属性',
+    hint: 'Prop',
+    keywords: 'prop property field meta 属性 字段',
+    kind: 'property',
+  },
+  {
+    id: 'delete',
+    label: '删除当前节点',
+    hint: 'Del',
+    keywords: 'delete remove trash 删除 移除',
+    kind: 'delete',
+  },
 ];
 
 const MOBILE_MAX_INDENT_DEPTH = 4;
@@ -175,25 +211,25 @@ const BlockRefPill: React.FC<{
   alias?: string;
   contentStart: number;
 }> = React.memo(({ targetBlockId, alias, contentStart }) => {
-  const target = useInwardStore((s) => s.db.blocks[targetBlockId]);
+  const target = useInwardStore((s) => s.db.nodes[targetBlockId]);
   const zoomToBlock = useInwardStore((s) => s.zoomToBlock);
   const openInRightSidebar = useInwardStore((s) => s.openInRightSidebar);
 
   const fullText =
     target && !target.deletedAt
-      ? target.content.trim() || '（空块）'
-      : '（已删除的块）';
+      ? target.content.trim() || '（空节点）'
+      : '（已删除的节点）';
 
   return (
     <span
       role="button"
       data-content-start={contentStart}
-      title={`${fullText}\n（点击跳转到原块，Shift+点击在右侧边栏打开）`}
+      title={`${fullText}\n（点击跳转到原节点，Shift+点击在右侧边栏打开）`}
       onClick={(e) => {
         e.stopPropagation();
         if (!target || target.deletedAt) return;
         if (e.shiftKey) {
-          openInRightSidebar('block', targetBlockId);
+          openInRightSidebar(targetBlockId);
         } else {
           zoomToBlock(targetBlockId);
         }
@@ -224,22 +260,34 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
     isZoomRoot = false,
     threadRole = null,
   }) => {
-    const block = useInwardStore((s) => s.db.blocks[blockId]);
+    const block = useInwardStore((s) => s.db.nodes[blockId]);
     const isSelected = useInwardStore((s) => s.activeBlockId === blockId);
+    const isBlockSelected = useInwardStore((s) =>
+      s.selectedBlockIdSet.has(blockId),
+    );
     const isAncestorOfActive = useInwardStore((s) =>
       s.activeAncestorIds.has(blockId),
     );
     const activeChildIdx = useInwardStore((s) => {
       if (isZoomRoot || !s.activeAncestorIds.has(blockId)) return -1;
-      const b = s.db.blocks[blockId];
+      const b = s.db.nodes[blockId];
       if (!b || b.collapsed) return -1;
       return b.children.findIndex(
         (cid) => cid === s.activeBlockId || s.activeAncestorIds.has(cid),
       );
     });
     const isEditing = useInwardStore(
-      (s) => s.activeBlockId === blockId && s.isEditingBlock,
+      (s) => !isMobile && s.activeBlockId === blockId && s.isEditingBlock,
     );
+    const isMobileComposerTarget = useInwardStore((s) => {
+      if (!isMobile) return false;
+      const m = s.mobileComposerMode;
+      return (
+        (m.kind === 'edit' && m.nodeId === blockId) ||
+        (m.kind === 'reply' && m.parentId === blockId)
+      );
+    });
+    const setMobileComposerMode = useInwardStore((s) => s.setMobileComposerMode);
     const isDraggingSelf = useInwardStore((s) => s.draggedBlockId === blockId);
     const cursorRequest = useInwardStore((s) =>
       s.cursorRequest?.blockId === blockId ? s.cursorRequest : null,
@@ -248,6 +296,14 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
     const startEditingBlock = useInwardStore((s) => s.startEditingBlock);
     const stopEditingBlock = useInwardStore((s) => s.stopEditingBlock);
     const setActiveBlock = useInwardStore((s) => s.setActiveBlock);
+    const expandBlockSelection = useInwardStore((s) => s.expandBlockSelection);
+    const toggleBlockInSelection = useInwardStore(
+      (s) => s.toggleBlockInSelection,
+    );
+    const selectBlockRangeTo = useInwardStore((s) => s.selectBlockRangeTo);
+    const pasteNodesAtEditingBlock = useInwardStore(
+      (s) => s.pasteNodesAtEditingBlock,
+    );
     const updateBlock = useInwardStore((s) => s.updateBlock);
     const split = useInwardStore((s) => s.split);
     const mergeWithPrev = useInwardStore((s) => s.mergeWithPrev);
@@ -258,6 +314,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
     const toggleCollapseBlock = useInwardStore((s) => s.toggleCollapseBlock);
     const toggleTodo = useInwardStore((s) => s.toggleTodo);
     const cycleTaskStatus = useInwardStore((s) => s.cycleTaskStatus);
+    const openPageById = useInwardStore((s) => s.openPageById);
     const openPageByTitle = useInwardStore((s) => s.openPageByTitle);
     const openInRightSidebar = useInwardStore((s) => s.openInRightSidebar);
     const openPageTitleInRightSidebar = useInwardStore(
@@ -265,19 +322,115 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
     );
     const zoomToBlock = useInwardStore((s) => s.zoomToBlock);
     const addChildToBlock = useInwardStore((s) => s.addChildToBlock);
+    const removeBlock = useInwardStore((s) => s.removeBlock);
+    const promoteToPage = useInwardStore((s) => s.promoteToPage);
+    const toggleFavoriteNode = useInwardStore((s) => s.toggleFavoriteNode);
+    const createView = useInwardStore((s) => s.createView);
+    const setNodeProp = useInwardStore((s) => s.setNodeProp);
+    const removeNodeProp = useInwardStore((s) => s.removeNodeProp);
+    const addTagToNode = useInwardStore((s) => s.addTagToNode);
+    const removeTagFromNode = useInwardStore((s) => s.removeTagFromNode);
+    const propertyDefs = useInwardStore((s) => s.db.propertyDefs);
+    const showToast = useInwardStore((s) => s.showToast);
     const setDraggedBlockId = useInwardStore((s) => s.setDraggedBlockId);
     const dropBlock = useInwardStore((s) => s.dropBlock);
 
     const editorHandleRef = useRef<LiveBlockEditorHandle | null>(null);
     const lastTapRef = useRef<number>(0);
+    const bulletMenuRef = useRef<HTMLDivElement | null>(null);
+    const bulletMenuPortalRef = useRef<HTMLDivElement | null>(null);
+    const blockTagInputRef = useRef<HTMLInputElement | null>(null);
 
     // Drag-and-drop visual indicator
     const [dropPos, setDropPos] = useState<DropPosition>(null);
     const [taskMetaOpen, setTaskMetaOpen] = useState(false);
+    const [taskMetaAnchor, setTaskMetaAnchor] = useState<{
+      top: number;
+      bottom: number;
+      left: number;
+      right: number;
+    } | null>(null);
+    const [bulletMenuOpen, setBulletMenuOpen] = useState(false);
+    const [bulletMenuPos, setBulletMenuPos] = useState<{ left: number; top: number } | null>(
+      null,
+    );
+    const [blockPropsOpen, setBlockPropsOpen] = useState(false);
+    const [propAdderOpen, setPropAdderOpen] = useState(false);
+    const [blockTagOpen, setBlockTagOpen] = useState(false);
+    const [blockTagDraft, setBlockTagDraft] = useState('');
+    const [tagOverflowOpen, setTagOverflowOpen] = useState(false);
+    const tagOverflowRef = useRef<HTMLDivElement | null>(null);
 
-    // Mobile horizontal swipe gesture state
+    useEffect(() => {
+      if (blockTagOpen) {
+        setTagOverflowOpen(false);
+        setTimeout(() => blockTagInputRef.current?.focus(), 10);
+      }
+    }, [blockTagOpen]);
+
+    useEffect(() => {
+      if (!tagOverflowOpen) return;
+      const onPointerDown = (e: PointerEvent) => {
+        if (tagOverflowRef.current && !tagOverflowRef.current.contains(e.target as Node)) {
+          setTagOverflowOpen(false);
+        }
+      };
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === 'Escape') setTagOverflowOpen(false);
+      };
+      window.addEventListener('pointerdown', onPointerDown);
+      window.addEventListener('keydown', onKey);
+      return () => {
+        window.removeEventListener('pointerdown', onPointerDown);
+        window.removeEventListener('keydown', onKey);
+      };
+    }, [tagOverflowOpen]);
+
+    useEffect(() => {
+      if (!bulletMenuOpen) return;
+      const onPointerDown = (e: PointerEvent) => {
+        const target = e.target as Node;
+        if (
+          bulletMenuRef.current &&
+          !bulletMenuRef.current.contains(target) &&
+          (!bulletMenuPortalRef.current || !bulletMenuPortalRef.current.contains(target))
+        ) {
+          setBulletMenuOpen(false);
+        }
+      };
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === 'Escape') {
+          e.stopPropagation();
+          setBulletMenuOpen(false);
+        }
+      };
+      const onScroll = () => setBulletMenuOpen(false);
+      window.addEventListener('pointerdown', onPointerDown);
+      window.addEventListener('keydown', onKey);
+      window.addEventListener('scroll', onScroll, true);
+      return () => {
+        window.removeEventListener('pointerdown', onPointerDown);
+        window.removeEventListener('keydown', onKey);
+        window.removeEventListener('scroll', onScroll, true);
+      };
+    }, [bulletMenuOpen]);
+
+    // Mobile horizontal swipe & long-press drag-to-reorder state
     const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+    const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const touchDragActiveRef = useRef(false);
     const [swipeDelta, setSwipeDelta] = useState(0);
+    const [touchDragUi, setTouchDragUi] = useState<{
+      y: number;
+      label: string;
+      indicator?: {
+        top: number;
+        left: number;
+        width: number;
+        height: number;
+        mode: 'before' | 'after' | 'inside';
+      };
+    } | null>(null);
 
     // Unified [[ autocomplete state (Pages + Blocks)
     const [linkQuery, setLinkQuery] = useState<{
@@ -317,20 +470,17 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
       }
       const db = useInwardStore.getState().db;
       const q = linkQuery.query.trim().toLowerCase();
-      const pages: SuggestionItem[] = getAllActivePages(db)
-        .filter((p) => !p.isJournal && (!q || p.normalizedTitle.includes(q)))
+      const pages: SuggestionItem[] = getAllActiveRootNodes(db)
+        .filter((p) => !p.isJournal && (!q || (p.normalizedTitle ?? '').includes(q)))
         .slice(0, 5)
-        .map((p) => ({ kind: 'page', id: p.id, title: p.title }));
+        .map((p) => ({ kind: 'page', id: p.id, title: p.content }));
 
-      const blocks: SuggestionItem[] = searchBlocksForRef(db, q, blockId, 5).map(
-        ({ block: b, page: p }) => ({
+      const blocks: SuggestionItem[] = searchNodesForRef(db, q, blockId, 5).map(
+        ({ node: b, root: p }) => ({
           kind: 'block',
           id: b.id,
           content: b.content,
-          pageTitle:
-            p.isJournal && p.journalDate
-              ? formatJournalDisplayTitle(p.journalDate)
-              : p.title,
+          pageTitle: getNodeDisplayTitle(p),
         }),
       );
 
@@ -398,6 +548,46 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
       const startIdx = slashQuery.startIdx;
       const endIdx = slashQuery.endIdx;
       setSlashQuery(null);
+
+      if (cmd.kind === 'delete') {
+        const cleaned = (val.slice(0, startIdx) + val.slice(endIdx)).trimEnd();
+        removeBlock(blockId, cleaned);
+        return;
+      }
+
+      if (cmd.kind === 'view') {
+        const cleaned = (val.slice(0, startIdx) + val.slice(endIdx)).trimEnd();
+        const wasEmpty =
+          cleaned.trim() === '' &&
+          block.children.length === 0 &&
+          Object.keys(block.properties || {}).length === 0;
+        const created = createView({
+          name: '嵌入视图',
+          scope: 'all',
+          parentId: block.parentId,
+          afterNodeId: blockId,
+          favorited: false,
+        });
+        if (wasEmpty) {
+          removeBlock(blockId, '');
+        } else {
+          updateBlock(blockId, cleaned);
+        }
+        selectBlock(created.id);
+        return;
+      }
+
+      if (cmd.kind === 'property') {
+        const cleaned = val.slice(0, startIdx) + val.slice(endIdx);
+        if (editorHandleRef.current) {
+          editorHandleRef.current.applyReplacement(startIdx, endIdx, '', startIdx);
+        } else {
+          updateBlock(blockId, cleaned);
+        }
+        setBlockPropsOpen(true);
+        setPropAdderOpen(true);
+        return;
+      }
 
       if (cmd.kind === 'status' && cmd.status) {
         const stripped = val.slice(0, startIdx) + val.slice(endIdx);
@@ -530,12 +720,12 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
 
     const resolveBlockPreview = (refId: string) => {
       const db = useInwardStore.getState().db;
-      const target = db.blocks[refId];
+      const target = db.nodes[refId];
       if (!target || target.deletedAt) {
-        return { html: '（已删除的块）', text: '（已删除的块）' };
+        return { html: '（已删除的节点）', text: '（已删除的节点）' };
       }
       const trimmed = target.content.trim();
-      if (!trimmed) return { html: '（空块）', text: '（空块）' };
+      if (!trimmed) return { html: '（空节点）', text: '（空节点）' };
       return {
         html: renderRichInlineToHtml(target.content, db, 1),
         text: trimmed,
@@ -544,7 +734,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
 
     const handleClickBlockRef = (refId: string, shiftKey: boolean) => {
       if (shiftKey) {
-        openInRightSidebar('block', refId);
+        openInRightSidebar(refId);
       } else {
         zoomToBlock(refId);
       }
@@ -558,7 +748,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
         const prevId = visibleOrder[idx - 1];
         setActiveBlock(
           prevId,
-          Math.min(cursor, store.db.blocks[prevId]?.content.length ?? 0),
+          Math.min(cursor, store.db.nodes[prevId]?.content.length ?? 0),
         );
       }
     };
@@ -571,12 +761,27 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
         const nextId = visibleOrder[idx + 1];
         setActiveBlock(
           nextId,
-          Math.min(cursor, store.db.blocks[nextId]?.content.length ?? 0),
+          Math.min(cursor, store.db.nodes[nextId]?.content.length ?? 0),
         );
       }
     };
 
     const handlePreviewClick = (e: React.MouseEvent<HTMLDivElement>) => {
+      if (!isMobile && !isZoomRoot) {
+        if (e.ctrlKey || e.metaKey) {
+          e.preventDefault();
+          e.stopPropagation();
+          toggleBlockInSelection(blockId);
+          return;
+        }
+        if (e.shiftKey) {
+          e.preventDefault();
+          e.stopPropagation();
+          selectBlockRangeTo(blockId);
+          return;
+        }
+      }
+
       const exactOffset = resolveRawOffsetFromClick(
         e.clientX,
         e.clientY,
@@ -588,12 +793,20 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
         return;
       }
 
-      // Mobile: first tap selects (no keyboard); tapping the selected block again edits
-      if (isSelected) {
-        startEditingBlock(blockId, exactOffset);
+      // Mobile: single tap selects node for reply/action bar (without dumping text into composer);
+      // double tap opens the spacious Edit Sheet directly.
+      const now = Date.now();
+      const curMode = useInwardStore.getState().mobileComposerMode;
+      if (
+        curMode.kind === 'reply' &&
+        curMode.parentId === blockId &&
+        now - lastTapRef.current < 380
+      ) {
+        lastTapRef.current = 0;
+        setMobileComposerMode({ kind: 'edit', nodeId: blockId });
       } else {
-        lastTapRef.current = Date.now();
-        selectBlock(blockId);
+        lastTapRef.current = now;
+        setMobileComposerMode({ kind: 'reply', parentId: blockId });
       }
     };
 
@@ -641,25 +854,123 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
       }
     };
 
-    // Mobile swipe to indent (right) / outdent (left)
+    // Mobile swipe to indent (right) / outdent (left) + long-press drag to reorder
+    const cancelLongPressTimer = () => {
+      if (longPressTimerRef.current) {
+        clearTimeout(longPressTimerRef.current);
+        longPressTimerRef.current = null;
+      }
+    };
+
     const handleTouchStart = (e: React.TouchEvent) => {
       if (!isMobile || e.touches.length !== 1) return;
-      touchStartRef.current = {
-        x: e.touches[0].clientX,
-        y: e.touches[0].clientY,
-      };
+      const startX = e.touches[0].clientX;
+      const startY = e.touches[0].clientY;
+      touchStartRef.current = { x: startX, y: startY };
+
+      if (isZoomRoot || isEditing) return;
+      cancelLongPressTimer();
+      longPressTimerRef.current = setTimeout(() => {
+        touchDragActiveRef.current = true;
+        setSwipeDelta(0);
+        setDraggedBlockId(blockId);
+        try {
+          navigator.vibrate?.(18);
+        } catch {
+          // ignore unsupported vibrate
+        }
+        const dragLabel =
+          block.content.trim().replace(/^(?:TODO|DOING|WAITING|SOMEDAY|DONE|CANCELED)\s+/, '').slice(0, 26) ||
+          '移动节点';
+        setTouchDragUi({ y: startY, label: dragLabel });
+
+        let latestTarget: { id: string; mode: 'before' | 'after' | 'inside' } | null = null;
+
+        const onWindowTouchMove = (ev: TouchEvent) => {
+          if (!touchDragActiveRef.current || ev.touches.length !== 1) return;
+          ev.preventDefault();
+          const touch = ev.touches[0];
+          const cy = touch.clientY;
+          const allEls = document.querySelectorAll<HTMLElement>('[data-marquee-block-id]');
+          let hit: {
+            id: string;
+            rect: DOMRect;
+            mode: 'before' | 'after' | 'inside';
+          } | null = null;
+          allEls.forEach((el) => {
+            const tid = el.dataset.marqueeBlockId;
+            if (!tid || tid === blockId) return;
+            const r = el.getBoundingClientRect();
+            if (cy >= r.top - 4 && cy <= r.bottom + 4) {
+              const ratio = (cy - r.top) / Math.max(1, r.height);
+              const mode: 'before' | 'after' | 'inside' =
+                ratio < 0.3 ? 'before' : ratio > 0.7 ? 'after' : 'inside';
+              hit = { id: tid, rect: r, mode };
+            }
+          });
+
+          if (hit) {
+            const h = hit as {
+              id: string;
+              rect: DOMRect;
+              mode: 'before' | 'after' | 'inside';
+            };
+            latestTarget = { id: h.id, mode: h.mode };
+            setTouchDragUi({
+              y: cy,
+              label: dragLabel,
+              indicator: {
+                top: h.mode === 'after' ? h.rect.bottom : h.rect.top,
+                left: h.rect.left,
+                width: h.rect.width,
+                height: h.rect.height,
+                mode: h.mode,
+              },
+            });
+          } else {
+            latestTarget = null;
+            setTouchDragUi({ y: cy, label: dragLabel });
+          }
+        };
+
+        const cleanupTouchDrag = (commitDrop: boolean) => {
+          window.removeEventListener('touchmove', onWindowTouchMove);
+          window.removeEventListener('touchend', onWindowTouchEnd);
+          window.removeEventListener('touchcancel', onWindowTouchCancel);
+          touchDragActiveRef.current = false;
+          touchStartRef.current = null;
+          setTouchDragUi(null);
+          setDraggedBlockId(null);
+          if (commitDrop && latestTarget && latestTarget.id !== blockId) {
+            dropBlock(blockId, latestTarget.id, latestTarget.mode);
+          }
+        };
+
+        const onWindowTouchEnd = () => cleanupTouchDrag(true);
+        const onWindowTouchCancel = () => cleanupTouchDrag(false);
+
+        window.addEventListener('touchmove', onWindowTouchMove, { passive: false });
+        window.addEventListener('touchend', onWindowTouchEnd);
+        window.addEventListener('touchcancel', onWindowTouchCancel);
+      }, 380);
     };
 
     const handleTouchMove = (e: React.TouchEvent) => {
       if (!isMobile || !touchStartRef.current || e.touches.length !== 1) return;
+      if (touchDragActiveRef.current) return;
       const dx = e.touches[0].clientX - touchStartRef.current.x;
       const dy = e.touches[0].clientY - touchStartRef.current.y;
+      if (Math.hypot(dx, dy) > 8) {
+        cancelLongPressTimer();
+      }
       if (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 14) {
         setSwipeDelta(Math.max(-64, Math.min(64, dx)));
       }
     };
 
     const handleTouchEnd = () => {
+      cancelLongPressTimer();
+      if (touchDragActiveRef.current) return;
       if (!isMobile || !touchStartRef.current) return;
       if (swipeDelta > 44) {
         indent(blockId);
@@ -690,7 +1001,11 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
     const bulletMarginTopPx = 4 + headingExtraOffset;
 
     return (
-      <div className={`relative ${isDraggingSelf ? 'opacity-40' : ''}`}>
+      <div
+        className={`relative transition-colors ${isDraggingSelf ? 'opacity-40' : ''} ${
+          isBlockSelected ? 'rounded-lg bg-amber-100/55' : ''
+        }`}
+      >
         {/* Degrande-style Bullet Threading: vertical pass segment for preceding siblings */}
         {threadRole === 'pass' && (
           <div
@@ -712,12 +1027,17 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
 
         <div
           data-block-interactive="true"
+          data-marquee-block-id={isZoomRoot ? undefined : blockId}
           className={`group relative flex items-start rounded-lg transition-colors ${
             dropPos === 'inside'
               ? 'bg-amber-100/70 ring-1 ring-amber-400'
-              : isMobile && isSelected && !isEditing
-                ? 'bg-stone-100/80'
-                : 'hover:bg-stone-100/50'
+              : isBlockSelected
+                ? ''
+                : isMobileComposerTarget
+                  ? 'bg-amber-50/80 ring-1 ring-amber-200/80'
+                  : isMobile && isSelected && !isEditing
+                    ? 'bg-stone-100/80'
+                    : 'hover:bg-stone-100/50'
           } ${isMobile ? 'py-1.5 px-1' : 'py-0.5 pr-1'}`}
           style={
             swipeDelta !== 0
@@ -730,6 +1050,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
           onTouchStart={handleTouchStart}
           onTouchMove={handleTouchMove}
           onTouchEnd={handleTouchEnd}
+          onTouchCancel={handleTouchEnd}
         >
           {/* Active parent vertical stem: connects bullet center to children regardless of wrapped line count */}
           {activeChildIdx !== -1 && (
@@ -748,7 +1069,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
               onClick={() => toggleCollapseBlock(blockId)}
               style={{ top: `${chevronTopPx}px` }}
               className={`absolute -left-[18px] flex h-5 w-4 items-center justify-center rounded text-stone-400 hover:bg-stone-200/70 hover:text-stone-700 transition-opacity ${
-                hasChildren
+                hasChildren || Boolean(block.viewConfig)
                   ? block.collapsed
                     ? 'opacity-100'
                     : 'opacity-0 group-hover:opacity-100'
@@ -761,53 +1082,201 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
 
           {/* Bullet dot (hidden on zoom root so it reads cleanly as the focused parent) */}
           {!isZoomRoot && (
-            <button
-              type="button"
-              draggable={!isMobile}
-              onDragStart={handleDragStart}
-              onDragEnd={() => {
-                setDraggedBlockId(null);
-                setDropPos(null);
-              }}
-              title={
-                isMobile
-                  ? hasChildren
-                    ? '点击折叠/展开子节点'
-                    : '点击选中此块'
-                  : '点击聚焦 (Zoom) · Shift+点击右侧打开 · 拖拽排序'
-              }
-              onClick={(e) => {
-                if (isMobile) {
-                  if (hasChildren) {
-                    toggleCollapseBlock(blockId);
-                  } else {
-                    selectBlock(blockId);
+            <div ref={bulletMenuRef} className="relative z-20 shrink-0">
+              <button
+                type="button"
+                draggable={!isMobile}
+                onDragStart={handleDragStart}
+                onDragEnd={() => {
+                  setDraggedBlockId(null);
+                  setDropPos(null);
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (bulletMenuOpen) {
+                    setBulletMenuOpen(false);
+                    return;
                   }
-                } else if (e.shiftKey) {
-                  openInRightSidebar('block', blockId);
-                } else {
-                  zoomToBlock(blockId);
+                  const rect = bulletMenuRef.current?.getBoundingClientRect();
+                  const menuW = 196;
+                  const menuH = 268;
+                  const left = rect
+                    ? Math.max(8, Math.min(rect.left, window.innerWidth - menuW - 8))
+                    : Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8));
+                  const top = rect
+                    ? rect.bottom + 4 + menuH > window.innerHeight
+                      ? Math.max(8, rect.top - menuH - 4)
+                      : rect.bottom + 4
+                    : Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
+                  setBulletMenuPos({ left, top });
+                  setBulletMenuOpen(true);
+                }}
+                title={
+                  isMobile
+                    ? hasChildren
+                      ? '点击折叠/展开子节点'
+                      : '点击选中此块'
+                    : '点击聚焦 (Zoom) · Ctrl/Shift+点击多选 · Alt+点击右侧打开 · 右键菜单 · 拖拽排序'
                 }
-              }}
-              style={{ marginTop: `${bulletMarginTopPx}px` }}
-              className={`relative z-20 flex shrink-0 items-center justify-center rounded-full transition-colors hover:bg-amber-100 ${
-                isMobile ? 'mr-1 h-5 w-5' : 'mr-1.5 h-5 w-5 cursor-grab active:cursor-grabbing'
-              }`}
-            >
-              <span
-                className={`block rounded-full transition-all ${
-                  block.collapsed && hasChildren
-                    ? 'h-2 w-2 bg-amber-600 ring-3 ring-amber-200'
-                    : isSelected
-                      ? 'h-2 w-2 bg-amber-600 ring-2 ring-amber-200/90'
-                      : isAncestorOfActive
-                        ? 'h-1.5 w-1.5 bg-amber-600'
-                        : isMobile && hasChildren
-                          ? 'h-2 w-2 bg-stone-500 ring-2 ring-stone-200'
-                          : 'h-1.5 w-1.5 bg-stone-400 group-hover:bg-amber-600'
+                onClick={(e) => {
+                  if (bulletMenuOpen) {
+                    setBulletMenuOpen(false);
+                    return;
+                  }
+                  if (isMobile) {
+                    if (hasChildren) {
+                      toggleCollapseBlock(blockId);
+                    } else {
+                      selectBlock(blockId);
+                    }
+                  } else if (e.ctrlKey || e.metaKey) {
+                    toggleBlockInSelection(blockId);
+                  } else if (e.shiftKey) {
+                    selectBlockRangeTo(blockId);
+                  } else if (e.altKey) {
+                    openInRightSidebar(blockId);
+                  } else {
+                    zoomToBlock(blockId);
+                  }
+                }}
+                style={{ marginTop: `${bulletMarginTopPx}px` }}
+                className={`flex items-center justify-center rounded-full transition-colors hover:bg-amber-100 ${
+                  isMobile ? 'mr-1 h-5 w-5' : 'mr-1.5 h-5 w-5 cursor-grab active:cursor-grabbing'
                 }`}
-              />
-            </button>
+              >
+                <span
+                  className={`block rounded-full transition-all ${
+                    block.collapsed && hasChildren
+                      ? 'h-2 w-2 bg-amber-600 ring-3 ring-amber-200'
+                      : isSelected || isBlockSelected
+                        ? 'h-2 w-2 bg-amber-600 ring-2 ring-amber-200/90'
+                        : isAncestorOfActive
+                          ? 'h-1.5 w-1.5 bg-amber-600'
+                          : isMobile && hasChildren
+                            ? 'h-2 w-2 bg-stone-500 ring-2 ring-stone-200'
+                            : 'h-1.5 w-1.5 bg-stone-400 group-hover:bg-amber-600'
+                  }`}
+                />
+              </button>
+
+              {bulletMenuOpen && bulletMenuPos && createPortal((() => {
+                const allBlocks = useInwardStore.getState().db.nodes;
+                let descCount = 0;
+                const stack = [...block.children];
+                const seen = new Set<string>();
+                while (stack.length > 0) {
+                  const cid = stack.pop()!;
+                  if (seen.has(cid)) continue;
+                  seen.add(cid);
+                  const child = allBlocks[cid];
+                  if (!child || child.deletedAt) continue;
+                  descCount++;
+                  for (const gcid of child.children) stack.push(gcid);
+                }
+                const menuItemClass =
+                  'flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[13px] text-stone-700 hover:bg-stone-100';
+                return (
+                  <div
+                    ref={bulletMenuPortalRef}
+                    data-block-interactive="true"
+                    style={{ left: bulletMenuPos.left, top: bulletMenuPos.top }}
+                    className="fixed z-[100] w-48 rounded-lg border border-stone-200 bg-white p-1 shadow-lg"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBulletMenuOpen(false);
+                        zoomToBlock(blockId);
+                      }}
+                      className={menuItemClass}
+                    >
+                      <Maximize2 size={14} className="text-stone-400" />
+                      <span>聚焦此节点</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBulletMenuOpen(false);
+                        openInRightSidebar(blockId);
+                      }}
+                      className={menuItemClass}
+                    >
+                      <PanelRight size={14} className="text-stone-400" />
+                      <span>在右侧栏打开</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBulletMenuOpen(false);
+                        toggleFavoriteNode(blockId);
+                      }}
+                      className={menuItemClass}
+                    >
+                      <Star
+                        size={14}
+                        className={block.favorited ? 'text-amber-500' : 'text-stone-400'}
+                        fill={block.favorited ? 'currentColor' : 'none'}
+                      />
+                      <span>{block.favorited ? '取消收藏' : '收藏到左侧栏'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBulletMenuOpen(false);
+                        setBlockPropsOpen(true);
+                        setPropAdderOpen(true);
+                      }}
+                      className={menuItemClass}
+                    >
+                      <SlidersHorizontal size={14} className="text-stone-400" />
+                      <span>添加属性</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBulletMenuOpen(false);
+                        promoteToPage(blockId);
+                      }}
+                      className={menuItemClass}
+                    >
+                      <FilePlus2 size={14} className="text-stone-400" />
+                      <span>{block.viewConfig ? '提升为独立视图' : '提升为独立页面'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBulletMenuOpen(false);
+                        void navigator.clipboard
+                          ?.writeText(`[[${blockId}]]`)
+                          .then(() => showToast('已复制块引用'))
+                          .catch(() => showToast('复制失败'));
+                      }}
+                      className={menuItemClass}
+                    >
+                      <Copy size={14} className="text-stone-400" />
+                      <span>复制块引用</span>
+                    </button>
+                    <div className="my-1 h-px bg-stone-100" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBulletMenuOpen(false);
+                        removeBlock(blockId);
+                      }}
+                      className={`${menuItemClass} text-rose-600 hover:bg-rose-50`}
+                    >
+                      <Trash2 size={14} className="text-rose-400" />
+                      <span className="flex-1">删除节点</span>
+                      {descCount > 0 && (
+                        <span className="text-[11px] text-rose-400">+{descCount}</span>
+                      )}
+                    </button>
+                  </div>
+                );
+              })(), document.body)}
+            </div>
           )}
 
           {/* Compact depth indicator when mobile indentation is clamped */}
@@ -817,11 +1286,75 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
             </span>
           )}
 
-          {/* Block content */}
+          {/* Block content + persistent right-margin tag rail (visible in BOTH preview & edit modes) */}
           <div className="relative min-w-0 flex-1">
-            {isEditing ? (
-              <>
-                <LiveBlockEditor
+            {(() => {
+              const inlineTagKeys = new Set<string>();
+              const liftedTags: string[] = [];
+              const seenTags = new Set<string>();
+              const hasAutoTaskTag = !isZoomRoot && Boolean(todoStatus);
+              if (hasAutoTaskTag) {
+                seenTags.add('任务');
+                liftedTags.push('任务');
+              }
+              for (const tok of tokens) {
+                if (tok.type === 'tag') {
+                  const key = tok.tag.toLowerCase();
+                  inlineTagKeys.add(key);
+                  if (!isEditing && !seenTags.has(key)) {
+                    seenTags.add(key);
+                    liftedTags.push(tok.tag);
+                  }
+                }
+              }
+              for (const t of block.tags) {
+                const key = t.toLowerCase();
+                if (isEditing && inlineTagKeys.has(key)) continue;
+                if (!seenTags.has(key)) {
+                  seenTags.add(key);
+                  liftedTags.push(t);
+                }
+              }
+              const blockPropCount = Object.keys(block.properties || {}).length;
+              const hasVisibleTags = liftedTags.length > 0 || blockTagOpen;
+
+              const commitBlockTag = (raw: string) => {
+                const clean = raw.trim().replace(/^#+/, '');
+                if (clean) {
+                  addTagToNode(blockId, clean);
+                }
+                setBlockTagDraft('');
+                setBlockTagOpen(false);
+              };
+
+              const suggestedBlockTags = blockTagOpen
+                ? (() => {
+                    const curDb = useInwardStore.getState().db;
+                    const q = blockTagDraft.trim().toLowerCase();
+                    return getAllActiveRootNodes(curDb)
+                      .filter(
+                        (r) =>
+                          !r.isJournal &&
+                          !r.isSystem &&
+                          !seenTags.has((r.normalizedTitle ?? '').toLowerCase()) &&
+                          (!q || (r.normalizedTitle ?? '').includes(q)),
+                      )
+                      .sort(
+                        (a, b) =>
+                          (b.schemaPropertyIds?.length ?? 0) -
+                          (a.schemaPropertyIds?.length ?? 0),
+                      )
+                      .slice(0, 6);
+                  })()
+                : [];
+
+              const MAX_INLINE_RAIL_TAGS = 2;
+              const visibleInlineTags = liftedTags.slice(0, MAX_INLINE_RAIL_TAGS);
+              const overflowTagCount = Math.max(0, liftedTags.length - MAX_INLINE_RAIL_TAGS);
+
+              const mainNodeBody = isEditing ? (
+                <div className="relative min-w-0 flex-1">
+                  <LiveBlockEditor
                   value={block.content}
                   cursorOffset={cursorRequest?.offset}
                   cursorSeq={cursorRequest?.seq}
@@ -862,6 +1395,11 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                   onEscape={() => selectBlock(null)}
                   onToggleTodo={() => toggleTodo(blockId)}
                   onCycleTaskStatus={() => cycleTaskStatus(blockId)}
+                  onDeleteBlock={() => removeBlock(blockId)}
+                  onExpandSelection={() => expandBlockSelection(blockId)}
+                  onPasteNodes={(input) =>
+                    pasteNodesAtEditingBlock(blockId, input)
+                  }
                   resolveBlockPreview={resolveBlockPreview}
                   onClickBlockRef={handleClickBlockRef}
                   onAutocompleteKey={handleAutocompleteKey}
@@ -885,12 +1423,22 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                           applySlashCommand(cmd);
                         }}
                         className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px] ${
-                          idx === slashIdx
-                            ? 'bg-stone-100 font-medium text-stone-900'
-                            : 'text-stone-700 hover:bg-stone-50'
+                          cmd.kind === 'delete'
+                            ? idx === slashIdx
+                              ? 'bg-rose-50 font-medium text-rose-700'
+                              : 'text-rose-600 hover:bg-rose-50'
+                            : idx === slashIdx
+                              ? 'bg-stone-100 font-medium text-stone-900'
+                              : 'text-stone-700 hover:bg-stone-50'
                         }`}
                       >
-                        {cmd.kind === 'status' ? (
+                        {cmd.kind === 'delete' ? (
+                          <Trash2 size={13} className="shrink-0 text-rose-400" />
+                        ) : cmd.kind === 'view' ? (
+                          <Table2 size={13} className="shrink-0 text-amber-600" />
+                        ) : cmd.kind === 'property' ? (
+                          <SlidersHorizontal size={13} className="shrink-0 text-stone-400" />
+                        ) : cmd.kind === 'status' ? (
                           <CheckSquare size={13} className="shrink-0 text-stone-400" />
                         ) : cmd.id.startsWith('math') ? (
                           <Sigma size={13} className="shrink-0 text-amber-700" />
@@ -1015,20 +1563,28 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                     )}
                   </div>
                 )}
-              </>
-            ) : (
-              <div
-                onClick={handlePreviewClick}
-                className={`min-h-[24px] cursor-text whitespace-pre-wrap break-words ${
-                  headingLevel
-                    ? `inward-heading inward-h${headingLevel}`
-                    : 'text-[15px] leading-[24px] text-[#292524]'
-                } ${
-                  todoStatus === 'DONE' || todoStatus === 'CANCELED'
-                    ? 'inward-done'
-                    : ''
-                }`}
-              >
+                </div>
+              ) : (
+                <div
+                  onClick={!hasVisibleTags && isMobile ? handlePreviewClick : undefined}
+                  className={`min-h-[24px] cursor-text whitespace-pre-wrap break-words ${
+                    hasVisibleTags || !isMobile ? 'min-w-0 flex-1' : ''
+                  } ${
+                    headingLevel
+                      ? `inward-heading inward-h${headingLevel}`
+                      : 'text-[15px] leading-[24px] text-[#292524]'
+                  } ${
+                    todoStatus === 'DONE' || todoStatus === 'CANCELED'
+                      ? 'inward-done'
+                      : ''
+                  }`}
+                >
+                {block.viewConfig && !isZoomRoot && (
+                  <span className="mr-1.5 inline-flex items-center gap-1 rounded bg-stone-100 px-1.5 py-0.5 align-middle text-[11px] font-medium text-stone-500">
+                    <Table2 size={11} className="text-stone-400" />
+                    <span>视图</span>
+                  </span>
+                )}
                 {todoStatus && (
                   <>
                     <button
@@ -1099,8 +1655,14 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                 )}
 
                 {block.content === '' ? (
-                  <span className="select-none text-stone-300">
-                    {'\u200b'}
+                  <span className="select-none text-stone-300/80">
+                    {!isZoomRoot &&
+                    !block.viewConfig &&
+                    block.children.length === 0 &&
+                    (useInwardStore.getState().db.nodes[block.parentId ?? '']?.children.length ??
+                      0) === 1
+                      ? '输入内容，或按 / 调出命令...'
+                      : '\u200b'}
                   </span>
                 ) : (
                   tokens.map((tok, idx) => {
@@ -1149,24 +1711,8 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                           />
                         );
                       case 'tag':
-                        return (
-                          <span
-                            key={idx}
-                            role="button"
-                            data-content-start={tok.contentStart}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              if (e.shiftKey) {
-                                openPageTitleInRightSidebar(tok.tag);
-                              } else {
-                                openPageByTitle(tok.tag);
-                              }
-                            }}
-                            className="inward-tag"
-                          >
-                            #{tok.tag}
-                          </span>
-                        );
+                        // Lifted out of inline body and rendered uniformly on the right side of the node (Logseq style)
+                        return null;
                       case 'bold':
                         return (
                           <span
@@ -1229,12 +1775,34 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                             {tok.value}
                           </span>
                         );
-                      default:
+                      default: {
+                        // Trim trailing whitespace right before trailing/adjacent lifted #tags
+                        const restTokens = tokens.slice(idx + 1);
+                        const onlyTagsOrSpacesAfter =
+                          restTokens.length > 0 &&
+                          restTokens.every(
+                            (t) =>
+                              t.type === 'tag' ||
+                              (t.type === 'text' && t.value.trim() === ''),
+                          );
+                        const prevTok = idx > 0 ? tokens[idx - 1] : null;
+                        const nextTok = idx < tokens.length - 1 ? tokens[idx + 1] : null;
+                        if (
+                          tok.value.trim() === '' &&
+                          (prevTok?.type === 'tag' || nextTok?.type === 'tag')
+                        ) {
+                          return null;
+                        }
+                        const displayVal = onlyTagsOrSpacesAfter
+                          ? tok.value.trimEnd()
+                          : tok.value;
+                        if (!displayVal) return null;
                         return (
                           <span key={idx} data-content-start={tok.contentStart}>
-                            {tok.value}
+                            {displayVal}
                           </span>
                         );
+                      }
                     }
                   })
                 )}
@@ -1249,10 +1817,19 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                         {block.scheduled && (
                           <span
                             role="button"
+                            data-task-meta-trigger="true"
                             title="点击修改计划日期、状态与优先级"
                             onMouseDown={(e) => e.preventDefault()}
                             onClick={(e) => {
                               e.stopPropagation();
+                              const r =
+                                (e.currentTarget as HTMLElement).getBoundingClientRect();
+                              setTaskMetaAnchor({
+                                top: r.top,
+                                bottom: r.bottom,
+                                left: r.left,
+                                right: r.right,
+                              });
                               setTaskMetaOpen((v) => !v);
                             }}
                             className={`inline-flex h-[18px] cursor-pointer items-center gap-0.5 rounded px-1 hover:bg-stone-200/60 ${
@@ -1271,10 +1848,19 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                         {block.deadline && (
                           <span
                             role="button"
+                            data-task-meta-trigger="true"
                             title="点击修改截止日期、状态与优先级"
                             onMouseDown={(e) => e.preventDefault()}
                             onClick={(e) => {
                               e.stopPropagation();
+                              const r =
+                                (e.currentTarget as HTMLElement).getBoundingClientRect();
+                              setTaskMetaAnchor({
+                                top: r.top,
+                                bottom: r.bottom,
+                                left: r.left,
+                                right: r.right,
+                              });
                               setTaskMetaOpen((v) => !v);
                             }}
                             className={`inline-flex h-[18px] cursor-pointer items-center gap-0.5 rounded px-1 hover:bg-stone-200/60 ${
@@ -1295,10 +1881,19 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                       !isMobile && (
                         <button
                           type="button"
+                          data-task-meta-trigger="true"
                           title="设置任务状态、日期与优先级"
                           onMouseDown={(e) => e.preventDefault()}
                           onClick={(e) => {
                             e.stopPropagation();
+                            const r =
+                              (e.currentTarget as HTMLElement).getBoundingClientRect();
+                            setTaskMetaAnchor({
+                              top: r.top,
+                              bottom: r.bottom,
+                              left: r.left,
+                              right: r.right,
+                            });
                             setTaskMetaOpen((v) => !v);
                           }}
                           className={`inline-flex h-[18px] w-[18px] items-center justify-center rounded text-stone-400 transition-opacity hover:bg-stone-200/60 hover:text-stone-700 ${
@@ -1314,11 +1909,332 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                       <TaskMetaPopover
                         blockId={blockId}
                         align="left"
+                        anchorRect={taskMetaAnchor}
                         onClose={() => setTaskMetaOpen(false)}
                       />
                     )}
                   </span>
                 )}
+              </div>
+              );
+
+              if (!hasVisibleTags && isMobile) {
+                return mainNodeBody;
+              }
+
+              return (
+                <div
+                  onClick={isEditing ? undefined : handlePreviewClick}
+                  className={`relative flex items-start justify-between gap-3 ${
+                    isEditing ? '' : 'cursor-text'
+                  }`}
+                >
+                  {mainNodeBody}
+                  <div
+                    onMouseDown={(e) => {
+                      if (isEditing && (e.target as HTMLElement)?.tagName !== 'INPUT') {
+                        e.preventDefault();
+                      }
+                    }}
+                    onClick={(e) => e.stopPropagation()}
+                    className={`${
+                      hasVisibleTags ? 'inward-tag-rail' : 'inward-tag-rail inward-tag-rail-empty'
+                    } ${
+                      blockTagOpen || tagOverflowOpen ? 'z-30' : ''
+                    } ${
+                      isMobile || blockTagOpen || tagOverflowOpen || blockPropsOpen
+                        ? 'opacity-100'
+                        : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
+                    } flex shrink-0 flex-nowrap items-center justify-end gap-1 pt-[3px] transition-opacity duration-150`}
+                  >
+                    {visibleInlineTags.map((tag) => {
+                      const isAutoTask = hasAutoTaskTag && tag === '任务';
+                      return (
+                      <span
+                        key={tag}
+                        className="group/btag inline-flex max-w-[76px] items-center gap-0.5 px-0.5 text-[12.5px] leading-[18px] text-amber-800/75 transition-colors hover:text-amber-950"
+                      >
+                        <span
+                          role="button"
+                          title={`#${tag}（点击打开标签页，Shift+点击右侧打开）`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (isAutoTask) {
+                              if (e.shiftKey) {
+                                openInRightSidebar(DEFAULT_TASKS_VIEW_ID);
+                              } else {
+                                openPageById(DEFAULT_TASKS_VIEW_ID);
+                              }
+                            } else if (e.shiftKey) {
+                              openPageTitleInRightSidebar(tag);
+                            } else {
+                              openPageByTitle(tag);
+                            }
+                          }}
+                          className="cursor-pointer truncate"
+                        >
+                          <span className="opacity-55">#</span>
+                          {tag}
+                        </span>
+                        {!isAutoTask && (
+                          <button
+                            type="button"
+                            title="移除标签"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              removeTagFromNode(blockId, tag);
+                            }}
+                            className="ml-0.5 hidden shrink-0 text-amber-600/60 hover:text-rose-600 group-hover/btag:inline-flex"
+                          >
+                            <X size={10} />
+                          </button>
+                        )}
+                      </span>
+                    );
+                    })}
+
+                    {overflowTagCount > 0 && (
+                      <div
+                        ref={tagOverflowRef}
+                        className="relative shrink-0"
+                        onMouseEnter={() => setTagOverflowOpen(true)}
+                        onMouseLeave={() => setTagOverflowOpen(false)}
+                      >
+                        <button
+                          type="button"
+                          title={`还有 ${overflowTagCount} 个标签（共 ${liftedTags.length} 个）`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setTagOverflowOpen((v) => !v);
+                          }}
+                          className="inline-flex items-center px-1 text-[11.5px] font-medium leading-[18px] text-stone-400 transition-colors hover:text-stone-700"
+                        >
+                          +{overflowTagCount}
+                        </button>
+
+                        {tagOverflowOpen && (
+                          <div className="absolute right-0 top-full z-40 pt-1">
+                            <div className="w-56 whitespace-normal rounded-xl border border-stone-200/90 bg-white p-2 shadow-lg">
+                              <div className="mb-1.5 px-0.5 text-[10.5px] font-medium text-stone-400">
+                                全部标签 ({liftedTags.length})
+                              </div>
+                              <div className="flex flex-wrap gap-1.5">
+                                {liftedTags.map((tag) => {
+                                  const isAutoTask = hasAutoTaskTag && tag === '任务';
+                                  return (
+                                  <span
+                                    key={tag}
+                                    className="group/otag inline-flex items-center gap-0.5 px-0.5 py-0.5 text-[12.5px] leading-4 text-amber-800/80 transition-colors hover:text-amber-950"
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setTagOverflowOpen(false);
+                                        if (isAutoTask) {
+                                          if (e.shiftKey) {
+                                            openInRightSidebar(DEFAULT_TASKS_VIEW_ID);
+                                          } else {
+                                            openPageById(DEFAULT_TASKS_VIEW_ID);
+                                          }
+                                        } else if (e.shiftKey) {
+                                          openPageTitleInRightSidebar(tag);
+                                        } else {
+                                          openPageByTitle(tag);
+                                        }
+                                      }}
+                                    >
+                                      <span className="opacity-55">#</span>
+                                      {tag}
+                                    </button>
+                                    {!isAutoTask && (
+                                      <button
+                                        type="button"
+                                        title="移除标签"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          removeTagFromNode(blockId, tag);
+                                        }}
+                                        className="ml-0.5 text-amber-600/55 hover:text-rose-600"
+                                      >
+                                        <X size={10} />
+                                      </button>
+                                    )}
+                                  </span>
+                                );
+                                })}
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {!isMobile &&
+                      (blockTagOpen ? (
+                        <div className="relative shrink-0" data-block-interactive="true">
+                          <input
+                            ref={blockTagInputRef}
+                            type="text"
+                            value={blockTagDraft}
+                            onChange={(e) => setBlockTagDraft(e.target.value)}
+                            onBlur={() => setTimeout(() => setBlockTagOpen(false), 150)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                                e.preventDefault();
+                                commitBlockTag(blockTagDraft);
+                              } else if (e.key === 'Escape') {
+                                e.stopPropagation();
+                                setBlockTagDraft('');
+                                setBlockTagOpen(false);
+                              }
+                            }}
+                            placeholder="添加标签..."
+                            className="w-24 rounded border border-amber-400 bg-white px-1.5 py-0.5 text-[11.5px] leading-4 text-stone-800 outline-none"
+                          />
+                          {suggestedBlockTags.length > 0 && (
+                            <div className="absolute right-0 top-full z-40 mt-1 w-44 whitespace-normal rounded-lg border border-stone-200 bg-white p-1 shadow-lg">
+                              {suggestedBlockTags.map((t) => (
+                                <button
+                                  key={t.id}
+                                  type="button"
+                                  onMouseDown={(e) => {
+                                    e.preventDefault();
+                                    commitBlockTag(t.content);
+                                  }}
+                                  className="flex w-full items-center justify-between rounded-md px-2 py-1 text-left text-xs text-stone-700 hover:bg-stone-100"
+                                >
+                                  <span className="truncate">{t.content}</span>
+                                  {(t.schemaPropertyIds?.length ?? 0) > 0 && (
+                                    <span className="text-[10px] text-amber-600">模板</span>
+                                  )}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="flex shrink-0 items-center gap-0.5">
+                          {!isZoomRoot && blockPropCount > 0 && (
+                            <button
+                              type="button"
+                              title={
+                                blockPropsOpen
+                                  ? '收起节点属性'
+                                  : `展开节点属性 (${blockPropCount})`
+                              }
+                              aria-label={blockPropsOpen ? '收起节点属性' : '展开节点属性'}
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setBlockPropsOpen((v) => !v);
+                              }}
+                              className={`inline-flex h-[19px] shrink-0 items-center gap-0.5 rounded px-1 text-[10.5px] transition-opacity hover:bg-stone-200/70 hover:text-stone-700 ${
+                                blockPropsOpen
+                                  ? 'bg-stone-200/60 text-stone-700 opacity-100'
+                                  : 'pointer-events-none text-stone-400 opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 focus:pointer-events-auto focus:opacity-100'
+                              }`}
+                            >
+                              <SlidersHorizontal size={11} />
+                              <span>{blockPropCount}</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            title="添加标签"
+                            aria-label="添加标签"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setBlockTagOpen(true);
+                            }}
+                            className="pointer-events-none inline-flex h-[19px] w-[19px] shrink-0 items-center justify-center rounded text-stone-400 opacity-0 transition-opacity hover:bg-stone-200/70 hover:text-stone-700 group-hover:pointer-events-auto group-hover:opacity-100 focus:pointer-events-auto focus:opacity-100"
+                          >
+                            <Plus size={12} />
+                          </button>
+                        </div>
+                      ))}
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* Custom property strip: hidden by default for a clean outline, revealed when toggled or adding */}
+            {!isZoomRoot &&
+              ((blockPropsOpen && Object.keys(block.properties || {}).length > 0) ||
+                propAdderOpen) && (
+                <div
+                  data-block-interactive="true"
+                  onClick={(e) => e.stopPropagation()}
+                  className="relative mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px]"
+                >
+                  {Object.keys(block.properties || {}).map((propId) => {
+                    const def = propertyDefs[propId];
+                    if (!def) return null;
+                    return (
+                      <div
+                        key={propId}
+                        className="group/bprop inline-flex items-center gap-1 rounded bg-stone-100/80 px-1.5 py-0.5"
+                      >
+                        <span className="shrink-0 whitespace-nowrap text-[11px] text-stone-400">
+                          {def.name}:
+                        </span>
+                        <PropertyCell
+                          def={def}
+                          value={block.properties[propId] ?? null}
+                          compact={true}
+                          onChange={(nextVal) => setNodeProp(blockId, propId, nextVal)}
+                        />
+                        <button
+                          type="button"
+                          title="移除属性"
+                          onClick={() => removeNodeProp(blockId, propId)}
+                          className="text-stone-300 opacity-0 transition-opacity hover:text-rose-600 group-hover/bprop:opacity-100"
+                        >
+                          <X size={10} />
+                        </button>
+                      </div>
+                    );
+                  })}
+
+                  <div className="relative">
+                    <button
+                      type="button"
+                      title="添加属性"
+                      onClick={() => setPropAdderOpen((v) => !v)}
+                      className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[11px] text-stone-400 hover:bg-stone-200/60 hover:text-stone-700"
+                    >
+                      <Plus size={11} />
+                    </button>
+                    {propAdderOpen && (
+                      <AddPropertyPopover
+                        nodeId={blockId}
+                        existingPropIds={Object.keys(block.properties || {})}
+                        onClose={() => setPropAdderOpen(false)}
+                      />
+                    )}
+                  </div>
+                </div>
+              )}
+            {/* Inline embedded live multi-dimensional view when this child node carries viewConfig */}
+            {!isZoomRoot && block.viewConfig && !block.collapsed && (
+              <div
+                data-block-interactive="true"
+                onClick={(e) => e.stopPropagation()}
+                className="mt-2 mb-1 rounded-xl border border-stone-200/80 bg-[#f9f7f3] p-3"
+              >
+                <NodeViewSection
+                  nodeId={blockId}
+                  isMobile={isMobile}
+                  compact={true}
+                  excludeNodeIds={
+                    new Set<string>([
+                      blockId,
+                      block.rootId,
+                      ...getAncestors(useInwardStore.getState().db, blockId).map((a) => a.id),
+                    ])
+                  }
+                />
               </div>
             )}
           </div>
@@ -1358,6 +2274,41 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
             ))}
           </div>
         )}
+
+        {touchDragUi &&
+          typeof document !== 'undefined' &&
+          createPortal(
+            <>
+              {touchDragUi.indicator &&
+                (touchDragUi.indicator.mode === 'inside' ? (
+                  <div
+                    style={{
+                      top: touchDragUi.indicator.top,
+                      left: touchDragUi.indicator.left,
+                      width: touchDragUi.indicator.width,
+                      height: touchDragUi.indicator.height,
+                    }}
+                    className="pointer-events-none fixed z-50 rounded-lg bg-amber-200/40 ring-1 ring-amber-500"
+                  />
+                ) : (
+                  <div
+                    style={{
+                      top: touchDragUi.indicator.top - 1,
+                      left: touchDragUi.indicator.left + 12,
+                      width: Math.max(40, touchDragUi.indicator.width - 16),
+                    }}
+                    className="pointer-events-none fixed z-50 h-0.5 rounded-full bg-amber-600"
+                  />
+                ))}
+              <div
+                style={{ top: Math.max(16, touchDragUi.y - 36) }}
+                className="pointer-events-none fixed left-1/2 z-50 max-w-[82vw] -translate-x-1/2 truncate rounded-full border border-amber-300 bg-white/95 px-3 py-1 text-xs font-medium text-stone-800 shadow-lg"
+              >
+                {touchDragUi.label}
+              </div>
+            </>,
+            document.body,
+          )}
       </div>
     );
   },

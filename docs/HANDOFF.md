@@ -1,56 +1,45 @@
-# Inward 项目阶段性交接文档与演进路线图
+# Inward v2 架构全景、模块地图与原生打包/同步指南
 
 > 最后更新：2026-12-20  
-> 项目路径：`C:\Users\chuan\.gemini\antigravity\scratch\inward`
+> 项目路径：`c:\Users\chuan\Desktop\inward`
 
-## 1. 已完成功能全景
+## 1. 核心架构全景（v2）
 
 ### 1.1 核心引擎（`packages/core`，`@inward/core`）
-- **数据模型**（`src/types.ts`）：UUID 块模型、软删除（`deletedAt`）、双向引用索引（`refs` / `blockRefs` / `tags`）、任务元数据（`scheduled` / `deadline` / `priority` / `completedAt`）、统一行内 Token 模型（含 `rawStart` / `contentStart` / `rawEnd` 精确偏移映射）。
-- **大纲树与图谱引擎**（`src/engine.ts`）：
-  - 节点拆分、向前合并、缩进、反缩进（收编下方同级节点 + 保护 Zoom 根直接子节点）、上下移、拖拽排序（`before`/`after`/`inside`，含防成环与跨页移动）、折叠/展开、删除、新增子节点。
-  - 页面重命名（全局自动重写所有块中的 `[[旧标题]]` 与 `[[旧标题|别名]]`）。
-  - 反向链接查询（含祖先路径）、块引用查询、全局搜索、GTD 分桶与子任务进度统计、父子任务温和级联。
-- **语法解析器**（`src/parser.ts`）：
-  - 统一 `[[页面名]]` / `[[uuid]]` 及 `[[目标|别名]]` 解析。
-  - Markdown 六级标题 `parseHeadingPrefix`（`# ` ~ `###### `，不误伤 `#标签`）。
-  - 行内与块级公式（`$...$` / `$$...$$`，安全忽略货币如 `\$100`）、粗体、斜体、删除线、行内代码、`#标签`。
-  - GTD 六态前缀解析与状态流转（`TODO` / `DOING` / `WAITING` / `SOMEDAY` / `DONE` / `CANCELED`）。
-- **Markdown 与持久化**（`src/markdown.ts`, `src/storage.ts`, `src/seed.ts`）：
-  - Logseq 兼容 Markdown 双向导入导出（支持 `id::`、`SCHEDULED:`、`DEADLINE:`、`priority::`）。
-  - `StorageAdapter` 接口 + `IndexedDBStorageAdapter`（降级 `localStorage`）。
-  - 完整单元测试套件（`src/engine.test.ts`，12/12 通过）。
+- **统一节点数据模型**（`src/types.ts`）：`InwardDB v2` 仅保留 3 张表：`nodes`（页面、日记、标签 Supertag、大纲块、任务统一为 `InwardNode`）、`propertyDefs`、`views`。
+- **树图谱、GTD 与回收站**（`src/engine.ts`）：节点拆分/合并/缩进/反缩进/上下移/跨页拖拽、一键提升节点为独立页面（`promoteNodeToRoot`）、重命名同步重写 `[[链接]]` 与 `#标签`、GTD 六态与父子温和级联、统一软删除/恢复/彻底清理/清空回收站（保护今日日记）。
+- **多维表格与 Supertag 引擎**（`src/database.ts`）：7 种属性类型 CRUD、标签节点 `schemaPropertyIds` 模板继承、`getAllViews` / `getFavoritedViews`、统一 `queryTableRows`（`roots`/`nodes`/`tasks`/`all` 作用域、多条件 Filter、多级 Sort、Group）及新建行自动继承筛选属性。
+- **多端增量同步引擎**（`src/sync.ts`）：`mergeInwardDB`（节点/属性/视图 LWW 合并 + 父子 `children` 列表对账）、`computeDeltaSince`、`applySyncDelta`。
+- **Logseq 兼容 Markdown**（`src/markdown.ts`）：页首 `tags::` / `key:: value` 与块下缩进 `key:: value`、`SCHEDULED:`、`DEADLINE:`、`priority::`、`id::` 双向导入导出。
 
-### 1.2 客户端应用（`apps/client`，`@inward/client`）
-| 模块 | 文件路径 | 核心职责 |
+### 1.2 自建同步服务端（`apps/sync-server`，`@inward/sync-server`）
+- 零外部依赖 Node.js HTTP 服务（`src/server.ts`）：
+  - `GET /api/health`：健康检查与鉴权探测；
+  - `POST /api/sync`：支持多空间（`spaceId`）、可选 Bearer Token（`INWARD_SYNC_TOKEN`）、LWW 合并、原子写盘（`apps/sync-server/data/<spaceId>.json`）并返回增量 Delta。
+- 环境变量：`INWARD_SYNC_PORT`（默认 `8787`）、`INWARD_SYNC_HOST`（默认 `0.0.0.0`）、`INWARD_SYNC_TOKEN`（可选密钥）。
+
+### 1.3 客户端与原生壳（`apps/client`，`@inward/client`）
+| 模块 | 路径 | 核心职责 |
 | --- | --- | --- |
-| 应用壳层与导航 | `src/App.tsx` | 桌面折叠左侧栏 + 顶栏（前进/后退导航栈、主页、右侧栏开关、`•••`）、移动端 4-Tab 底部导航、全局快捷键（`Ctrl+K` / `Ctrl+Z` / `Alt+←→` / `Esc`）、空白处点击取消聚焦 |
-| 状态中心 | `src/store/useInwardStore.ts` | Zustand 状态管理、800ms IndexedDB 防抖持久化、1s 合并撤销/重做栈、浏览导航栈、`activeAncestorIds` 连线追踪、右键/拖拽状态、JSON 恢复 |
-| 页面与聚焦视图 | `src/components/PageEditorView.tsx` | 极简平铺日记流、可编辑页面主标题、Zoom 聚焦视图（面包屑 + 正文样式根节点）、所有页面列表、任务视图路由 |
-| 大纲节点 | `src/components/BlockNode.tsx` | `React.memo` 细粒度渲染、Degrande 圆角 L 型 Bullet Threading、桌面拖拽排序、标题与圆点对齐、`[[`/`【【` 与 `/`/`／`/`、` 补全、移动端两段式点击与手势缩进 |
-| 实时预览编辑器 | `src/components/LiveBlockEditor.tsx` | 按需挂载 CodeMirror 6 Live Preview、悬浮上方 KaTeX 预览、LaTeX Suite 补全与 Tab 跳转、微信输入法 `￥￥`/`￥￥￥` 数学触发、`\{` 自动配对、Markdown 标题实时预览 |
-| 公共富文本渲染 | `src/components/RichInlineContent.tsx` | React 组件 + HTML 字符串双模式渲染器，覆盖块引用、反链、面包屑、页面标题、侧边栏、任务标题、搜索结果、双链内嵌公式 |
-| LaTeX 引擎 | `src/utils/latexSuite.ts`, `src/utils/katexRender.ts` | 160+ LaTeX 常用命令目录、带缓存的 KaTeX 渲染器、公式区间识别、Tab 缩写展开与智能跳出 |
-| GTD 任务系统 | `src/components/TasksView.tsx`, `src/components/TaskMetaPopover.tsx` | 6 Tab 标准 GTD 工作流、今日/后续分割、底部快速收集栏、紧凑元数据浮层、原位展开子任务树与进度徽章 |
-| 反向链接 | `src/components/LinkedReferences.tsx` | 紧凑缩进式反链分组、可交互复选框与双链、全富文本祖先面包屑与来源标题 |
-| 右侧对照边栏 | `src/components/RightSidebar.tsx` | 桌面全高分屏对照 / 移动端抽屉、Shift+点击双链或圆点钉选 |
-| 移动端工具栏 | `src/components/MobileToolbar.tsx` | 贴合软键盘的 44×44 纯图标触控操作条 |
-| 搜索/导出/设置 | `SearchModal.tsx`, `ExportModal.tsx`, `SettingsMenu.tsx` | 全局检索与建页、Markdown 导出/导入 + JSON 全量备份还原、低频设置收纳 |
+| 应用壳层与侧栏 | `src/App.tsx` | 左侧栏（搜索/日记/视图 + 收藏视图 + 最近页面）、顶栏导航栈、自动同步调度、移动端 4-Tab |
+| 状态中心 | `src/store/useInwardStore.ts` | Zustand 状态、自适应存储（Tauri SQLite / Web IndexedDB）、撤销重做、同步触发与状态 |
+| 统一视图工作区 | `src/components/AllPagesView.tsx` | 「视图」总览（新建/星标收藏/删除）+ 统一多维视图页（「任务」「所有页面」及自定义视图共用） |
+| 通用表格引擎 UI | `ViewToolbar.tsx`, `DataTableView.tsx`, `PropertyCell.tsx` | 筛选/排序/分组/列管理、暖纸张多维表格、Portal 防裁切原位编辑、任务复选框与子大纲原位展开、移动端自动卡片 |
+| 单页与属性 | `PageEditorView.tsx`, `NodePropertiesBar.tsx`, `TagAggregationSection.tsx`, `LinkedReferences.tsx` | 标题左侧悬停属性开关 + 暖纸张属性卡片、标签页自动聚合多维表、底部悬停浮现反向链接 |
+| 大纲编辑器 | `BlockNode.tsx`, `LiveBlockEditor.tsx`, `RichInlineContent.tsx`, `MobileToolbar.tsx` | CM6 Live Preview 零跳动、LaTeX Suite、中文 IME、右键菜单（添加属性/提升为页面/删除）、块内轻属性胶囊 |
+| 同步/回收站/导出 | `SyncModal.tsx`, `TrashModal.tsx`, `ExportModal.tsx`, `SettingsMenu.tsx` | Inward 同步服 + WebDAV 配置与测试、回收站恢复与清理、Markdown/JSON 导出及 Tauri 本地目录镜像 |
+| 原生存储与同步 | `src/utils/nativeStorage.ts`, `src/utils/syncClient.ts` | Tauri 增量 SQLite 适配器、本地文件夹 Markdown 镜像、Tauri 原生 HTTP 防 CORS |
+| Tauri v2 原生工程 | `src-tauri/` | Windows/macOS 桌面端与 Android/iOS 移动端原生壳（`sql`, `http`, `fs`, `dialog` 插件） |
+| PWA 离线化 | `public/manifest.webmanifest`, `public/sw.js`, `public/icon.svg` | 手机/桌面浏览器「添加到主屏幕」与离线缓存 |
 
-## 2. 环境与联调备忘
+## 2. 运行、同步与打包速查
 
-- **本地开发与手机局域网调试**：
-  - 电脑运行 `npm run dev` 后，PC 访问 `http://localhost:5173/`，同 WiFi 下手机访问 `http://<本机LAN_IP>:5173/`。
-  - Windows 防火墙需放行 5173 端口入站（已配置 `Inward Vite 5173` 规则）；若手机偶发无法连接，先从电脑 `ping <手机IP>` 刷新局域网 ARP 表。
-
-## 3. 后续推荐演进路线图（Next Milestones）
-
-1. **桌面端 + 移动端原生打包（Tauri v2）**
-   - 用 Tauri v2 将 `apps/client` 打包为 Windows/macOS 桌面应用及 Android/iOS 移动端应用。
-   - 新增基于 SQLite 的 `StorageAdapter` 实现，无缝替换当前的 IndexedDB（核心引擎零改动）。
-2. **本地文件系统镜像 & 多端同步**
-   - 利用 `@inward/core` 的 UUID + `updatedAt` + `deletedAt` 软删除设计，实现增量同步（WebDAV / S3 / Git / 自建 Sync Server）或本地 Markdown 文件夹双向实时同步。
-3. **多媒体与富内容扩展**
-   - 剪贴板粘贴图片 / 附件存储、代码块（语法高亮 + 语言选择）、引用块（`> `）、表格、属性键值对（Logseq 风格 `key:: value`）与简单查询视图。
-4. **检索与图谱增强**
-   - 全文索引优化（支持中文分词 / 拼音首字母检索）、局部关系图谱视图、快捷键自定义与深色主题切换。
+1. **Web + 局域网手机调试**：
+   - `npm run dev` → PC `http://localhost:5173/`，手机 `http://<本机LAN_IP>:5173/`（支持添加到主屏幕 PWA）。
+2. **启动多端同步服务**：
+   - `INWARD_SYNC_TOKEN=你的密钥 npm run sync-server`（默认监听 `0.0.0.0:8787`），在客户端 `•••` → `多端同步` 填入 `http://<本机LAN_IP>:8787` 与密钥即可实现电脑与手机自动增量同步；也可直接配置坚果云 / Nextcloud WebDAV。
+3. **打包原生桌面端（Windows / macOS / Linux）**：
+   - `npm run tauri:build` → 生成可执行程序与安装包（`apps/client/src-tauri/target/release/bundle/`）。
+4. **打包原生手机端（Android）**：
+   - 首次初始化：`npm run tauri:android:init`（需 `ANDROID_HOME` 与 `NDK_HOME`）；
+   - 构建 APK：`npm run tauri:android:build`（输出位于 `apps/client/src-tauri/gen/android/app/build/outputs/apk/`）。

@@ -1,0 +1,14 @@
+{
+  "name": "@inward/sync-server",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node ./src/server.ts",
+    "test": "node --test ./src/server.test.ts",
+    "build": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@inward/core": "*"
+  }
+}

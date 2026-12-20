@@ -1,4 +1,5 @@
 import type { InwardDB } from './types.ts';
+import { normalizeInwardDB } from './database.ts';
 
 export interface StorageAdapter {
   load(): Promise<InwardDB | null>;
@@ -17,8 +18,8 @@ export class MemoryStorageAdapter implements StorageAdapter {
 
 const IDB_NAME = 'inward_notes_db';
 const IDB_STORE = 'snapshots';
-const IDB_KEY = 'primary';
-const LS_FALLBACK_KEY = 'inward_notes_snapshot_v1';
+const IDB_KEY = 'primary_v2';
+const LS_FALLBACK_KEY = 'inward_notes_snapshot_v2';
 
 /**
  * Database-first local persistence adapter using IndexedDB,
@@ -50,13 +51,21 @@ export class IndexedDBStorageAdapter implements StorageAdapter {
         const tx = db.transaction(IDB_STORE, 'readonly');
         const store = tx.objectStore(IDB_STORE);
         const req = store.get(IDB_KEY);
-        req.onsuccess = () => resolve((req.result as InwardDB) ?? null);
+        req.onsuccess = () => {
+          try {
+            const val = req.result as InwardDB | undefined;
+            resolve(val && val.version === 2 && val.nodes ? normalizeInwardDB(val) : null);
+          } catch (err) {
+            reject(err);
+          }
+        };
         req.onerror = () => reject(req.error);
       });
     } catch {
       try {
         const raw = localStorage.getItem(LS_FALLBACK_KEY);
-        return raw ? (JSON.parse(raw) as InwardDB) : null;
+        const val = raw ? (JSON.parse(raw) as InwardDB) : null;
+        return val && val.version === 2 && val.nodes ? normalizeInwardDB(val) : null;
       } catch {
         return null;
       }

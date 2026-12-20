@@ -1,6 +1,22 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { FileText, Plus, Search, X } from 'lucide-react';
-import { formatJournalDisplayTitle, searchAll } from '@inward/core';
+import {
+  BookOpen,
+  Calendar,
+  CheckSquare,
+  FileText,
+  Plus,
+  Search,
+  Table2,
+  X,
+} from 'lucide-react';
+import {
+  DEFAULT_ALL_PAGES_VIEW_ID,
+  DEFAULT_TASKS_VIEW_ID,
+  deriveInitialFieldsFromFilters,
+  getNodeDisplayTitle,
+  isJournalNode,
+  searchAll,
+} from '@inward/core';
 import { useInwardStore } from '../store/useInwardStore';
 import { RichInlineContent } from './RichInlineContent';
 
@@ -33,7 +49,7 @@ export const SearchModal: React.FC = () => {
 
   const trimmed = query.trim();
   const hasExactPage = results.some(
-    (r) => r.type === 'page' && r.page.normalizedTitle === trimmed.toLowerCase(),
+    (r) => r.kind === 'root' && r.root.normalizedTitle === trimmed.toLowerCase(),
   );
 
   return (
@@ -72,17 +88,21 @@ export const SearchModal: React.FC = () => {
                 setSelectedIdx((i) => (i - 1 + results.length) % results.length);
                 return;
               }
-              if (e.key === 'Enter' && trimmed) {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing && trimmed) {
+                e.preventDefault();
                 if (results.length > 0) {
                   const picked = results[selectedIdx] ?? results[0];
-                  openPageById(picked.page.id, picked.block?.id);
+                  openPageById(
+                    picked.root.id,
+                    picked.kind === 'node' ? picked.node.id : undefined,
+                  );
                 } else {
                   openPageByTitle(trimmed);
                 }
                 setSearchOpen(false);
               }
             }}
-            placeholder="搜索页面、笔记块，或输入名称新建页面..."
+            placeholder="搜索页面、视图、笔记块，或输入名称新建..."
             className="flex-1 bg-transparent text-sm text-stone-900 outline-none placeholder:text-stone-400"
           />
           <button
@@ -105,7 +125,7 @@ export const SearchModal: React.FC = () => {
               className="mb-1 flex w-full items-center gap-2 rounded-xl px-3 py-2.5 text-left text-sm font-medium text-amber-800 hover:bg-amber-50"
             >
               <Plus size={16} />
-              <span>新建页面「{trimmed}」</span>
+              <span>新建「{trimmed}」</span>
             </button>
           )}
 
@@ -121,49 +141,77 @@ export const SearchModal: React.FC = () => {
             </div>
           )}
 
-          {results.map((res, idx) => (
-            <button
-              key={`${res.page.id}-${res.block?.id ?? 'page'}-${idx}`}
-              type="button"
-              onClick={() => {
-                openPageById(res.page.id, res.block?.id);
-                setSearchOpen(false);
-              }}
-              className={`flex w-full items-start gap-2.5 rounded-xl px-3 py-2 text-left ${
-                idx === selectedIdx ? 'bg-stone-100' : 'hover:bg-stone-100'
-              }`}
-            >
+          {results.map((res, idx) => {
+            const targetNode = res.kind === 'root' ? res.root : res.node;
+            const badge = targetNode.systemTag
+              ? '系统标签'
+              : targetNode.viewConfig
+                ? '视图'
+                : res.kind === 'root'
+                  ? isJournalNode(res.root)
+                    ? '日记'
+                    : '页面'
+                  : '节点';
+            const viewDerived = targetNode.viewConfig
+              ? deriveInitialFieldsFromFilters(db, targetNode.viewConfig.filters ?? [])
+              : null;
+            const icon = targetNode.viewConfig ? (
+              targetNode.id === DEFAULT_TASKS_VIEW_ID || viewDerived?.systemTag === '任务' ? (
+                <CheckSquare size={15} className="mt-0.5 shrink-0 text-stone-400" />
+              ) : targetNode.id === DEFAULT_ALL_PAGES_VIEW_ID || viewDerived?.systemTag === '页面' ? (
+                <BookOpen size={15} className="mt-0.5 shrink-0 text-stone-400" />
+              ) : (
+                <Table2 size={15} className="mt-0.5 shrink-0 text-stone-400" />
+              )
+            ) : isJournalNode(targetNode) ? (
+              <Calendar size={15} className="mt-0.5 shrink-0 text-stone-400" />
+            ) : (
               <FileText size={15} className="mt-0.5 shrink-0 text-stone-400" />
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2">
-                  <span className="truncate text-sm font-medium text-stone-800">
-                    <RichInlineContent
-                      content={
-                        res.page.isJournal && res.page.journalDate
-                          ? formatJournalDisplayTitle(res.page.journalDate)
-                          : res.page.title
-                      }
-                      stripTodoPrefix={false}
-                      inlineOnly={true}
-                      interactiveLinks={false}
-                    />
-                  </span>
-                  <span className="rounded bg-stone-100 px-1.5 py-0.5 text-[10px] text-stone-500">
-                    {res.type === 'page' ? '页面' : '块'}
-                  </span>
+            );
+            return (
+              <button
+                key={`${res.root.id}-${res.node.id}-${idx}`}
+                type="button"
+                onClick={() => {
+                  if (res.kind === 'node' && res.node.viewConfig) {
+                    openPageById(res.node.id);
+                  } else {
+                    openPageById(res.root.id, res.kind === 'node' ? res.node.id : undefined);
+                  }
+                  setSearchOpen(false);
+                }}
+                className={`flex w-full items-start gap-2.5 rounded-xl px-3 py-2 text-left ${
+                  idx === selectedIdx ? 'bg-stone-100' : 'hover:bg-stone-100'
+                }`}
+              >
+                {icon}
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <span className="truncate text-sm font-medium text-stone-800">
+                      <RichInlineContent
+                        content={getNodeDisplayTitle(res.root)}
+                        stripTodoPrefix={false}
+                        inlineOnly={true}
+                        interactiveLinks={false}
+                      />
+                    </span>
+                    <span className="rounded bg-stone-100 px-1.5 py-0.5 text-[10px] text-stone-500">
+                      {badge}
+                    </span>
+                  </div>
+                  {res.kind === 'node' && (
+                    <p className="mt-0.5 truncate text-xs text-stone-500">
+                      <RichInlineContent
+                        content={res.snippet}
+                        inlineOnly={true}
+                        interactiveLinks={false}
+                      />
+                    </p>
+                  )}
                 </div>
-                {res.type === 'block' && (
-                  <p className="mt-0.5 truncate text-xs text-stone-500">
-                    <RichInlineContent
-                      content={res.snippet}
-                      inlineOnly={true}
-                      interactiveLinks={false}
-                    />
-                  </p>
-                )}
-              </div>
-            </button>
-          ))}
+              </button>
+            );
+          })}
         </div>
       </div>
     </div>

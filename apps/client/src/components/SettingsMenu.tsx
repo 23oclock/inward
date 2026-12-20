@@ -1,14 +1,20 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Cloud,
   Download,
   Monitor,
   MoreHorizontal,
+  MoveHorizontal,
   Redo2,
   RotateCcw,
   Smartphone,
+  Table2,
+  Trash2,
   Undo2,
 } from 'lucide-react';
+import { getTrashItems, isJournalNode } from '@inward/core';
 import { useInwardStore } from '../store/useInwardStore';
+import { confirmAndDeletePage, isPageDeletable } from '../utils/confirmDeletePage';
 
 interface SettingsMenuProps {
   isMobile: boolean;
@@ -25,13 +31,39 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
 
+  const db = useInwardStore((s) => s.db);
+  const viewMode = useInwardStore((s) => s.viewMode);
+  const activePageId = useInwardStore((s) => s.activePageId);
+  const zoomedBlockId = useInwardStore((s) => s.zoomedBlockId);
   const undo = useInwardStore((s) => s.undo);
   const redo = useInwardStore((s) => s.redo);
   const canUndo = useInwardStore((s) => s.past.length > 0);
   const canRedo = useInwardStore((s) => s.future.length > 0);
   const setExportOpen = useInwardStore((s) => s.setExportOpen);
+  const setTrashOpen = useInwardStore((s) => s.setTrashOpen);
+  const setSyncOpen = useInwardStore((s) => s.setSyncOpen);
+  const syncProvider = useInwardStore((s) => s.syncConfig.provider);
+  const removeBlock = useInwardStore((s) => s.removeBlock);
+  const toggleFullWidthNode = useInwardStore((s) => s.toggleFullWidthNode);
+  const toggleViewModeForNode = useInwardStore((s) => s.toggleViewModeForNode);
   const setDeviceOverride = useInwardStore((s) => s.setDeviceOverride);
   const resetDemoData = useInwardStore((s) => s.resetDemoData);
+
+  const trashCount = useMemo(() => (open ? getTrashItems(db).totalCount : 0), [db, open]);
+  const activePage = viewMode === 'page' && activePageId ? db.nodes[activePageId] : null;
+  const canDeleteCurrentPage = isPageDeletable(activePage);
+  const zoomedBlock =
+    viewMode === 'page' && zoomedBlockId ? db.nodes[zoomedBlockId] : null;
+  const canDeleteZoomedBlock = Boolean(zoomedBlock && !zoomedBlock.deletedAt);
+  const activeCanvasNode = viewMode === 'page' ? zoomedBlock ?? activePage : null;
+  const canToggleFullWidth =
+    !isMobile && Boolean(activeCanvasNode && !activeCanvasNode.deletedAt);
+  const canToggleViewTable = Boolean(
+    activeCanvasNode &&
+      !activeCanvasNode.deletedAt &&
+      !activeCanvasNode.isSystem &&
+      !isJournalNode(activeCanvasNode),
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -92,6 +124,68 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({
             <span>导出 / 导入 Markdown</span>
           </button>
 
+          <button type="button" onClick={run(() => setSyncOpen(true))} className={itemClass}>
+            <Cloud size={15} className="text-stone-400" />
+            <span className="flex-1">多端同步</span>
+            {syncProvider !== 'none' && (
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+            )}
+          </button>
+
+          <button type="button" onClick={run(() => setTrashOpen(true))} className={itemClass}>
+            <Trash2 size={15} className="text-stone-400" />
+            <span className="flex-1">回收站</span>
+            {trashCount > 0 && (
+              <span className="rounded-full bg-stone-100 px-1.5 py-0.5 text-[11px] text-stone-500">
+                {trashCount}
+              </span>
+            )}
+          </button>
+
+          {canToggleViewTable && activeCanvasNode && (
+            <button
+              type="button"
+              onClick={() => toggleViewModeForNode(activeCanvasNode.id)}
+              className={itemClass}
+            >
+              <Table2 size={15} className="text-stone-400" />
+              <span className="flex-1">视图表格</span>
+              <span
+                className={`inline-flex h-4 w-7 items-center rounded-full p-0.5 transition-colors ${
+                  activeCanvasNode.viewConfig ? 'bg-stone-800' : 'bg-stone-200'
+                }`}
+              >
+                <span
+                  className={`h-3 w-3 rounded-full bg-white shadow-xs transition-transform ${
+                    activeCanvasNode.viewConfig ? 'translate-x-3' : 'translate-x-0'
+                  }`}
+                />
+              </span>
+            </button>
+          )}
+
+          {canToggleFullWidth && activeCanvasNode && (
+            <button
+              type="button"
+              onClick={() => toggleFullWidthNode(activeCanvasNode.id)}
+              className={itemClass}
+            >
+              <MoveHorizontal size={15} className="text-stone-400" />
+              <span className="flex-1">宽屏显示</span>
+              <span
+                className={`inline-flex h-4 w-7 items-center rounded-full p-0.5 transition-colors ${
+                  activeCanvasNode.fullWidth ? 'bg-stone-800' : 'bg-stone-200'
+                }`}
+              >
+                <span
+                  className={`h-3 w-3 rounded-full bg-white shadow-xs transition-transform ${
+                    activeCanvasNode.fullWidth ? 'translate-x-3' : 'translate-x-0'
+                  }`}
+                />
+              </span>
+            </button>
+          )}
+
           {canSwitchDevice && (
             <button
               type="button"
@@ -105,6 +199,34 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({
               )}
               <span>{isMobile ? '切换到电脑视图' : '预览手机视图'}</span>
             </button>
+          )}
+
+          {(canDeleteZoomedBlock || canDeleteCurrentPage) && (
+            <>
+              <div className="my-1 h-px bg-stone-100" />
+              {canDeleteZoomedBlock && zoomedBlock && (
+                <button
+                  type="button"
+                  onClick={run(() => removeBlock(zoomedBlock.id))}
+                  className={`${itemClass} text-rose-600 hover:bg-rose-50`}
+                >
+                  <Trash2 size={15} className="text-rose-400" />
+                  <span>删除当前聚焦节点</span>
+                </button>
+              )}
+              {canDeleteCurrentPage && activePage && (
+                <button
+                  type="button"
+                  onClick={run(() => {
+                    confirmAndDeletePage(activePage.id);
+                  })}
+                  className={`${itemClass} text-rose-600 hover:bg-rose-50`}
+                >
+                  <Trash2 size={15} className="text-rose-400" />
+                  <span>{activePage.isJournal ? '删除此日记' : '删除当前页面'}</span>
+                </button>
+              )}
+            </>
           )}
 
           <div className="my-1 h-px bg-stone-100" />
