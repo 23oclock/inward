@@ -5,6 +5,7 @@ import {
   Home,
   PanelLeft,
   PanelRight,
+  RefreshCw,
   Search,
   Star,
   Trash2,
@@ -58,9 +59,17 @@ export const App: React.FC = () => {
     (s) => s.navIndex >= 0 && s.navIndex < s.navHistory.length - 1,
   );
   const toastMessage = useInwardStore((s) => s.toastMessage);
+  const syncConfig = useInwardStore((s) => s.syncConfig);
+  const syncStatus = useInwardStore((s) => s.syncStatus);
+  const syncNow = useInwardStore((s) => s.syncNow);
+  const setSyncOpen = useInwardStore((s) => s.setSyncOpen);
 
   const [leftSidebarOpen, setLeftSidebarOpen] = useState(true);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const mobileMainRef = useRef<HTMLElement | null>(null);
+  const pullStartRef = useRef<{ x: number; y: number } | null>(null);
+  const [pullDistance, setPullDistance] = useState(0);
+  const [pullSyncing, setPullSyncing] = useState(false);
   const [leftSidebarWidth, setLeftSidebarWidth] = useState<number>(() => {
     if (typeof window === 'undefined') return 224;
     const saved = Number(window.localStorage.getItem('inward_left_sidebar_width'));
@@ -474,6 +483,86 @@ export const App: React.FC = () => {
     </button>
   );
 
+  const handleMobileTouchStart = (e: React.TouchEvent<HTMLElement>) => {
+    if (e.touches.length !== 1 || pullSyncing) return;
+    const el = mobileMainRef.current;
+    if (!el || el.scrollTop > 0) {
+      pullStartRef.current = null;
+      return;
+    }
+    pullStartRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+  };
+
+  const handleMobileTouchMove = (e: React.TouchEvent<HTMLElement>) => {
+    if (!pullStartRef.current || e.touches.length !== 1 || pullSyncing) return;
+    const el = mobileMainRef.current;
+    if (!el || el.scrollTop > 0) {
+      pullStartRef.current = null;
+      if (pullDistance !== 0) setPullDistance(0);
+      return;
+    }
+    const dx = e.touches[0].clientX - pullStartRef.current.x;
+    const dy = e.touches[0].clientY - pullStartRef.current.y;
+    if (dy > 12 && dy > Math.abs(dx) * 1.4) {
+      setPullDistance(Math.min(82, Math.round((dy - 12) * 0.55)));
+    } else if (dy <= 0 && pullDistance !== 0) {
+      setPullDistance(0);
+    }
+  };
+
+  const handleMobileTouchEnd = () => {
+    const dist = pullDistance;
+    pullStartRef.current = null;
+    if (dist >= 50) {
+      if (syncConfig.provider === 'none') {
+        setPullDistance(0);
+        setSyncOpen(true);
+      } else {
+        setPullSyncing(true);
+        setPullDistance(36);
+        void syncNow(true).finally(() => {
+          setPullSyncing(false);
+          setPullDistance(0);
+        });
+      }
+    } else {
+      setPullDistance(0);
+    }
+  };
+
+  const desktopSyncButton = (
+    <button
+      type="button"
+      onClick={() => {
+        if (syncConfig.provider === 'none') {
+          setSyncOpen(true);
+        } else {
+          void syncNow(true);
+        }
+      }}
+      disabled={syncStatus === 'syncing'}
+      title={
+        syncConfig.provider === 'none'
+          ? '配置多端同步'
+          : syncStatus === 'syncing'
+            ? '正在同步...'
+            : syncConfig.lastSyncedAt > 0
+              ? `立即同步（上次：${new Date(syncConfig.lastSyncedAt).toLocaleTimeString()}）`
+              : '立即同步'
+      }
+      aria-label="立即同步"
+      className="relative rounded-md p-1.5 text-stone-500 transition-colors hover:bg-stone-200/60 hover:text-stone-800 disabled:opacity-60"
+    >
+      <RefreshCw
+        size={16}
+        className={syncStatus === 'syncing' ? 'animate-spin text-amber-700' : ''}
+      />
+      {syncStatus === 'error' && (
+        <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-rose-500" />
+      )}
+    </button>
+  );
+
   const renderMobileShell = () => (
     <div
       className={`relative flex h-full flex-col bg-[#fbfaf8] ${
@@ -513,9 +602,40 @@ export const App: React.FC = () => {
       </header>
 
       <main
+        ref={mobileMainRef}
         onMouseDown={handleBlankAreaMouseDown}
+        onTouchStart={handleMobileTouchStart}
+        onTouchMove={handleMobileTouchMove}
+        onTouchEnd={handleMobileTouchEnd}
+        onTouchCancel={handleMobileTouchEnd}
         className="flex-1 overflow-x-hidden overflow-y-auto [scrollbar-gutter:stable]"
       >
+        {(pullDistance > 0 || pullSyncing) && (
+          <div
+            style={{ height: `${pullDistance}px` }}
+            className={`flex items-center justify-center gap-1.5 overflow-hidden text-[12px] text-stone-400 ${
+              pullSyncing ? 'transition-[height] duration-150' : ''
+            }`}
+          >
+            <RefreshCw
+              size={13}
+              className={
+                pullSyncing
+                  ? 'animate-spin text-amber-700'
+                  : pullDistance >= 50
+                    ? 'rotate-180 text-stone-600 transition-transform'
+                    : 'transition-transform'
+              }
+            />
+            <span>
+              {pullSyncing
+                ? '正在同步...'
+                : pullDistance >= 50
+                  ? '松开立即同步'
+                  : '下拉同步'}
+            </span>
+          </div>
+        )}
         <PageEditorView isMobile={true} />
       </main>
 
@@ -799,6 +919,7 @@ export const App: React.FC = () => {
           >
             {favoriteToggleButton}
             {homeButton}
+            {desktopSyncButton}
             {rightSidebarButton}
             <SettingsMenu isMobile={false} canSwitchDevice={canSwitchDevice} />
           </div>
