@@ -48,6 +48,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({ isMobile }) => {
   const zoomToBlock = useInwardStore((s) => s.zoomToBlock);
   const fullWidth = useInwardStore((s) => s.fullWidth);
   const orgCycleGlobalView = useInwardStore((s) => s.orgCycleGlobalView);
+  const toggleJournalCollapsed = useInwardStore((s) => s.toggleJournalCollapsed);
 
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState('');
@@ -60,6 +61,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({ isMobile }) => {
   const titleOverflowRef = useRef<HTMLDivElement | null>(null);
   const hadActiveBeforeBlankClickRef = useRef(false);
   const titleLastTapAtRef = useRef<number>(0);
+  const journalTapRef = useRef<{ id: string; at: number } | null>(null);
 
   useEffect(() => {
     setEditingTitle(false);
@@ -120,34 +122,45 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({ isMobile }) => {
 
   if (viewMode === 'journals') {
     const todayDate = getTodayDateString();
-    const hasHistoricalJournals = journals.some((j) =>
-      Boolean(j.journalDate && j.journalDate !== todayDate),
-    );
+    const handleJournalTitleClick = (journalId: string) => {
+      const now = Date.now();
+      const prev = journalTapRef.current;
+      if (prev && prev.id === journalId && now - prev.at < 280) {
+        journalTapRef.current = null;
+        toggleJournalCollapsed(journalId);
+        openPageById(journalId);
+        return;
+      }
+      journalTapRef.current = { id: journalId, at: now };
+      toggleJournalCollapsed(journalId);
+    };
     return (
       <div className="flex min-h-full flex-col">
         <div className={containerClass}>
-          <div className="divide-y divide-stone-200/70">
-            {journals.map((journal) => {
+          <div>
+            {journals.map((journal, idx) => {
               const isHistorical = Boolean(
                 journal.journalDate && journal.journalDate !== todayDate,
               );
+              const isCollapsed = Boolean(journal.collapsed);
               return (
                 <article
                   key={journal.id}
-                  className={`py-5 first:pt-0 ${
-                    !isHistorical && hasHistoricalJournals
-                      ? isMobile
-                        ? 'min-h-[calc(100dvh-64px)]'
-                        : 'min-h-[calc(100vh-60px)]'
+                  className={`pt-3.5 first:pt-0 ${isCollapsed ? 'pb-2' : 'pb-7'} ${
+                    !isCollapsed && idx < journals.length - 1
+                      ? 'border-b border-stone-200/60'
                       : ''
                   }`}
                 >
                   <div
-                    className={`group mb-2 flex items-center justify-between gap-2 ${titleInset}`}
+                    onClick={() => handleJournalTitleClick(journal.id)}
+                    title="单击折叠/展开该日，双击进入独立页面"
+                    className={`group flex cursor-pointer select-none items-center justify-between gap-2 ${
+                      isCollapsed ? 'mb-0' : 'mb-2'
+                    } ${titleInset}`}
                   >
                     <button
                       type="button"
-                      onClick={() => openPageById(journal.id)}
                       className={`text-left hover:text-stone-600 ${pageTitleClass}`}
                     >
                       {getNodeDisplayTitle(journal)}
@@ -157,7 +170,10 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({ isMobile }) => {
                         type="button"
                         title="删除历史日记"
                         aria-label="删除历史日记"
-                        onClick={() => confirmAndDeletePage(journal.id)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          confirmAndDeletePage(journal.id);
+                        }}
                         className={`rounded-md p-1 text-stone-400 transition-opacity hover:bg-rose-50 hover:text-rose-600 ${
                           isMobile
                             ? 'opacity-60'
@@ -168,6 +184,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({ isMobile }) => {
                       </button>
                     )}
                   </div>
+                  {!isCollapsed && (
                   <div>
                     {journal.children.filter((cid) => db.nodes[cid] && !db.nodes[cid].deletedAt)
                       .length > 0 ? (
@@ -192,6 +209,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({ isMobile }) => {
                       </div>
                     )}
                   </div>
+                  )}
                 </article>
               );
             })}

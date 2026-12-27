@@ -103,27 +103,41 @@ export function mergeInwardDB(local: InwardDB, remote: InwardDB): MergeResult {
       mergedCount++;
     } else if (l && r) {
       if (r.updatedAt > l.updatedAt) {
-        nextNodes[id] = r;
+        nextNodes[id] = r.collapsed === l.collapsed ? r : { ...r, collapsed: l.collapsed };
         changedLocal = true;
         mergedCount++;
       } else if (l.updatedAt > r.updatedAt) {
         nextNodes[id] = l;
         changedRemote = true;
       } else {
-        // Deterministic tie-breaker if timestamps match exactly
+        // Deterministic tie-breaker if timestamps match exactly, always preserving local collapsed view state
         const lDeleted = Boolean(l.deletedAt);
         const rDeleted = Boolean(r.deletedAt);
         if (rDeleted !== lDeleted) {
           // Prefer tombstone on exact timestamp tie to prevent zombie resurrection
-          nextNodes[id] = rDeleted ? r : l;
+          const winner = rDeleted ? r : l;
+          nextNodes[id] =
+            winner.collapsed === l.collapsed ? winner : { ...winner, collapsed: l.collapsed };
+          if (rDeleted) {
+            changedLocal = true;
+            mergedCount++;
+          } else {
+            changedRemote = true;
+          }
+        } else if (r.content !== l.content) {
+          const remoteWins = r.content > l.content;
+          const winner = remoteWins ? r : l;
+          nextNodes[id] =
+            winner.collapsed === l.collapsed ? winner : { ...winner, collapsed: l.collapsed };
+          if (remoteWins) {
+            changedLocal = true;
+            mergedCount++;
+          } else {
+            changedRemote = true;
+          }
         } else {
-          nextNodes[id] = r.content >= l.content ? r : l;
+          nextNodes[id] = l;
         }
-        if (nextNodes[id] !== l) {
-          changedLocal = true;
-          mergedCount++;
-        }
-        if (nextNodes[id] !== r) changedRemote = true;
       }
     }
   }

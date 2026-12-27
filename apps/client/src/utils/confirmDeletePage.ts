@@ -29,8 +29,11 @@ export function confirmAndDeletePage(rootId: string): boolean {
   const label = root.isJournal ? '历史日记' : '页面';
   const refHint =
     refCount > 0 ? `\n注意：当前有 ${refCount} 处反向链接引用了此${label}。` : '';
+  const isMobile = typeof window !== 'undefined' && window.innerWidth < 768;
   const ok = window.confirm(
-    `确定将${label}「${displayTitle}」移至回收站吗？${refHint}\n可随时在回收站中恢复或按 Ctrl+Z 撤销。`,
+    `确定将${label}「${displayTitle}」移至回收站吗？${refHint}\n${
+      isMobile ? '可随时在回收站中恢复。' : '可随时在回收站中恢复或按 Ctrl+Z 撤销。'
+    }`,
   );
   if (!ok) return false;
 

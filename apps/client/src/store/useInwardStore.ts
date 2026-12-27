@@ -102,6 +102,7 @@ import {
 } from '@inward/core';
 
 export type ViewMode = 'journals' | 'page';
+export type ToastAction = { label: string; onClick: () => void };
 export type MobileComposerMode =
   | { kind: 'create' }
   | { kind: 'edit'; nodeId: string }
@@ -196,6 +197,7 @@ interface InwardState {
   orgCycleMode: boolean;
   fullWidth: boolean;
   toastMessage: string | null;
+  toastAction: ToastAction | null;
 
   init: () => Promise<void>;
   setVimMode: (enabled: boolean) => void;
@@ -204,6 +206,8 @@ interface InwardState {
   setFullWidth: (enabled: boolean) => void;
   orgCycleBlock: (nodeId: string) => void;
   orgCycleGlobalView: (explicitRootIds?: string[]) => void;
+  toggleJournalCollapsed: (journalId: string) => void;
+  toggleAllJournalsCollapsed: () => boolean;
   insertEmptySiblingAndEdit: (anchorNodeId: string, position: 'before' | 'after') => void;
   vimCutBlock: (nodeId: string) => void;
   vimYankBlock: (nodeId: string) => void;
@@ -225,7 +229,8 @@ interface InwardState {
   openPageTitleInRightSidebar: (title: string) => void;
   closeRightSidebarItem: (itemId: string) => void;
   toggleRightSidebarItem: (itemId: string) => void;
-  showToast: (msg: string) => void;
+  showToast: (msg: string, action?: ToastAction, durationMs?: number) => void;
+  dismissToast: () => void;
 
   openJournals: () => void;
   openTasks: () => void;
@@ -417,12 +422,14 @@ interface InwardState {
   undo: () => void;
   redo: () => void;
   resetDemoData: () => void;
+  seedSamplePastJournals: () => void;
 }
 
 const MAX_HISTORY = 60;
 const MAX_NAV_HISTORY = 50;
 
 export const useInwardStore = create<InwardState>((set, get) => {
+  let toastTimer: ReturnType<typeof setTimeout> | null = null;
   const pushNavState = (loc: NavLocation) => {
     const { navHistory, navIndex } = get();
     if (sameLocation(navHistory[navIndex], loc)) {
@@ -442,6 +449,7 @@ export const useInwardStore = create<InwardState>((set, get) => {
       focusBlockId?: string;
       cursorOffset?: number;
       recordHistory?: boolean;
+      triggerSync?: boolean;
       forceEditing?: boolean;
     },
   ) => {
@@ -493,7 +501,7 @@ export const useInwardStore = create<InwardState>((set, get) => {
     if (nextDb !== prevDb) {
       scheduleSave(nextDb);
       const sc = get().syncConfig;
-      if (sc.provider !== 'none' && sc.autoSync) {
+      if (extra?.triggerSync !== false && sc.provider !== 'none' && sc.autoSync) {
         if (autoSyncTimer) clearTimeout(autoSyncTimer);
         autoSyncTimer = setTimeout(() => {
           void get().syncNow(false);
@@ -541,6 +549,7 @@ export const useInwardStore = create<InwardState>((set, get) => {
     orgCycleMode: loadOrgCycleMode(),
     fullWidth: loadFullWidth(),
     toastMessage: null,
+    toastAction: null,
 
     init: async () => {
       try {
@@ -807,7 +816,7 @@ export const useInwardStore = create<InwardState>((set, get) => {
       }
 
       if (changed) {
-        commit({ ...db, nodes: nextNodes });
+        commit({ ...db, nodes: nextNodes }, { recordHistory: false, triggerSync: false });
       }
       state.showToast(collapsed ? '已全部折叠' : '已全部展开');
     },
@@ -826,7 +835,7 @@ export const useInwardStore = create<InwardState>((set, get) => {
       const state = get();
       const res = orgCycleNode(state.db, nodeId);
       if (res.state === 'noop') return;
-      commit(res.db, { recordHistory: false });
+      commit(res.db, { recordHistory: false, triggerSync: false });
       const label =
         res.state === 'folded'
           ? 'Org Cycle：已折叠'
@@ -853,7 +862,7 @@ export const useInwardStore = create<InwardState>((set, get) => {
 
       const res = orgCycleGlobal(db, rootIds);
       if (res.state === 'noop') return;
-      commit(res.db, { recordHistory: false });
+      commit(res.db, { recordHistory: false, triggerSync: false });
 
       const activeId = get().activeBlockId;
       if (activeId) {
@@ -880,6 +889,42 @@ export const useInwardStore = create<InwardState>((set, get) => {
             ? 'Org Cycle：目录（展开两层）'
             : 'Org Cycle：已全部展开';
       state.showToast(label);
+    },
+
+    toggleJournalCollapsed: (journalId) => {
+      const db = get().db;
+      const node = db.nodes[journalId];
+      if (!node || node.deletedAt) return;
+      commit(
+        {
+          ...db,
+          nodes: {
+            ...db.nodes,
+            [journalId]: { ...node, collapsed: !node.collapsed },
+          },
+        },
+        { recordHistory: false, triggerSync: false },
+      );
+    },
+
+    toggleAllJournalsCollapsed: () => {
+      const db = get().db;
+      const journals = getJournalNodes(db);
+      if (journals.length === 0) return false;
+      const shouldCollapse = journals.some((j) => !j.collapsed);
+      const nextNodes = { ...db.nodes };
+      let changed = false;
+      for (const j of journals) {
+        if (Boolean(j.collapsed) !== shouldCollapse) {
+          nextNodes[j.id] = { ...j, collapsed: shouldCollapse };
+          changed = true;
+        }
+      }
+      if (changed) {
+        commit({ ...db, nodes: nextNodes }, { recordHistory: false, triggerSync: false });
+      }
+      get().showToast(shouldCollapse ? '已折叠全部日期' : '已展开全部日期');
+      return shouldCollapse;
     },
 
     updateSyncConfig: (next) => {
@@ -989,13 +1034,26 @@ export const useInwardStore = create<InwardState>((set, get) => {
       });
     },
 
-    showToast: (msg) => {
-      set({ toastMessage: msg });
-      setTimeout(() => {
+    showToast: (msg, action, durationMs) => {
+      if (toastTimer) {
+        clearTimeout(toastTimer);
+        toastTimer = null;
+      }
+      set({ toastMessage: msg, toastAction: action ?? null });
+      toastTimer = setTimeout(() => {
+        toastTimer = null;
         if (get().toastMessage === msg) {
-          set({ toastMessage: null });
+          set({ toastMessage: null, toastAction: null });
         }
-      }, 2400);
+      }, durationMs ?? (action ? 5000 : 2400));
+    },
+
+    dismissToast: () => {
+      if (toastTimer) {
+        clearTimeout(toastTimer);
+        toastTimer = null;
+      }
+      set({ toastMessage: null, toastAction: null });
     },
 
     openJournals: () => {
@@ -1733,8 +1791,8 @@ export const useInwardStore = create<InwardState>((set, get) => {
         const msg =
           skippedCount > 0
             ? `已删除 ${deletedCount} 项（${skippedCount} 项受保护已跳过）`
-            : `已删除 ${deletedCount} 项（可在回收站恢复）`;
-        get().showToast(msg);
+            : `已删除 ${deletedCount} 项`;
+        get().showToast(msg, { label: '立即恢复', onClick: () => get().undo() });
       } else if (skippedCount > 0) {
         get().showToast('所选项目受保护，无法删除');
       }
@@ -1845,8 +1903,9 @@ export const useInwardStore = create<InwardState>((set, get) => {
       if (!options?.silentToast && res.deletedCount > 0) {
         get().showToast(
           res.deletedCount === 1
-            ? '已删除节点（可在回收站恢复）'
-            : `已删除 ${res.deletedCount} 个节点（可在回收站恢复）`,
+            ? '已删除节点'
+            : `已删除 ${res.deletedCount} 个节点`,
+          { label: '立即恢复', onClick: () => get().undo() },
         );
       }
       return res.deletedCount;
@@ -2500,7 +2559,7 @@ export const useInwardStore = create<InwardState>((set, get) => {
 
     toggleCollapseBlock: (nodeId) => {
       const nextDb = toggleCollapse(get().db, nodeId);
-      commit(nextDb, { recordHistory: false });
+      commit(nextDb, { recordHistory: false, triggerSync: false });
     },
 
     toggleTodo: (nodeId) => {
@@ -2688,7 +2747,10 @@ export const useInwardStore = create<InwardState>((set, get) => {
       }
 
       if (deletedHasMeaningful) {
-        get().showToast('节点已移至回收站（Ctrl+Z 撤销）');
+        get().showToast('节点已移至回收站', {
+          label: '立即恢复',
+          onClick: () => get().undo(),
+        });
       }
     },
 
@@ -2748,7 +2810,10 @@ export const useInwardStore = create<InwardState>((set, get) => {
         });
       }
 
-      get().showToast('页面已移至回收站（Ctrl+Z 撤销）');
+      get().showToast('页面已移至回收站', {
+        label: '立即恢复',
+        onClick: () => get().undo(),
+      });
       return true;
     },
 
@@ -3140,6 +3205,41 @@ export const useInwardStore = create<InwardState>((set, get) => {
         isEditingBlock: false,
       });
       get().showToast('已重置示例数据');
+    },
+
+    seedSamplePastJournals: () => {
+      const sampleDocs: Record<number, string> = {
+        [-1]: '- 整理昨日阅读笔记与待办清单\n  - 梳理核心概念和行动项\n- DONE 晚间散步 30 分钟',
+        [-2]: '- 周末复盘：本周重点推进事项\n  - 优化移动端单手操作体验\n  - 整理常用页面与标签结构\n- 读《设计心理学》第 3 章：头脑中的知识与外界的知识',
+        [-3]: '- 灵感碎片：把日常记录与多维表格打通\n  - 所有任务自动聚合进任务视图\n- TODO 预约下周体检时间',
+        [-4]: '- 晨间计划\n  - 完成周报初稿\n  - 同步各端笔记数据\n- 记录一条数学公式笔记 $E = mc^2$',
+        [-5]: '- 尝试用大纲拆分复杂任务\n  - 第一步：列出所有子问题\n  - 第二步：逐个拆成可执行动作',
+        [-6]: '- 上周回顾与下周目标设定\n  - 保持每日记录习惯，及时折叠归档历史日期',
+      };
+
+      let nextDb = get().db;
+      for (const offset of [-1, -2, -3, -4, -5, -6]) {
+        const dt = new Date();
+        dt.setDate(dt.getDate() + offset);
+        const dateStr = getTodayDateString(dt);
+        const ensured = ensureJournalNode(nextDb, dateStr);
+        nextDb = ensured.db;
+        const jNode = nextDb.nodes[ensured.node.id];
+        const hasRealContent = jNode.children.some((cid) => {
+          const child = nextDb.nodes[cid];
+          return Boolean(
+            child && !child.deletedAt && (child.content.trim() !== '' || child.children.length > 0),
+          );
+        });
+        if (!hasRealContent) {
+          nextDb = importMarkdownIntoRoot(nextDb, jNode.id, sampleDocs[offset], createId);
+        }
+      }
+
+      if (nextDb !== get().db) {
+        commit(nextDb, { recordHistory: false, triggerSync: false });
+      }
+      get().showToast('已生成前 6 天示例日记');
     },
   };
 });

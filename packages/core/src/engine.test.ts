@@ -66,6 +66,7 @@ import {
   restoreNode,
   serializeNodesToPayload,
   setNodeExtendsTags,
+  toggleCollapse,
   setNodeProperty,
   setNodeSchemaProperties,
   setNodeTaskStatus,
@@ -1347,4 +1348,33 @@ test('Emacs org-cycle local and global 3-state visibility cycling', () => {
   db2 = g2.db;
   assert.equal(g2.state, 'all');
   assert.equal(db2.nodes[xId].collapsed, false);
+});
+
+test('mergeInwardDB preserves local collapsed view state across identical-timestamp and newer remote merges', () => {
+  let { db: base, node: root } = ensureRootNode(createEmptyDB(), 'Fold Sync');
+  const parentId = root.children[0];
+  base = updateNodeContent(base, parentId, 'Parent');
+  base = createChildNode(base, parentId, 'Child').db;
+
+  // Device A collapses the parent locally (updatedAt unchanged), Device B has remote collapsed: false
+  const remoteSnapshot = JSON.parse(JSON.stringify(base)) as typeof base;
+  const localFolded = toggleCollapse(base, parentId);
+  assert.equal(localFolded.nodes[parentId].collapsed, true);
+
+  const sameTsMerge = mergeInwardDB(localFolded, remoteSnapshot);
+  assert.equal(sameTsMerge.db.nodes[parentId].collapsed, true);
+  assert.equal(sameTsMerge.changedLocal, false);
+  assert.equal(sameTsMerge.changedRemote, false);
+
+  // Even when remote edits content with a newer updatedAt while remote remains expanded,
+  // local collapsed state is preserved
+  const remoteEdited = updateNodeContent(remoteSnapshot, parentId, 'Parent Edited Remotely');
+  remoteEdited.nodes[parentId] = {
+    ...remoteEdited.nodes[parentId],
+    updatedAt: localFolded.nodes[parentId].updatedAt + 5000,
+    collapsed: false,
+  };
+  const newerMerge = mergeInwardDB(localFolded, remoteEdited);
+  assert.equal(newerMerge.db.nodes[parentId].content, 'Parent Edited Remotely');
+  assert.equal(newerMerge.db.nodes[parentId].collapsed, true);
 });

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -77,6 +77,8 @@ export const App: React.FC = () => {
     (s) => s.navIndex >= 0 && s.navIndex < s.navHistory.length - 1,
   );
   const toastMessage = useInwardStore((s) => s.toastMessage);
+  const toastAction = useInwardStore((s) => s.toastAction);
+  const dismissToast = useInwardStore((s) => s.dismissToast);
   const syncConfig = useInwardStore((s) => s.syncConfig);
   const syncStatus = useInwardStore((s) => s.syncStatus);
   const syncNow = useInwardStore((s) => s.syncNow);
@@ -145,6 +147,22 @@ export const App: React.FC = () => {
       if (savedZoom !== 1) applyUiZoom(savedZoom);
     }
   }, [init]);
+
+  // Reset scroll position to the top when navigating to a new view, page, or zoomed node
+  useLayoutEffect(() => {
+    if (useInwardStore.getState().activeBlockId) return;
+    if (mobileMainRef.current) mobileMainRef.current.scrollTop = 0;
+    if (desktopMainRef.current) desktopMainRef.current.scrollTop = 0;
+  }, [viewMode, activePageId, zoomedBlockId]);
+
+  useEffect(() => {
+    if (!ready) return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('demoDays') === '1') {
+      useInwardStore.getState().seedSamplePastJournals();
+      window.history.replaceState(null, '', window.location.pathname);
+    }
+  }, [ready]);
 
   // Background auto-sync on window focus, online reconnect, and periodic 30s poll
   useEffect(() => {
@@ -1034,11 +1052,23 @@ export const App: React.FC = () => {
     </button>
   );
 
+  const handleHomeClick = () => {
+    if (viewMode === 'journals') {
+      const collapsedAll = useInwardStore.getState().toggleAllJournalsCollapsed();
+      if (collapsedAll) {
+        if (mobileMainRef.current) mobileMainRef.current.scrollTop = 0;
+        if (desktopMainRef.current) desktopMainRef.current.scrollTop = 0;
+      }
+    } else {
+      openJournals();
+    }
+  };
+
   const homeButton = (
     <button
       type="button"
-      onClick={openJournals}
-      title="回到日记主页"
+      onClick={handleHomeClick}
+      title={viewMode === 'journals' ? '一键折叠/展开全部日期' : '回到日记主页'}
       className={`rounded-md p-1.5 transition-colors hover:bg-stone-200/60 hover:text-stone-800 ${
         viewMode === 'journals' ? 'text-stone-800' : 'text-stone-500'
       }`}
@@ -1110,6 +1140,15 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleHeaderBlankClick = (
+    e: React.MouseEvent<HTMLElement>,
+    container: HTMLElement | null
+  ) => {
+    if (e.target !== e.currentTarget || e.detail > 1) return;
+    if (!container || container.scrollTop <= 0) return;
+    container.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
   const desktopSyncButton = (
     <button
       type="button"
@@ -1145,7 +1184,10 @@ export const App: React.FC = () => {
 
   const renderMobileShell = () => (
     <div className="relative flex h-full w-full flex-col bg-[#fbfaf8]">
-      <header className="flex h-14 shrink-0 items-center justify-between px-2">
+      <header
+        onClick={(e) => handleHeaderBlankClick(e, mobileMainRef.current)}
+        className="flex h-14 shrink-0 items-center justify-between px-2"
+      >
         <div className="flex items-center gap-0.5">
           <button
             type="button"
@@ -1202,9 +1244,9 @@ export const App: React.FC = () => {
           )}
           <button
             type="button"
-            onClick={openJournals}
-            title="回到日记主页"
-            aria-label="回到日记主页"
+            onClick={handleHomeClick}
+            title={viewMode === 'journals' ? '一键折叠/展开全部日期' : '回到日记主页'}
+            aria-label={viewMode === 'journals' ? '一键折叠/展开全部日期' : '回到日记主页'}
             className={`flex h-10 w-10 items-center justify-center rounded-lg transition-colors active:bg-stone-200/70 ${
               viewMode === 'journals' ? 'text-stone-800' : 'text-stone-500'
             }`}
@@ -1511,6 +1553,7 @@ export const App: React.FC = () => {
       <div className="relative flex h-full min-w-0 flex-1 flex-col overflow-hidden">
         <header
           data-tauri-drag-region
+          onClick={(e) => handleHeaderBlankClick(e, desktopMainRef.current)}
           className="relative z-20 flex h-12 shrink-0 items-center justify-between px-3 select-none"
         >
           <div className="flex items-center gap-1">
@@ -1586,11 +1629,28 @@ export const App: React.FC = () => {
       <SyncModal />
       <ShortcutsModal />
 
-      {toastMessage && (
-        <div className="fixed bottom-20 left-1/2 z-50 -translate-x-1/2 rounded-full bg-stone-900/90 px-4 py-2 text-xs text-white shadow-lg sm:bottom-6">
-          {toastMessage}
-        </div>
-      )}
+      {toastMessage &&
+        (toastAction ? (
+          <button
+            type="button"
+            data-block-interactive="true"
+            onClick={() => {
+              const act = toastAction;
+              dismissToast();
+              act.onClick();
+            }}
+            className="fixed bottom-20 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2.5 whitespace-nowrap rounded-full bg-stone-900/92 px-4 py-2 text-xs text-white shadow-lg transition-transform active:scale-95 sm:bottom-6"
+          >
+            <span>{toastMessage}</span>
+            <span className="rounded-full bg-amber-400/20 px-2 py-0.5 font-medium text-amber-300">
+              {toastAction.label}
+            </span>
+          </button>
+        ) : (
+          <div className="fixed bottom-20 left-1/2 z-50 -translate-x-1/2 whitespace-nowrap rounded-full bg-stone-900/90 px-4 py-2 text-xs text-white shadow-lg sm:bottom-6">
+            {toastMessage}
+          </div>
+        ))}
     </div>
   );
 };
