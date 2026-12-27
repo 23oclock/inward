@@ -203,7 +203,7 @@ interface InwardState {
   setOrgCycleMode: (enabled: boolean) => void;
   setFullWidth: (enabled: boolean) => void;
   orgCycleBlock: (nodeId: string) => void;
-  orgCycleGlobalView: () => void;
+  orgCycleGlobalView: (explicitRootIds?: string[]) => void;
   insertEmptySiblingAndEdit: (anchorNodeId: string, position: 'before' | 'after') => void;
   vimCutBlock: (nodeId: string) => void;
   vimYankBlock: (nodeId: string) => void;
@@ -294,6 +294,7 @@ interface InwardState {
   mobileCutNode: (nodeId: string) => void;
   pasteCachedBlocksAt: (
     target:
+      | { kind: 'before'; nodeId: string }
       | { kind: 'after'; nodeId: string }
       | { kind: 'child'; parentId: string }
       | { kind: 'page' },
@@ -835,17 +836,19 @@ export const useInwardStore = create<InwardState>((set, get) => {
       state.showToast(label);
     },
 
-    orgCycleGlobalView: () => {
+    orgCycleGlobalView: (explicitRootIds) => {
       const state = get();
       const { db, viewMode, activePageId, zoomedBlockId } = state;
       const rootIds =
-        viewMode === 'journals'
-          ? getJournalNodes(db).map((j) => j.id)
-          : zoomedBlockId
-            ? [zoomedBlockId]
-            : activePageId
-              ? [activePageId]
-              : [];
+        explicitRootIds && explicitRootIds.length > 0
+          ? explicitRootIds
+          : viewMode === 'journals'
+            ? getJournalNodes(db).map((j) => j.id)
+            : zoomedBlockId
+              ? [zoomedBlockId]
+              : activePageId
+                ? [activePageId]
+                : [];
       if (rootIds.length === 0) return;
 
       const res = orgCycleGlobal(db, rootIds);
@@ -1785,18 +1788,24 @@ export const useInwardStore = create<InwardState>((set, get) => {
           focusNode.parentId === focusNode.rootId,
       );
 
+      const isMobileViewport =
+        typeof window !== 'undefined' && window.innerWidth < 768;
+
       set({
         selectedBlockIds: [],
         selectedBlockIdSet: new Set(),
         isEditingBlock: false,
+        ...(isMobileViewport ? { mobileComposerMode: { kind: 'create' as const } } : {}),
         clipboardBadge: { count: normalized.length, mode: 'cut' },
       });
-      commit(res.db, {
-        focusBlockId: res.focusNodeId,
-        cursorOffset: res.cursorOffset,
-        forceEditing: focusIsEmptyPlaceholder,
-      });
-      if (!res.focusNodeId) {
+      commit(res.db, isMobileViewport
+        ? undefined
+        : {
+            focusBlockId: res.focusNodeId,
+            cursorOffset: res.cursorOffset,
+            forceEditing: focusIsEmptyPlaceholder,
+          });
+      if (isMobileViewport || !res.focusNodeId) {
         set({ activeBlockId: null, activeAncestorIds: new Set() });
       }
       get().showToast(
@@ -1824,7 +1833,6 @@ export const useInwardStore = create<InwardState>((set, get) => {
         selectedBlockIds: [],
         selectedBlockIdSet: new Set(),
         isEditingBlock: false,
-        clipboardBadge: { count: normalized.length, mode: 'cut' },
       });
       commit(res.db, {
         focusBlockId: res.focusNodeId,
@@ -2239,6 +2247,7 @@ export const useInwardStore = create<InwardState>((set, get) => {
       const cached = getCachedClipboardBlocks();
       if (!cached || cached.payload.nodes.length === 0) {
         get().clearMobileClipboard();
+        get().showToast('剪贴板为空，请重新复制或剪切');
         return false;
       }
 
@@ -2247,28 +2256,36 @@ export const useInwardStore = create<InwardState>((set, get) => {
       lastTypingNodeId = null;
       let res;
 
-      if (target.kind === 'after') {
+      if (target.kind === 'before' || target.kind === 'after') {
         const anchor = db.nodes[target.nodeId];
-        if (!anchor || anchor.deletedAt) return false;
+        if (!anchor || anchor.deletedAt) {
+          get().showToast('未找到可粘贴的目标位置');
+          return false;
+        }
         if (anchor.parentId !== null && anchor.id !== zoomedBlockId) {
           const parent = db.nodes[anchor.parentId];
           const idx = parent ? parent.children.indexOf(anchor.id) : -1;
           res = insertNodeSubtrees(db, {
             parentId: anchor.parentId,
-            insertIndex: idx >= 0 ? idx + 1 : undefined,
+            insertIndex:
+              idx >= 0 ? (target.kind === 'before' ? idx : idx + 1) : undefined,
             subtrees: cached.payload.nodes,
             propertyDefs: cached.payload.propertyDefs,
           });
         } else {
           res = insertNodeSubtrees(db, {
             parentId: anchor.id,
+            ...(target.kind === 'before' ? { insertIndex: 0 } : {}),
             subtrees: cached.payload.nodes,
             propertyDefs: cached.payload.propertyDefs,
           });
         }
       } else if (target.kind === 'child') {
         const parent = db.nodes[target.parentId];
-        if (!parent || parent.deletedAt) return false;
+        if (!parent || parent.deletedAt) {
+          get().showToast('未找到可粘贴的目标位置');
+          return false;
+        }
         const baseDb = parent.collapsed
           ? {
               ...db,
@@ -2284,11 +2301,18 @@ export const useInwardStore = create<InwardState>((set, get) => {
           propertyDefs: cached.payload.propertyDefs,
         });
       } else {
+        const activeJournal =
+          activePageId && db.nodes[activePageId] && !db.nodes[activePageId].deletedAt
+            ? activePageId
+            : null;
         const targetParentId =
           viewMode === 'page'
             ? zoomedBlockId ?? activePageId
-            : activePageId ?? getJournalNodes(db)[0]?.id ?? null;
-        if (!targetParentId) return false;
+            : activeJournal ?? getJournalNodes(db)[0]?.id ?? null;
+        if (!targetParentId) {
+          get().showToast('未找到可粘贴的目标位置');
+          return false;
+        }
         res = insertNodeSubtrees(db, {
           parentId: targetParentId,
           subtrees: cached.payload.nodes,
@@ -2296,8 +2320,18 @@ export const useInwardStore = create<InwardState>((set, get) => {
         });
       }
 
-      if (res.insertedIds.length === 0) return false;
+      if (res.insertedIds.length === 0) {
+        get().showToast('未找到可粘贴的目标位置');
+        return false;
+      }
+      const firstId = res.insertedIds[0];
       commit(res.db);
+      set({
+        activeBlockId: firstId,
+        activeAncestorIds: computeAncestorIdSet(res.db, firstId),
+        isEditingBlock: false,
+        mobileComposerMode: { kind: 'create' },
+      });
       get().showToast(
         res.insertedIds.length === 1
           ? '已粘贴节点'

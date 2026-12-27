@@ -43,10 +43,12 @@ import {
 import { saveImageAsset } from './utils/assetStore';
 import {
   applyFontSize,
+  applyMobilePadding,
   applyUiFontSize,
   applyUiZoom,
   getCurrentUiZoom,
   loadFontSize,
+  loadMobilePadding,
   loadUiFontSize,
   loadUiZoom,
 } from './utils/uiPrefs';
@@ -134,9 +136,10 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     void init();
-    // Restore saved body/UI font sizes & desktop UI zoom scale on startup
+    // Restore saved body/UI font sizes, mobile padding & desktop UI zoom scale on startup
     applyFontSize(loadFontSize());
     applyUiFontSize(loadUiFontSize());
+    applyMobilePadding(loadMobilePadding());
     if (window.innerWidth >= 768) {
       const savedZoom = loadUiZoom();
       if (savedZoom !== 1) applyUiZoom(savedZoom);
@@ -1219,7 +1222,7 @@ export const App: React.FC = () => {
         onTouchMove={handleMobileTouchMove}
         onTouchEnd={handleMobileTouchEnd}
         onTouchCancel={handleMobileTouchEnd}
-        className="flex-1 overflow-x-hidden overflow-y-auto [scrollbar-gutter:stable]"
+        className="flex-1 overflow-x-hidden overflow-y-auto"
       >
         {(pullDistance > 0 || pullSyncing) && (
           <div

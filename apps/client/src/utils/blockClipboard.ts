@@ -82,8 +82,11 @@ export function writeBlocksToClipboard(
     }
   }
 
+  const isMobileViewport =
+    typeof window !== 'undefined' && window.innerWidth < 768;
+
   let copiedViaExecCommand = false;
-  if (typeof document !== 'undefined') {
+  if (typeof document !== 'undefined' && !isMobileViewport) {
     const onCopy = (ev: ClipboardEvent) => {
       if (!ev.clipboardData) return;
       ev.preventDefault();

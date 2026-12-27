@@ -11,6 +11,7 @@ const UI_FONT_SIZE_STORAGE_KEY = 'inward_ui_font_size_v1';
 const VIM_MODE_STORAGE_KEY = 'inward_vim_mode_v1';
 const ORG_CYCLE_MODE_STORAGE_KEY = 'inward_org_cycle_mode_v1';
 const FULL_WIDTH_STORAGE_KEY = 'inward_full_width_v1';
+const MOBILE_PADDING_STORAGE_KEY = 'inward_mobile_padding_v1';
 
 export const MIN_UI_ZOOM = 0.5;
 export const DEFAULT_FONT_SIZE = 15;
@@ -19,6 +20,9 @@ export const MAX_FONT_SIZE = 24;
 export const DEFAULT_UI_FONT_SIZE = 13;
 export const MIN_UI_FONT_SIZE = 11;
 export const MAX_UI_FONT_SIZE = 20;
+export const DEFAULT_MOBILE_PADDING = 14;
+export const MIN_MOBILE_PADDING = 0;
+export const MAX_MOBILE_PADDING = 28;
 
 let currentUiZoom = 1;
 
@@ -182,4 +186,29 @@ export function saveFullWidth(enabled: boolean): void {
   } catch {
     // ignore
   }
+}
+
+export function loadMobilePadding(): number {
+  try {
+    const raw = localStorage.getItem(MOBILE_PADDING_STORAGE_KEY);
+    if (raw === null) return DEFAULT_MOBILE_PADDING;
+    const num = Number(raw);
+    if (Number.isFinite(num) && num >= MIN_MOBILE_PADDING && num <= MAX_MOBILE_PADDING) {
+      return Math.round(num);
+    }
+  } catch {
+    // ignore
+  }
+  return DEFAULT_MOBILE_PADDING;
+}
+
+export function applyMobilePadding(px: number): number {
+  const clamped = Math.max(MIN_MOBILE_PADDING, Math.min(MAX_MOBILE_PADDING, Math.round(px)));
+  document.documentElement.style.setProperty('--inward-mobile-padding', `${clamped}px`);
+  try {
+    localStorage.setItem(MOBILE_PADDING_STORAGE_KEY, String(clamped));
+  } catch {
+    // ignore
+  }
+  return clamped;
 }

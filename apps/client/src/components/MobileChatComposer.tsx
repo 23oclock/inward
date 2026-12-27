@@ -52,6 +52,7 @@ export const MobileChatComposer: React.FC = () => {
   const viewMode = useInwardStore((s) => s.viewMode);
   const activePageId = useInwardStore((s) => s.activePageId);
   const zoomedBlockId = useInwardStore((s) => s.zoomedBlockId);
+  const activeBlockId = useInwardStore((s) => s.activeBlockId);
   const mode = useInwardStore((s) => s.mobileComposerMode);
   const setMobileComposerMode = useInwardStore((s) => s.setMobileComposerMode);
   const selectBlock = useInwardStore((s) => s.selectBlock);
@@ -1052,7 +1053,19 @@ export const MobileChatComposer: React.FC = () => {
 
           {/* Conditional paste row when clipboard has copied/cut nodes */}
           {clipboardBadge && (
-            <div className="mt-2 grid grid-cols-2 gap-2">
+            <div className="mt-2 grid grid-cols-3 gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const targetId = menuNode.id;
+                  closeMenuSheet();
+                  pasteCachedBlocksAt({ kind: 'before', nodeId: targetId });
+                }}
+                className="flex items-center justify-center gap-1 rounded-xl border border-amber-300/70 bg-amber-50/80 py-2.5 text-[12.5px] font-medium text-amber-900 active:bg-amber-100"
+              >
+                <ArrowUp size={14} />
+                <span>上方</span>
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -1060,10 +1073,10 @@ export const MobileChatComposer: React.FC = () => {
                   closeMenuSheet();
                   pasteCachedBlocksAt({ kind: 'after', nodeId: targetId });
                 }}
-                className="flex items-center justify-center gap-1.5 rounded-xl border border-amber-300/70 bg-amber-50/80 py-2.5 text-[13px] font-medium text-amber-900 active:bg-amber-100"
+                className="flex items-center justify-center gap-1 rounded-xl border border-amber-300/70 bg-amber-50/80 py-2.5 text-[12.5px] font-medium text-amber-900 active:bg-amber-100"
               >
-                <ClipboardPaste size={15} />
-                <span>粘贴到下方 ({clipboardBadge.count})</span>
+                <ArrowDown size={14} />
+                <span>下方</span>
               </button>
               <button
                 type="button"
@@ -1072,10 +1085,10 @@ export const MobileChatComposer: React.FC = () => {
                   closeMenuSheet();
                   pasteCachedBlocksAt({ kind: 'child', parentId: targetId });
                 }}
-                className="flex items-center justify-center gap-1.5 rounded-xl border border-amber-300/70 bg-amber-50/80 py-2.5 text-[13px] font-medium text-amber-900 active:bg-amber-100"
+                className="flex items-center justify-center gap-1 rounded-xl border border-amber-300/70 bg-amber-50/80 py-2.5 text-[12.5px] font-medium text-amber-900 active:bg-amber-100"
               >
-                <CornerDownRight size={15} />
-                <span>粘贴为子节点 ({clipboardBadge.count})</span>
+                <CornerDownRight size={14} />
+                <span>子节点</span>
               </button>
             </div>
           )}
@@ -1183,32 +1196,95 @@ export const MobileChatComposer: React.FC = () => {
     );
   }
 
-  // Route B State 4: Minimal resting state — floating "+" FAB + on-demand Paste pill
+  // Route B State 4: Dedicated Paste Dock when clipboard has copied/cut nodes, or minimal "+" FAB
+  const pasteTargetNode = (() => {
+    if (!clipboardBadge || !activeBlockId) return null;
+    const n = db.nodes[activeBlockId];
+    if (!n || n.deletedAt || n.parentId === null || n.id === zoomedBlockId) return null;
+    return n;
+  })();
+
+  if (clipboardBadge) {
+    const targetPreview = pasteTargetNode
+      ? pasteTargetNode.content
+          .trim()
+          .replace(/^(?:TODO|DOING|WAITING|SOMEDAY|DONE|CANCELED)\s+/, '')
+          .slice(0, 14) || '当前节点'
+      : '';
+
+    return (
+      <div
+        data-block-interactive="true"
+        style={{ bottom: 0 }}
+        className="safe-bottom pointer-events-none fixed left-0 right-0 z-30 px-3 pb-2.5"
+      >
+        <div className="pointer-events-auto overflow-hidden rounded-2xl border border-amber-300/80 bg-[#fbfaf8]/98 shadow-[0_4px_20px_rgba(28,25,23,0.12)] backdrop-blur-sm">
+          <div className="flex items-center justify-between gap-2 px-3 py-2">
+            <div className="flex min-w-0 items-center gap-1.5 text-[12.5px] font-medium text-amber-900">
+              <ClipboardPaste size={14} className="shrink-0" />
+              <span className="truncate">
+                {pasteTargetNode
+                  ? `粘贴 ${clipboardBadge.count} 项到「${targetPreview}」`
+                  : `已${clipboardBadge.mode === 'cut' ? '剪切' : '复制'} ${clipboardBadge.count} 项 · 点选任意行选位置`}
+              </span>
+            </div>
+            <button
+              type="button"
+              aria-label="取消粘贴"
+              onClick={clearMobileClipboard}
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-stone-400 active:bg-stone-200/70 active:text-stone-700"
+            >
+              <X size={15} />
+            </button>
+          </div>
+          <div className="mx-3 h-px bg-amber-200/60" />
+          {pasteTargetNode ? (
+            <div className="grid grid-cols-3 text-[12.5px] font-medium text-amber-950">
+              <button
+                type="button"
+                onClick={() => pasteCachedBlocksAt({ kind: 'before', nodeId: pasteTargetNode.id })}
+                className="flex items-center justify-center gap-1.5 py-2.5 active:bg-amber-100/70"
+              >
+                <ArrowUp size={14} />
+                <span>上方</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => pasteCachedBlocksAt({ kind: 'after', nodeId: pasteTargetNode.id })}
+                className="flex items-center justify-center gap-1.5 border-x border-amber-200/50 py-2.5 active:bg-amber-100/70"
+              >
+                <ArrowDown size={14} />
+                <span>下方</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => pasteCachedBlocksAt({ kind: 'child', parentId: pasteTargetNode.id })}
+                className="flex items-center justify-center gap-1.5 py-2.5 active:bg-amber-100/70"
+              >
+                <CornerDownRight size={14} />
+                <span>子级</span>
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => pasteCachedBlocksAt({ kind: 'page' })}
+              className="flex w-full items-center justify-center gap-1.5 py-2.5 text-[12.5px] font-medium text-amber-950 active:bg-amber-100/70"
+            >
+              <ClipboardPaste size={14} />
+              <span>粘贴到当前页末尾 ({clipboardBadge.count})</span>
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div
       data-block-interactive="true"
       className="safe-bottom pointer-events-none fixed bottom-5 right-4 z-30 flex items-center gap-2.5"
     >
-      {clipboardBadge && (
-        <div className="pointer-events-auto flex items-center overflow-hidden rounded-full border border-amber-300/80 bg-[#fbfaf8]/95 shadow-[0_3px_12px_rgba(28,25,23,0.12)] backdrop-blur-sm">
-          <button
-            type="button"
-            onClick={() => pasteCachedBlocksAt({ kind: 'page' })}
-            className="flex h-10 items-center gap-1.5 pl-3.5 pr-2 text-[13px] font-medium text-amber-900 active:bg-amber-100/70"
-          >
-            <ClipboardPaste size={15} />
-            <span>粘贴 ({clipboardBadge.count})</span>
-          </button>
-          <button
-            type="button"
-            aria-label="清空剪贴板"
-            onClick={clearMobileClipboard}
-            className="flex h-10 items-center pr-2.5 pl-1 text-stone-400 active:text-stone-700"
-          >
-            <X size={14} />
-          </button>
-        </div>
-      )}
       <button
         type="button"
         aria-label="新建节点"

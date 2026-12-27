@@ -25,14 +25,19 @@ import { formatAssetBytes } from '../utils/assetStore';
 import { cleanupUnusedAssets, findUnusedLocalAssets } from '../utils/syncClient';
 import {
   DEFAULT_FONT_SIZE,
+  DEFAULT_MOBILE_PADDING,
   DEFAULT_UI_FONT_SIZE,
   MAX_FONT_SIZE,
+  MAX_MOBILE_PADDING,
   MAX_UI_FONT_SIZE,
   MIN_FONT_SIZE,
+  MIN_MOBILE_PADDING,
   MIN_UI_FONT_SIZE,
   applyFontSize,
+  applyMobilePadding,
   applyUiFontSize,
   loadFontSize,
+  loadMobilePadding,
   loadUiFontSize,
 } from '../utils/uiPrefs';
 
@@ -47,6 +52,7 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({ isMobile }) => {
   const [open, setOpen] = useState(false);
   const [fontSize, setFontSize] = useState<number>(() => loadFontSize());
   const [uiFontSize, setUiFontSize] = useState<number>(() => loadUiFontSize());
+  const [mobilePadding, setMobilePadding] = useState<number>(() => loadMobilePadding());
   const rootRef = useRef<HTMLDivElement | null>(null);
 
   const db = useInwardStore((s) => s.db);
@@ -299,6 +305,43 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({ isMobile }) => {
               </button>
             </div>
           </div>
+
+          {isMobile && (
+            <div className="flex items-center justify-between gap-2 px-3 py-2.5 text-[14.5px] text-stone-700">
+              <div className="flex items-center gap-3">
+                <MoveHorizontal size={15} className="text-stone-400" />
+                <span>页面边距</span>
+              </div>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  title="减小页面边距"
+                  disabled={mobilePadding <= MIN_MOBILE_PADDING}
+                  onClick={() => setMobilePadding(applyMobilePadding(mobilePadding - 2))}
+                  className="flex h-8 w-8 items-center justify-center rounded border border-stone-200 text-stone-600 transition-colors hover:bg-stone-100 disabled:opacity-35"
+                >
+                  <Minus size={14} />
+                </button>
+                <button
+                  type="button"
+                  title="点击还原默认页面边距 (14px)"
+                  onClick={() => setMobilePadding(applyMobilePadding(DEFAULT_MOBILE_PADDING))}
+                  className="min-w-[40px] rounded px-1 py-0.5 text-center text-[13.5px] tabular-nums text-stone-600 hover:bg-stone-100"
+                >
+                  {mobilePadding}
+                </button>
+                <button
+                  type="button"
+                  title="增大页面边距"
+                  disabled={mobilePadding >= MAX_MOBILE_PADDING}
+                  onClick={() => setMobilePadding(applyMobilePadding(mobilePadding + 2))}
+                  className="flex h-8 w-8 items-center justify-center rounded border border-stone-200 text-stone-600 transition-colors hover:bg-stone-100 disabled:opacity-35"
+                >
+                  <Plus size={14} />
+                </button>
+              </div>
+            </div>
+          )}
 
           {!isMobile && (
             <button

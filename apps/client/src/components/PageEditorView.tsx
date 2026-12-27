@@ -47,6 +47,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({ isMobile }) => {
   const startEditingBlock = useInwardStore((s) => s.startEditingBlock);
   const zoomToBlock = useInwardStore((s) => s.zoomToBlock);
   const fullWidth = useInwardStore((s) => s.fullWidth);
+  const orgCycleGlobalView = useInwardStore((s) => s.orgCycleGlobalView);
 
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState('');
@@ -58,6 +59,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({ isMobile }) => {
   const titleTagInputRef = useRef<HTMLInputElement | null>(null);
   const titleOverflowRef = useRef<HTMLDivElement | null>(null);
   const hadActiveBeforeBlankClickRef = useRef(false);
+  const titleLastTapAtRef = useRef<number>(0);
 
   useEffect(() => {
     setEditingTitle(false);
@@ -106,7 +108,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({ isMobile }) => {
     isFullWidth ? 'max-w-6xl' : 'max-w-3xl'
   } flex-1 transition-[max-width] duration-150 ${
     isMobile
-      ? 'px-4 pt-2 pb-24'
+      ? 'px-[var(--inward-mobile-padding,14px)] pt-2 pb-20'
       : `${isFullWidth ? '' : 'inward-margin-tags-host '}px-12 pt-3 pb-16`
   }`;
   const titleInset = isMobile ? 'px-1' : '';
@@ -118,6 +120,9 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({ isMobile }) => {
 
   if (viewMode === 'journals') {
     const todayDate = getTodayDateString();
+    const hasHistoricalJournals = journals.some((j) =>
+      Boolean(j.journalDate && j.journalDate !== todayDate),
+    );
     return (
       <div className="flex min-h-full flex-col">
         <div className={containerClass}>
@@ -130,10 +135,10 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({ isMobile }) => {
                 <article
                   key={journal.id}
                   className={`py-5 first:pt-0 ${
-                    !isHistorical
+                    !isHistorical && hasHistoricalJournals
                       ? isMobile
-                        ? 'min-h-[calc(100dvh-56px)]'
-                        : 'min-h-[calc(100vh-120px)]'
+                        ? 'min-h-[calc(100dvh-64px)]'
+                        : 'min-h-[calc(100vh-60px)]'
                       : ''
                   }`}
                 >
@@ -467,13 +472,40 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({ isMobile }) => {
                     />
                   ) : (
                     <div
-                      className={`relative flex min-w-0 flex-1 items-center justify-between gap-3 ${titleInset}`}
+                      onClick={() => orgCycleGlobalView([page.id])}
+                      title="点击循环折叠/展开全页节点"
+                      className={`relative flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-3 ${titleInset}`}
                     >
                       <h1
-                        onClick={startRename}
-                        title={page.isJournal ? undefined : '点击重命名'}
+                        onClick={(e) => {
+                          if (page.isJournal || page.isSystem) return;
+                          e.stopPropagation();
+                          if (isMobile) {
+                            const now = Date.now();
+                            if (now - titleLastTapAtRef.current < 280) {
+                              titleLastTapAtRef.current = 0;
+                              startRename();
+                            } else {
+                              titleLastTapAtRef.current = now;
+                              orgCycleGlobalView([page.id]);
+                            }
+                          } else {
+                            startRename();
+                          }
+                        }}
+                        title={
+                          page.isJournal || page.isSystem
+                            ? '点击循环折叠/展开全页节点'
+                            : isMobile
+                              ? '单击循环折叠/展开，双击重命名'
+                              : '点击重命名'
+                        }
                         className={`min-w-0 ${pageTitleClass} ${
-                          page.isJournal ? '' : 'cursor-text'
+                          page.isJournal || page.isSystem
+                            ? 'cursor-pointer'
+                            : isMobile
+                              ? 'cursor-pointer'
+                              : 'cursor-text'
                         }`}
                       >
                         <RichInlineContent
@@ -592,6 +624,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({ isMobile }) => {
 
                         return (
                           <div
+                            onClick={(e) => e.stopPropagation()}
                             className={`inward-tag-rail-title flex shrink-0 flex-nowrap items-center justify-end gap-1 transition-opacity duration-150 ${
                               titleTagOpen || titleOverflowOpen ? 'z-30' : ''
                             } ${

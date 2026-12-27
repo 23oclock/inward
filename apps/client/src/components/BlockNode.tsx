@@ -360,6 +360,8 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
     const rowRef = useRef<HTMLDivElement | null>(null);
     const editorHandleRef = useRef<LiveBlockEditorHandle | null>(null);
     const suppressClickUntilRef = useRef<number>(0);
+    const mobileLastTapAtRef = useRef<number>(0);
+    const mobileLastTapFoldedRef = useRef<boolean>(false);
     const bulletMenuRef = useRef<HTMLDivElement | null>(null);
     const bulletMenuPortalRef = useRef<HTMLDivElement | null>(null);
     const blockTagInputRef = useRef<HTMLInputElement | null>(null);
@@ -839,8 +841,35 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
         return;
       }
 
-      // Mobile Route B: single tap opens the bottom Edit Card directly
-      setMobileComposerMode({ kind: 'edit', nodeId: blockId });
+      // Mobile: zero-delay single tap focuses + folds/unfolds; double tap restores fold and edits
+      const now = Date.now();
+      if (now - mobileLastTapAtRef.current < 280) {
+        mobileLastTapAtRef.current = 0;
+        if (mobileLastTapFoldedRef.current) {
+          mobileLastTapFoldedRef.current = false;
+          toggleCollapseBlock(blockId);
+        }
+        selectBlock(blockId);
+        setMobileComposerMode({ kind: 'edit', nodeId: blockId });
+        return;
+      }
+
+      mobileLastTapAtRef.current = now;
+      if (storeState.mobileComposerMode.kind !== 'create') {
+        setMobileComposerMode({ kind: 'create' });
+      }
+      selectBlock(blockId);
+
+      const canFold = !isZoomRoot && (hasChildren || Boolean(block.viewConfig));
+      if (canFold && !storeState.clipboardBadge) {
+        mobileLastTapFoldedRef.current = true;
+        toggleCollapseBlock(blockId);
+      } else if (isZoomRoot && !storeState.clipboardBadge) {
+        mobileLastTapFoldedRef.current = false;
+        useInwardStore.getState().orgCycleGlobalView([blockId]);
+      } else {
+        mobileLastTapFoldedRef.current = false;
+      }
     };
 
     // Desktop drag-and-drop handlers
@@ -997,6 +1026,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
         } catch {
           // ignore unsupported vibrate
         }
+        selectBlock(blockId);
         setMobileComposerMode({ kind: 'menu', nodeId: blockId });
       }, 360);
     };
@@ -1045,11 +1075,15 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
     // Bullet threading geometry (connects parent bullet center -> child bullet center)
     const threadLeftClass = isMobile
       ? depth <= MOBILE_MAX_INDENT_DEPTH - 1
-        ? '-left-[7.5px]'
-        : '-left-[8px]'
+        ? '-left-[12px]'
+        : '-left-[7.5px]'
       : '-left-[15px]';
-    const threadElbowWidthClass = isMobile ? 'w-[21px]' : 'w-[22px]';
-    const parentStemLeftClass = isMobile ? 'left-[13px]' : 'left-[9px]';
+    const threadElbowWidthClass = isMobile
+      ? depth <= MOBILE_MAX_INDENT_DEPTH - 1
+        ? 'w-[19px]'
+        : 'w-[15px]'
+      : 'w-[22px]';
+    const parentStemLeftClass = isMobile ? 'left-[6px]' : 'left-[9px]';
 
     return (
       <div
@@ -1093,7 +1127,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                     : isMobile && isSelected && !isEditing
                       ? 'bg-stone-100/80'
                       : 'hover:bg-stone-100/50'
-          } ${isMobile ? 'py-0.5 px-1' : 'py-0.5 pr-1'}`}
+          } ${isMobile ? 'py-0.5 pl-0 pr-1' : 'py-0.5 pr-1'}`}
           style={
             swipeDelta !== 0
               ? { transform: `translateX(${swipeDelta * 0.45}px)`, transition: 'none' }
@@ -1119,7 +1153,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
               <div
                 style={{ top: baseStemTop }}
                 className={`pointer-events-none absolute ${
-                  isMobile ? 'left-[13.5px]' : 'left-[9.5px]'
+                  isMobile ? 'left-[6.5px]' : 'left-[9.5px]'
                 } bottom-0 z-10 w-px bg-stone-200/90`}
               />
             )}
@@ -1201,6 +1235,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                     if (hasMultiSelection) {
                       toggleBlockInSelection(blockId);
                     } else {
+                      selectBlock(blockId);
                       setMobileComposerMode({ kind: 'menu', nodeId: blockId });
                     }
                   } else if (e.ctrlKey || e.metaKey) {
@@ -1215,7 +1250,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                 }}
                 style={{ marginTop: bulletMarginTop }}
                 className={`flex items-center justify-center rounded-full transition-colors hover:bg-amber-100 ${
-                  isMobile ? 'mr-1 h-5 w-5' : 'mr-1.5 h-5 w-5 cursor-grab active:cursor-grabbing'
+                  isMobile ? '-ml-[3px] mr-1 h-5 w-5' : 'mr-1.5 h-5 w-5 cursor-grab active:cursor-grabbing'
                 }`}
               >
                 {isMobile && hasMultiSelection ? (
@@ -1231,9 +1266,9 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                 ) : (
                   <span
                     className={`block rounded-full transition-all ${
-                      block.collapsed && hasChildren
+                      block.collapsed && (hasChildren || Boolean(block.viewConfig))
                         ? isMobile
-                          ? 'h-1.5 w-1.5 bg-amber-600'
+                          ? 'h-1.5 w-1.5 bg-amber-600 ring-[2.5px] ring-amber-200/90'
                           : 'h-2 w-2 bg-amber-600 ring-3 ring-amber-200'
                         : isSelected || isBlockSelected
                           ? isMobile
@@ -2411,32 +2446,6 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
               </div>
             )}
           </div>
-
-          {/* Mobile: consistent right-edge gutter; show chevron for both expanded (subtle) and collapsed states */}
-          {isMobile && !isZoomRoot && (
-            hasChildren || Boolean(block.viewConfig) ? (
-              <button
-                type="button"
-                aria-label={block.collapsed ? '展开子节点' : '折叠子节点'}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  toggleCollapseBlock(blockId);
-                }}
-                style={{ marginTop: bulletMarginTop }}
-                className={`ml-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded transition-colors active:bg-stone-200/70 ${
-                  block.collapsed ? 'text-amber-700/75' : 'text-stone-300/80'
-                }`}
-              >
-                {block.collapsed ? (
-                  <ChevronRight size={12} strokeWidth={1.75} />
-                ) : (
-                  <ChevronDown size={12} strokeWidth={1.6} />
-                )}
-              </button>
-            ) : (
-              <span className="ml-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
-            )
-          )}
         </div>
 
         {dropPos === 'after' && (
@@ -2449,7 +2458,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
             className={
               isMobile
                 ? depth < MOBILE_MAX_INDENT_DEPTH - 1
-                  ? 'ml-[13.5px] border-l border-stone-200/90 pl-1.5'
+                  ? 'ml-[6.5px] border-l border-stone-200/90 pl-[10.5px]'
                   : 'ml-0.5 border-l border-stone-200/90 pl-1.5'
                 : 'ml-[9.5px] border-l border-stone-200/90 pl-[13.5px]'
             }
