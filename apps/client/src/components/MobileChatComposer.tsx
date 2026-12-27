@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal, flushSync } from 'react-dom';
 import {
   ArrowDown,
@@ -6,8 +6,8 @@ import {
   Calendar,
   Check,
   CheckSquare,
-  ChevronDown,
-  ChevronRight,
+  ClipboardPaste,
+  Copy,
   CornerDownRight,
   Hash,
   ImagePlus,
@@ -15,11 +15,11 @@ import {
   IndentIncrease,
   ListChecks,
   Maximize2,
-  Pencil,
+  Plus,
+  Scissors,
   Sigma,
   SquareDashedBottom,
   Trash2,
-  Undo2,
   X,
 } from 'lucide-react';
 import {
@@ -60,9 +60,7 @@ export const MobileChatComposer: React.FC = () => {
   const removeTagFromNode = useInwardStore((s) => s.removeTagFromNode);
   const cycleTaskStatus = useInwardStore((s) => s.cycleTaskStatus);
   const removeBlock = useInwardStore((s) => s.removeBlock);
-  const toggleCollapseBlock = useInwardStore((s) => s.toggleCollapseBlock);
   const zoomToBlock = useInwardStore((s) => s.zoomToBlock);
-  const undo = useInwardStore((s) => s.undo);
   const moveUp = useInwardStore((s) => s.moveUp);
   const moveDown = useInwardStore((s) => s.moveDown);
   const selectedBlockIds = useInwardStore((s) => s.selectedBlockIds);
@@ -72,7 +70,14 @@ export const MobileChatComposer: React.FC = () => {
   const moveSelectedBlocksDown = useInwardStore((s) => s.moveSelectedBlocksDown);
   const indentSelectedBlocks = useInwardStore((s) => s.indentSelectedBlocks);
   const outdentSelectedBlocks = useInwardStore((s) => s.outdentSelectedBlocks);
+  const copySelectedBlocks = useInwardStore((s) => s.copySelectedBlocks);
+  const cutSelectedBlocks = useInwardStore((s) => s.cutSelectedBlocks);
   const deleteSelectedBlocks = useInwardStore((s) => s.deleteSelectedBlocks);
+  const clipboardBadge = useInwardStore((s) => s.clipboardBadge);
+  const clearMobileClipboard = useInwardStore((s) => s.clearMobileClipboard);
+  const mobileCopyNode = useInwardStore((s) => s.mobileCopyNode);
+  const mobileCutNode = useInwardStore((s) => s.mobileCutNode);
+  const pasteCachedBlocksAt = useInwardStore((s) => s.pasteCachedBlocksAt);
   const createChildUnderParentWithFields = useInwardStore(
     (s) => s.createChildUnderParentWithFields,
   );
@@ -101,40 +106,16 @@ export const MobileChatComposer: React.FC = () => {
   const [customTagInput, setCustomTagInput] = useState('');
   const [metaOpen, setMetaOpen] = useState(false);
   const [vvBox, setVvBox] = useState<{ top: number; height: number } | null>(null);
-  const [vkState, setVkState] = useState<{ supported: boolean; open: boolean }>({
-    supported: false,
-    open: false,
-  });
+  const [cardVisible, setCardVisible] = useState(true);
 
   // Native Tauri Android/iOS shells handle systemBars + IME natively via WindowInsets,
   // so `fixed inset-0` already fits cleanly above the keyboard with zero JS/CSS hacks.
-  // In mobile browsers, use W3C VirtualKeyboard (Android) or visualViewport (iOS).
+  // Android mobile browsers use `interactive-widget=resizes-content` natively;
+  // only iOS Safari (which shrinks visualViewport without resizing layout viewport) needs vvBox.
   useEffect(() => {
     const isTauriNative = '__TAURI_INTERNALS__' in window;
-    if (isTauriNative) return;
-
-    const nav = navigator as Navigator & {
-      virtualKeyboard?: EventTarget & {
-        overlaysContent: boolean;
-        boundingRect: DOMRect;
-      };
-    };
-    if (nav.virtualKeyboard) {
-      try {
-        const vk = nav.virtualKeyboard;
-        vk.overlaysContent = true;
-        const onGeometryChange = () => {
-          setVkState({ supported: true, open: vk.boundingRect.height > 0 });
-        };
-        onGeometryChange();
-        vk.addEventListener('geometrychange', onGeometryChange);
-        return () => {
-          vk.removeEventListener('geometrychange', onGeometryChange);
-        };
-      } catch {
-        // fall through to visualViewport fallback
-      }
-    }
+    const isIos = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+    if (isTauriNative || !isIos) return;
 
     const vv = window.visualViewport;
     if (!vv) return;
@@ -142,10 +123,14 @@ export const MobileChatComposer: React.FC = () => {
     const syncViewport = () => {
       cancelAnimationFrame(rafId);
       rafId = requestAnimationFrame(() => {
-        setVvBox({
-          top: Math.round(vv.offsetTop),
-          height: Math.round(vv.height),
-        });
+        if (vv.height < window.innerHeight - 60) {
+          setVvBox({
+            top: Math.round(vv.offsetTop),
+            height: Math.round(vv.height),
+          });
+        } else {
+          setVvBox(null);
+        }
       });
     };
     syncViewport();
@@ -164,11 +149,67 @@ export const MobileChatComposer: React.FC = () => {
     mode.kind === 'reply' ? db.nodes[mode.parentId] ?? null : null;
   const insertAfterNode =
     mode.kind === 'insertAfter' ? db.nodes[mode.afterNodeId] ?? null : null;
+  const menuNode =
+    mode.kind === 'menu' ? db.nodes[mode.nodeId] ?? null : null;
 
   const isCardOpen =
     (mode.kind === 'edit' && Boolean(editingNode)) ||
     (mode.kind === 'insertAfter' && Boolean(insertAfterNode)) ||
+    (mode.kind === 'reply' && Boolean(replyParentNode)) ||
     composeOpen;
+
+  // Focus synchronously and wait for mobile browser IME resize before revealing card
+  useLayoutEffect(() => {
+    if (!isCardOpen) {
+      setCardVisible(true);
+      return;
+    }
+
+    const el = editorRef.current;
+    if (el) {
+      el.focus({ preventScroll: true });
+      if (mode.kind === 'edit') {
+        el.selectionStart = el.value.length;
+        el.selectionEnd = el.value.length;
+      }
+    }
+
+    const isTauriNative = '__TAURI_INTERNALS__' in window;
+    if (isTauriNative) {
+      setCardVisible(true);
+      return;
+    }
+
+    setCardVisible(false);
+    const initialHeight = window.visualViewport?.height ?? window.innerHeight;
+    let revealed = false;
+    let rafId = 0;
+    const revealNow = () => {
+      if (revealed) return;
+      revealed = true;
+      rafId = requestAnimationFrame(() => {
+        setCardVisible(true);
+      });
+    };
+
+    const onResize = () => {
+      const curH = window.visualViewport?.height ?? window.innerHeight;
+      if (curH < initialHeight - 60) {
+        revealNow();
+      }
+    };
+
+    window.addEventListener('resize', onResize);
+    window.visualViewport?.addEventListener('resize', onResize);
+    const timer = window.setTimeout(revealNow, 170);
+
+    return () => {
+      window.removeEventListener('resize', onResize);
+      window.visualViewport?.removeEventListener('resize', onResize);
+      window.clearTimeout(timer);
+      cancelAnimationFrame(rafId);
+    };
+  }, [isCardOpen, mode.kind]);
 
   // Populate editor card when entering Edit mode; close stale compose state on page switch
   useEffect(() => {
@@ -186,14 +227,6 @@ export const MobileChatComposer: React.FC = () => {
       setDraft(parsed.status ? parsed.rest : n.content);
       setAsTask(Boolean(parsed.status));
       setPendingTags([]);
-      requestAnimationFrame(() => {
-        const el = editorRef.current;
-        if (el) {
-          el.focus({ preventScroll: true });
-          el.selectionStart = el.value.length;
-          el.selectionEnd = el.value.length;
-        }
-      });
     } else if (mode.kind === 'insertAfter') {
       const n = useInwardStore.getState().db.nodes[mode.afterNodeId];
       if (!n || n.deletedAt) {
@@ -203,11 +236,17 @@ export const MobileChatComposer: React.FC = () => {
       setDraft('');
       setAsTask(false);
       setPendingTags([]);
-      requestAnimationFrame(() => {
-        editorRef.current?.focus({ preventScroll: true });
-      });
     } else if (mode.kind === 'reply') {
       const n = useInwardStore.getState().db.nodes[mode.parentId];
+      if (!n || n.deletedAt) {
+        setMobileComposerMode({ kind: 'create' });
+        return;
+      }
+      setDraft('');
+      setAsTask(false);
+      setPendingTags([]);
+    } else if (mode.kind === 'menu') {
+      const n = useInwardStore.getState().db.nodes[mode.nodeId];
       if (!n || n.deletedAt) {
         setMobileComposerMode({ kind: 'create' });
       }
@@ -327,18 +366,13 @@ export const MobileChatComposer: React.FC = () => {
     setMetaOpen(false);
     setTagTrayOpen(false);
     setCustomTagInput('');
-    if (mode.kind === 'edit' && editingNode) {
-      setMobileComposerMode({ kind: 'reply', parentId: editingNode.id });
-    } else if (mode.kind === 'insertAfter' && insertAfterNode) {
-      setMobileComposerMode({ kind: 'reply', parentId: insertAfterNode.id });
-    } else {
-      setComposeOpen(false);
-    }
+    setComposeOpen(false);
+    setMobileComposerMode({ kind: 'create' });
+    selectBlock(null);
   };
 
-  const cancelReplyMode = () => {
+  const closeMenuSheet = () => {
     setMetaOpen(false);
-    setComposeOpen(false);
     setMobileComposerMode({ kind: 'create' });
     selectBlock(null);
   };
@@ -581,19 +615,13 @@ export const MobileChatComposer: React.FC = () => {
       <div
         data-block-interactive="true"
         style={
-          vkState.supported
-            ? vkState.open
-              ? {
-                  top: 0,
-                  height: 'calc(100lvh - env(keyboard-inset-height, 0px))',
-                  bottom: 'auto',
-                }
-              : undefined
-            : vvBox
-              ? { top: `${vvBox.top}px`, height: `${vvBox.height}px`, bottom: 'auto' }
-              : undefined
+          vvBox
+            ? { top: `${vvBox.top}px`, height: `${vvBox.height}px`, bottom: 'auto' }
+            : undefined
         }
-        className="fixed inset-0 z-50 flex flex-col justify-end bg-stone-900/20"
+        className={`fixed inset-0 z-50 flex flex-col justify-end bg-stone-900/20 transition-opacity duration-150 ${
+          cardVisible ? 'opacity-100' : 'opacity-0'
+        }`}
         onClick={closeCard}
       >
         <div
@@ -609,57 +637,14 @@ export const MobileChatComposer: React.FC = () => {
               <span className="truncate font-medium text-stone-600">{contextLabel}</span>
             </div>
 
-            <div className="flex shrink-0 items-center gap-0.5">
-              {mode.kind === 'edit' && editingNode && (
-                <>
-                  <div className="relative">
-                    <button
-                      type="button"
-                      title="状态与排期"
-                      aria-label="状态与排期"
-                      data-task-meta-trigger="true"
-                      {...keepKeyboardProps}
-                      onClick={() => setMetaOpen((v) => !v)}
-                      className={`rounded-lg p-1.5 transition-colors ${
-                        metaOpen
-                          ? 'bg-amber-100 text-amber-800'
-                          : 'text-stone-500 active:bg-stone-200/70'
-                      }`}
-                    >
-                      <Calendar size={15} />
-                    </button>
-                    {metaOpen && (
-                      <div className="fixed right-3 top-16 z-[70]">
-                        <TaskMetaPopover
-                          blockId={editingNode.id}
-                          onClose={() => setMetaOpen(false)}
-                          align="right"
-                          placement="down"
-                        />
-                      </div>
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    title="撤销"
-                    aria-label="撤销"
-                    {...keepKeyboardProps}
-                    onClick={() => undo()}
-                    className="rounded-lg p-1.5 text-stone-500 active:bg-stone-200/70"
-                  >
-                    <Undo2 size={15} />
-                  </button>
-                </>
-              )}
-              <button
-                type="button"
-                aria-label="关闭"
-                onClick={closeCard}
-                className="rounded-lg p-1.5 text-stone-400 active:bg-stone-200/70"
-              >
-                <X size={16} />
-              </button>
-            </div>
+            <button
+              type="button"
+              aria-label="关闭"
+              onClick={closeCard}
+              className="shrink-0 rounded-lg p-1.5 text-stone-400 active:bg-stone-200/70"
+            >
+              <X size={16} />
+            </button>
           </div>
 
           {/* Unified spacious scrollable textarea */}
@@ -905,32 +890,212 @@ export const MobileChatComposer: React.FC = () => {
     return createPortal(cardContent, document.body);
   }
 
-  // Resting bottom bar seamlessly blended into the #fbfaf8 warm-paper canvas
-  return (
-    <div
-      data-block-interactive="true"
-      style={{ bottom: 0 }}
-      className="safe-bottom pointer-events-none fixed left-0 right-0 z-30 bg-gradient-to-t from-[#fbfaf8] via-[#fbfaf8]/95 to-transparent pt-4"
-    >
-      {/* TaskMetaPopover anchored above selected node action bar */}
-      {metaOpen && mode.kind === 'reply' && replyParentNode && (
-        <div className="pointer-events-auto fixed bottom-[108px] right-3 z-50">
-          <div className="relative">
-            <TaskMetaPopover
-              blockId={replyParentNode.id}
-              onClose={() => setMetaOpen(false)}
-              align="right"
-              placement="up"
-            />
-          </div>
-        </div>
-      )}
+  // Route B State 2: Compact 4 + 4 + 2 Long-Press / Bullet-Tap Action Sheet
+  if (mode.kind === 'menu' && menuNode) {
+    const sheetPortal = (
+      <div
+        data-block-interactive="true"
+        className={`fixed inset-0 z-50 flex flex-col justify-end bg-stone-900/20 transition-opacity duration-150 ${
+          cardVisible ? 'opacity-100' : 'opacity-0'
+        }`}
+        onClick={closeMenuSheet}
+      >
+        <div
+          className="safe-bottom relative rounded-t-2xl border-t border-stone-200 bg-[#fbfaf8] px-4 pb-5 pt-2.5 shadow-2xl"
+          onClick={(e) => e.stopPropagation()}
+        >
+          {metaOpen && (
+            <div
+              className="absolute right-4 bottom-full z-[70] mb-2"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <TaskMetaPopover
+                blockId={menuNode.id}
+                onClose={() => setMetaOpen(false)}
+                align="right"
+                placement="up"
+              />
+            </div>
+          )}
 
-      {/* Unified seamless bottom dock: multi-select bar OR selected-node integrated card OR resting bar */}
-      <div className="pointer-events-auto px-3 pb-2.5 pt-1">
-        {selectedBlockIds.length > 0 ? (
-          <div className="flex items-center justify-between gap-2 rounded-2xl border border-amber-300/70 bg-[#f8f6f2]/95 px-3 py-2 text-xs shadow-[0_2px_12px_rgba(28,25,23,0.08)] backdrop-blur-sm">
-            <span className="shrink-0 font-medium text-amber-900">
+          <div className="mx-auto mb-3 h-1 w-9 rounded-full bg-stone-300/80" />
+
+          {/* Row 1 (4-cell): Copy / Cut / Multi-Select / Delete */}
+          <div className="mb-2 grid grid-cols-4 gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                const targetId = menuNode.id;
+                closeMenuSheet();
+                mobileCopyNode(targetId);
+              }}
+              className="flex flex-col items-center justify-center gap-1 rounded-xl bg-[#f3f0ea] py-2.5 text-[12px] text-stone-700 active:bg-stone-200/80"
+            >
+              <Copy size={17} />
+              <span>复制</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const targetId = menuNode.id;
+                mobileCutNode(targetId);
+              }}
+              className="flex flex-col items-center justify-center gap-1 rounded-xl bg-[#f3f0ea] py-2.5 text-[12px] text-stone-700 active:bg-stone-200/80"
+            >
+              <Scissors size={17} />
+              <span>剪切</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const targetId = menuNode.id;
+                closeMenuSheet();
+                setSelectedBlocks([targetId]);
+              }}
+              className="flex flex-col items-center justify-center gap-1 rounded-xl bg-[#f3f0ea] py-2.5 text-[12px] text-stone-700 active:bg-stone-200/80"
+            >
+              <ListChecks size={17} />
+              <span>多选</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const targetId = menuNode.id;
+                closeMenuSheet();
+                removeBlock(targetId);
+              }}
+              className="flex flex-col items-center justify-center gap-1 rounded-xl bg-rose-50/80 py-2.5 text-[12px] text-rose-600 active:bg-rose-100"
+            >
+              <Trash2 size={17} />
+              <span>删除</span>
+            </button>
+          </div>
+
+          {/* Row 2 (4-cell): Insert below / Add child / Move up / Move down */}
+          <div className="mb-2 grid grid-cols-4 gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                const targetId = menuNode.id;
+                setMetaOpen(false);
+                flushSync(() => {
+                  setMobileComposerMode({ kind: 'insertAfter', afterNodeId: targetId });
+                });
+                editorRef.current?.focus({ preventScroll: true });
+              }}
+              className="flex flex-col items-center justify-center gap-1 rounded-xl bg-[#f3f0ea] py-2.5 text-[12px] text-stone-700 active:bg-stone-200/80"
+            >
+              <Plus size={17} />
+              <span>下方插入</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const targetId = menuNode.id;
+                setMetaOpen(false);
+                flushSync(() => {
+                  setMobileComposerMode({ kind: 'reply', parentId: targetId });
+                });
+                editorRef.current?.focus({ preventScroll: true });
+              }}
+              className="flex flex-col items-center justify-center gap-1 rounded-xl bg-[#f3f0ea] py-2.5 text-[12px] text-stone-700 active:bg-stone-200/80"
+            >
+              <CornerDownRight size={17} />
+              <span>子节点</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => moveUp(menuNode.id)}
+              className="flex flex-col items-center justify-center gap-1 rounded-xl bg-[#f3f0ea] py-2.5 text-[12px] text-stone-700 active:bg-stone-200/80"
+            >
+              <ArrowUp size={17} />
+              <span>上移</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => moveDown(menuNode.id)}
+              className="flex flex-col items-center justify-center gap-1 rounded-xl bg-[#f3f0ea] py-2.5 text-[12px] text-stone-700 active:bg-stone-200/80"
+            >
+              <ArrowDown size={17} />
+              <span>下移</span>
+            </button>
+          </div>
+
+          {/* Row 3 (2-cell): Schedule & Status / Zoom (same card height as Row 1 & Row 2) */}
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              data-task-meta-trigger="true"
+              onClick={() => setMetaOpen((v) => !v)}
+              className={`flex flex-col items-center justify-center gap-1 rounded-xl py-2.5 text-[12px] ${
+                metaOpen
+                  ? 'bg-amber-100 text-amber-900'
+                  : 'bg-[#f3f0ea] text-stone-700 active:bg-stone-200/80'
+              }`}
+            >
+              <Calendar size={17} />
+              <span>排期与状态</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const targetId = menuNode.id;
+                closeMenuSheet();
+                zoomToBlock(targetId);
+              }}
+              className="flex flex-col items-center justify-center gap-1 rounded-xl bg-[#f3f0ea] py-2.5 text-[12px] text-stone-700 active:bg-stone-200/80"
+            >
+              <Maximize2 size={17} />
+              <span>聚焦此节点</span>
+            </button>
+          </div>
+
+          {/* Conditional paste row when clipboard has copied/cut nodes */}
+          {clipboardBadge && (
+            <div className="mt-2 grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const targetId = menuNode.id;
+                  closeMenuSheet();
+                  pasteCachedBlocksAt({ kind: 'after', nodeId: targetId });
+                }}
+                className="flex items-center justify-center gap-1.5 rounded-xl border border-amber-300/70 bg-amber-50/80 py-2.5 text-[13px] font-medium text-amber-900 active:bg-amber-100"
+              >
+                <ClipboardPaste size={15} />
+                <span>粘贴到下方 ({clipboardBadge.count})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const targetId = menuNode.id;
+                  closeMenuSheet();
+                  pasteCachedBlocksAt({ kind: 'child', parentId: targetId });
+                }}
+                className="flex items-center justify-center gap-1.5 rounded-xl border border-amber-300/70 bg-amber-50/80 py-2.5 text-[13px] font-medium text-amber-900 active:bg-amber-100"
+              >
+                <CornerDownRight size={15} />
+                <span>粘贴为子节点 ({clipboardBadge.count})</span>
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+    return createPortal(sheetPortal, document.body);
+  }
+
+  // Route B State 3: Multi-Select labeled dock
+  if (selectedBlockIds.length > 0) {
+    return (
+      <div
+        data-block-interactive="true"
+        style={{ bottom: 0 }}
+        className="safe-bottom pointer-events-none fixed left-0 right-0 z-30 px-3 pb-2.5"
+      >
+        <div className="pointer-events-auto overflow-hidden rounded-2xl border border-stone-200/80 bg-[#fbfaf8]/98 shadow-[0_4px_20px_rgba(28,25,23,0.1)] backdrop-blur-sm">
+          <div className="flex items-center justify-between gap-2 px-3 py-1.5">
+            <span className="shrink-0 text-[12px] font-medium text-amber-900">
               已选 {selectedBlockIds.length} 项
             </span>
             <div className="flex items-center gap-0.5">
@@ -939,7 +1104,7 @@ export const MobileChatComposer: React.FC = () => {
                 title="上移"
                 aria-label="上移"
                 onClick={moveSelectedBlocksUp}
-                className="rounded-md p-1.5 text-stone-600 active:bg-stone-200/70"
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-stone-600 active:bg-stone-200/70"
               >
                 <ArrowUp size={15} />
               </button>
@@ -948,7 +1113,7 @@ export const MobileChatComposer: React.FC = () => {
                 title="下移"
                 aria-label="下移"
                 onClick={moveSelectedBlocksDown}
-                className="rounded-md p-1.5 text-stone-600 active:bg-stone-200/70"
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-stone-600 active:bg-stone-200/70"
               >
                 <ArrowDown size={15} />
               </button>
@@ -957,7 +1122,7 @@ export const MobileChatComposer: React.FC = () => {
                 title="反缩进"
                 aria-label="反缩进"
                 onClick={outdentSelectedBlocks}
-                className="rounded-md p-1.5 text-stone-600 active:bg-stone-200/70"
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-stone-600 active:bg-stone-200/70"
               >
                 <IndentDecrease size={15} />
               </button>
@@ -966,200 +1131,92 @@ export const MobileChatComposer: React.FC = () => {
                 title="缩进"
                 aria-label="缩进"
                 onClick={indentSelectedBlocks}
-                className="rounded-md p-1.5 text-stone-600 active:bg-stone-200/70"
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-stone-600 active:bg-stone-200/70"
               >
                 <IndentIncrease size={15} />
               </button>
-              <button
-                type="button"
-                title="删除所选"
-                aria-label="删除所选"
-                onClick={() => deleteSelectedBlocks()}
-                className="rounded-md p-1.5 text-rose-500 active:bg-rose-50"
-              >
-                <Trash2 size={15} />
-              </button>
-              <button
-                type="button"
-                title="退出多选"
-                aria-label="退出多选"
-                onClick={clearBlockSelection}
-                className="rounded-md p-1.5 text-stone-400 active:bg-stone-200/70"
-              >
-                <X size={15} />
-              </button>
             </div>
+            <button
+              type="button"
+              title="退出多选"
+              aria-label="退出多选"
+              onClick={clearBlockSelection}
+              className="flex h-8 w-8 items-center justify-center rounded-lg text-stone-400 active:bg-stone-200/70"
+            >
+              <X size={15} />
+            </button>
           </div>
-        ) : mode.kind === 'reply' && replyParentNode ? (
-          <div className="overflow-hidden rounded-2xl border border-stone-200/65 bg-[#f8f6f2]/95 shadow-[0_2px_10px_rgba(28,25,23,0.04)] backdrop-blur-sm">
-            {/* Integrated selected-node action header */}
-            <div className="flex items-center justify-between gap-1 px-2.5 py-1.5 text-xs">
-              <div className="flex min-w-0 items-center gap-1 text-stone-500">
-                <CornerDownRight size={12} className="shrink-0 text-amber-700/80" />
-                <span className="truncate text-[12px]">
-                  {replyParentNode.content
-                    .trim()
-                    .replace(/^(?:TODO|DOING|WAITING|SOMEDAY|DONE|CANCELED)\s+/, '') || '当前节点'}
-                </span>
-              </div>
-              <div className="flex shrink-0 items-center gap-0.5">
-                <button
-                  type="button"
-                  title="上移节点"
-                  aria-label="上移节点"
-                  onClick={() => moveUp(replyParentNode.id)}
-                  className="rounded-md p-1 text-stone-500 active:bg-stone-200/70"
-                >
-                  <ArrowUp size={13.5} />
-                </button>
-                <button
-                  type="button"
-                  title="下移节点"
-                  aria-label="下移节点"
-                  onClick={() => moveDown(replyParentNode.id)}
-                  className="rounded-md p-1 text-stone-500 active:bg-stone-200/70"
-                >
-                  <ArrowDown size={13.5} />
-                </button>
-                <button
-                  type="button"
-                  title="多选模式"
-                  aria-label="多选模式"
-                  onClick={() => {
-                    const targetId = replyParentNode.id;
-                    setMobileComposerMode({ kind: 'create' });
-                    setSelectedBlocks([targetId]);
-                  }}
-                  className="rounded-md p-1 text-stone-500 active:bg-stone-200/70"
-                >
-                  <ListChecks size={13.5} />
-                </button>
-                {(replyParentNode.children.length > 0 || Boolean(replyParentNode.viewConfig)) && (
-                  <button
-                    type="button"
-                    title={replyParentNode.collapsed ? '展开子节点' : '折叠子节点'}
-                    aria-label={replyParentNode.collapsed ? '展开子节点' : '折叠子节点'}
-                    onClick={() => toggleCollapseBlock(replyParentNode.id)}
-                    className={`rounded-md p-1 active:bg-stone-200/70 ${
-                      replyParentNode.collapsed ? 'text-amber-700' : 'text-stone-500'
-                    }`}
-                  >
-                    {replyParentNode.collapsed ? (
-                      <ChevronRight size={13.5} />
-                    ) : (
-                      <ChevronDown size={13.5} />
-                    )}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  title="编辑节点"
-                  aria-label="编辑节点"
-                  onClick={() => {
-                    flushSync(() => {
-                      setMobileComposerMode({ kind: 'edit', nodeId: replyParentNode.id });
-                    });
-                    const el = editorRef.current;
-                    if (el) {
-                      el.focus({ preventScroll: true });
-                      el.selectionStart = el.value.length;
-                      el.selectionEnd = el.value.length;
-                    }
-                  }}
-                  className="rounded-md p-1 text-amber-800 active:bg-amber-100/80"
-                >
-                  <Pencil size={13.5} />
-                </button>
-                <button
-                  type="button"
-                  title="状态与排期"
-                  aria-label="状态与排期"
-                  data-task-meta-trigger="true"
-                  onClick={() => setMetaOpen((v) => !v)}
-                  className={`rounded-md p-1 active:bg-stone-200/70 ${
-                    metaOpen ? 'bg-amber-100/80 text-amber-800' : 'text-stone-500'
-                  }`}
-                >
-                  <Calendar size={13.5} />
-                </button>
-                <button
-                  type="button"
-                  title="聚焦此节点"
-                  aria-label="聚焦此节点"
-                  onClick={() => {
-                    const targetId = replyParentNode.id;
-                    cancelReplyMode();
-                    zoomToBlock(targetId);
-                  }}
-                  className="rounded-md p-1 text-stone-500 active:bg-stone-200/70"
-                >
-                  <Maximize2 size={13.5} />
-                </button>
-                <button
-                  type="button"
-                  title="删除节点"
-                  aria-label="删除节点"
-                  onClick={() => {
-                    const targetId = replyParentNode.id;
-                    cancelReplyMode();
-                    removeBlock(targetId);
-                  }}
-                  className="rounded-md p-1 text-rose-500/90 active:bg-rose-50"
-                >
-                  <Trash2 size={13.5} />
-                </button>
-                <button
-                  type="button"
-                  aria-label="取消选中"
-                  onClick={cancelReplyMode}
-                  className="rounded-md p-1 text-stone-400 active:bg-stone-200/70"
-                >
-                  <X size={14} />
-                </button>
-              </div>
-            </div>
-
-            <div className="mx-3 h-px bg-stone-200/55" />
-
-            {/* Seamlessly integrated triggers: insert sibling below OR add child */}
-            <div className="flex h-9 items-center">
-              <button
-                type="button"
-                aria-label="在下方插入笔记"
-                onClick={() => {
-                  const targetId = replyParentNode.id;
-                  flushSync(() => {
-                    setMobileComposerMode({ kind: 'insertAfter', afterNodeId: targetId });
-                  });
-                  editorRef.current?.focus({ preventScroll: true });
-                }}
-                className="flex h-full min-w-0 flex-1 items-center px-3.5 text-left text-[13px] text-stone-400 transition-colors active:bg-stone-200/40"
-              >
-                <span className="truncate">在下方插入笔记...</span>
-              </button>
-              <span className="h-4 w-px bg-stone-200/70" aria-hidden="true" />
-              <button
-                type="button"
-                aria-label="添加子节点"
-                onClick={openComposeCard}
-                className="flex h-full shrink-0 items-center gap-1 px-3 text-[12px] text-stone-500 transition-colors active:bg-stone-200/40"
-              >
-                <CornerDownRight size={12} className="text-stone-400" />
-                <span>子节点</span>
-              </button>
-            </div>
+          <div className="mx-3 h-px bg-stone-200/60" />
+          <div className="grid grid-cols-3 text-[12.5px]">
+            <button
+              type="button"
+              onClick={() => {
+                copySelectedBlocks();
+                clearBlockSelection();
+              }}
+              className="flex items-center justify-center gap-1.5 py-2.5 text-stone-700 active:bg-stone-200/50"
+            >
+              <Copy size={14} />
+              <span>复制</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                cutSelectedBlocks();
+              }}
+              className="flex items-center justify-center gap-1.5 py-2.5 text-stone-700 active:bg-stone-200/50"
+            >
+              <Scissors size={14} />
+              <span>剪切</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => deleteSelectedBlocks()}
+              className="flex items-center justify-center gap-1.5 py-2.5 text-rose-600 active:bg-rose-50"
+            >
+              <Trash2 size={14} />
+              <span>删除</span>
+            </button>
           </div>
-        ) : (
+        </div>
+      </div>
+    );
+  }
+
+  // Route B State 4: Minimal resting state — floating "+" FAB + on-demand Paste pill
+  return (
+    <div
+      data-block-interactive="true"
+      className="safe-bottom pointer-events-none fixed bottom-5 right-4 z-30 flex items-center gap-2.5"
+    >
+      {clipboardBadge && (
+        <div className="pointer-events-auto flex items-center overflow-hidden rounded-full border border-amber-300/80 bg-[#fbfaf8]/95 shadow-[0_3px_12px_rgba(28,25,23,0.12)] backdrop-blur-sm">
           <button
             type="button"
-            aria-label="新建节点"
-            onClick={openComposeCard}
-            className="flex h-9 w-full items-center rounded-full border border-stone-200/55 bg-[#f8f6f2]/85 px-4 text-left text-[13.5px] text-stone-400 shadow-[0_1px_6px_rgba(28,25,23,0.03)] backdrop-blur-sm transition-colors active:bg-stone-200/45"
+            onClick={() => pasteCachedBlocksAt({ kind: 'page' })}
+            className="flex h-10 items-center gap-1.5 pl-3.5 pr-2 text-[13px] font-medium text-amber-900 active:bg-amber-100/70"
           >
-            <span className="truncate" />
+            <ClipboardPaste size={15} />
+            <span>粘贴 ({clipboardBadge.count})</span>
           </button>
-        )}
-      </div>
+          <button
+            type="button"
+            aria-label="清空剪贴板"
+            onClick={clearMobileClipboard}
+            className="flex h-10 items-center pr-2.5 pl-1 text-stone-400 active:text-stone-700"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+      <button
+        type="button"
+        aria-label="新建节点"
+        onClick={openComposeCard}
+        className="pointer-events-auto flex h-12 w-12 items-center justify-center rounded-full bg-stone-900 text-white shadow-[0_4px_16px_rgba(28,25,23,0.22)] transition-transform active:scale-95"
+      >
+        <Plus size={22} />
+      </button>
     </div>
   );
 };

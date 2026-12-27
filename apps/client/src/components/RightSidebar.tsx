@@ -61,7 +61,7 @@ const SidebarSection: React.FC<{
         <button
           type="button"
           onClick={() => toggleRightSidebarItem(item.id)}
-          className="relative flex min-w-0 flex-1 items-center text-left text-[14px] font-semibold tracking-tight text-stone-800 hover:text-stone-950"
+          className="relative flex min-w-0 flex-1 items-center text-left text-[length:calc(var(--inward-ui-font-size,13px)+1px)] font-semibold tracking-tight text-stone-800 hover:text-stone-950"
         >
           <span
             className={`${

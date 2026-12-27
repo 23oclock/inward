@@ -301,9 +301,13 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
       return (
         (m.kind === 'edit' && m.nodeId === blockId) ||
         (m.kind === 'reply' && m.parentId === blockId) ||
-        (m.kind === 'insertAfter' && m.afterNodeId === blockId)
+        (m.kind === 'insertAfter' && m.afterNodeId === blockId) ||
+        (m.kind === 'menu' && m.nodeId === blockId)
       );
     });
+    const hasMultiSelection = useInwardStore(
+      (s) => isMobile && s.selectedBlockIds.length > 0,
+    );
     const setMobileComposerMode = useInwardStore((s) => s.setMobileComposerMode);
     const isDraggingSelf = useInwardStore((s) => s.draggedBlockId === blockId);
     const cursorRequest = useInwardStore((s) =>
@@ -355,7 +359,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
 
     const rowRef = useRef<HTMLDivElement | null>(null);
     const editorHandleRef = useRef<LiveBlockEditorHandle | null>(null);
-    const lastTapRef = useRef<number>(0);
+    const suppressClickUntilRef = useRef<number>(0);
     const bulletMenuRef = useRef<HTMLDivElement | null>(null);
     const bulletMenuPortalRef = useRef<HTMLDivElement | null>(null);
     const blockTagInputRef = useRef<HTMLInputElement | null>(null);
@@ -436,22 +440,10 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
       };
     }, [bulletMenuOpen]);
 
-    // Mobile horizontal swipe & long-press drag-to-reorder state
+    // Mobile horizontal swipe (indent/outdent) & long-press (Action Sheet)
     const touchStartRef = useRef<{ x: number; y: number } | null>(null);
     const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-    const touchDragActiveRef = useRef(false);
     const [swipeDelta, setSwipeDelta] = useState(0);
-    const [touchDragUi, setTouchDragUi] = useState<{
-      y: number;
-      label: string;
-      indicator?: {
-        top: number;
-        left: number;
-        width: number;
-        height: number;
-        mode: 'before' | 'after' | 'inside';
-      };
-    } | null>(null);
 
     // Unified [[ autocomplete state (Pages + Blocks)
     const [linkQuery, setLinkQuery] = useState<{
@@ -834,6 +826,11 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
         return;
       }
 
+      // Mobile: ignore synthetic click right after a long-press Action Sheet open
+      if (Date.now() < suppressClickUntilRef.current) {
+        return;
+      }
+
       // Mobile: if multi-select mode is active, tapping any block toggles its selection cleanly
       const storeState = useInwardStore.getState();
       if (storeState.selectedBlockIds.length > 0 && !isZoomRoot) {
@@ -842,21 +839,8 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
         return;
       }
 
-      // Mobile: single tap selects node for reply/action bar (without dumping text into composer);
-      // double tap opens the spacious Edit Sheet directly.
-      const now = Date.now();
-      const curMode = storeState.mobileComposerMode;
-      if (
-        curMode.kind === 'reply' &&
-        curMode.parentId === blockId &&
-        now - lastTapRef.current < 380
-      ) {
-        lastTapRef.current = 0;
-        setMobileComposerMode({ kind: 'edit', nodeId: blockId });
-      } else {
-        lastTapRef.current = now;
-        setMobileComposerMode({ kind: 'reply', parentId: blockId });
-      }
+      // Mobile Route B: single tap opens the bottom Edit Card directly
+      setMobileComposerMode({ kind: 'edit', nodeId: blockId });
     };
 
     // Desktop drag-and-drop handlers
@@ -980,7 +964,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
       }
     };
 
-    // Mobile swipe to indent (right) / outdent (left) + long-press drag to reorder
+    // Mobile swipe to indent (right) / outdent (left) + long-press to open Action Sheet
     const cancelLongPressTimer = () => {
       if (longPressTimerRef.current) {
         clearTimeout(longPressTimerRef.current);
@@ -994,96 +978,31 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
       const startY = e.touches[0].clientY;
       touchStartRef.current = { x: startX, y: startY };
 
-      if (isZoomRoot || isEditing) return;
+      if (isZoomRoot || isEditing || useInwardStore.getState().selectedBlockIds.length > 0) {
+        return;
+      }
       cancelLongPressTimer();
       longPressTimerRef.current = setTimeout(() => {
-        touchDragActiveRef.current = true;
+        longPressTimerRef.current = null;
+        touchStartRef.current = null;
         setSwipeDelta(0);
-        setDraggedBlockId(blockId);
+        suppressClickUntilRef.current = Date.now() + 500;
         try {
-          navigator.vibrate?.(18);
+          window.getSelection()?.removeAllRanges();
+        } catch {
+          // ignore
+        }
+        try {
+          navigator.vibrate?.(16);
         } catch {
           // ignore unsupported vibrate
         }
-        const dragLabel =
-          block.content.trim().replace(/^(?:TODO|DOING|WAITING|SOMEDAY|DONE|CANCELED)\s+/, '').slice(0, 26) ||
-          '移动节点';
-        setTouchDragUi({ y: startY, label: dragLabel });
-
-        let latestTarget: { id: string; mode: 'before' | 'after' | 'inside' } | null = null;
-
-        const onWindowTouchMove = (ev: TouchEvent) => {
-          if (!touchDragActiveRef.current || ev.touches.length !== 1) return;
-          ev.preventDefault();
-          const touch = ev.touches[0];
-          const cy = touch.clientY;
-          const allEls = document.querySelectorAll<HTMLElement>('[data-marquee-block-id]');
-          let hit: {
-            id: string;
-            rect: DOMRect;
-            mode: 'before' | 'after' | 'inside';
-          } | null = null;
-          allEls.forEach((el) => {
-            const tid = el.dataset.marqueeBlockId;
-            if (!tid || tid === blockId) return;
-            const r = el.getBoundingClientRect();
-            if (cy >= r.top - 4 && cy <= r.bottom + 4) {
-              const ratio = (cy - r.top) / Math.max(1, r.height);
-              const mode: 'before' | 'after' | 'inside' =
-                ratio < 0.3 ? 'before' : ratio > 0.7 ? 'after' : 'inside';
-              hit = { id: tid, rect: r, mode };
-            }
-          });
-
-          if (hit) {
-            const h = hit as {
-              id: string;
-              rect: DOMRect;
-              mode: 'before' | 'after' | 'inside';
-            };
-            latestTarget = { id: h.id, mode: h.mode };
-            setTouchDragUi({
-              y: cy,
-              label: dragLabel,
-              indicator: {
-                top: h.mode === 'after' ? h.rect.bottom : h.rect.top,
-                left: h.rect.left,
-                width: h.rect.width,
-                height: h.rect.height,
-                mode: h.mode,
-              },
-            });
-          } else {
-            latestTarget = null;
-            setTouchDragUi({ y: cy, label: dragLabel });
-          }
-        };
-
-        const cleanupTouchDrag = (commitDrop: boolean) => {
-          window.removeEventListener('touchmove', onWindowTouchMove);
-          window.removeEventListener('touchend', onWindowTouchEnd);
-          window.removeEventListener('touchcancel', onWindowTouchCancel);
-          touchDragActiveRef.current = false;
-          touchStartRef.current = null;
-          setTouchDragUi(null);
-          setDraggedBlockId(null);
-          if (commitDrop && latestTarget && latestTarget.id !== blockId) {
-            dropBlock(blockId, latestTarget.id, latestTarget.mode);
-          }
-        };
-
-        const onWindowTouchEnd = () => cleanupTouchDrag(true);
-        const onWindowTouchCancel = () => cleanupTouchDrag(false);
-
-        window.addEventListener('touchmove', onWindowTouchMove, { passive: false });
-        window.addEventListener('touchend', onWindowTouchEnd);
-        window.addEventListener('touchcancel', onWindowTouchCancel);
-      }, 380);
+        setMobileComposerMode({ kind: 'menu', nodeId: blockId });
+      }, 360);
     };
 
     const handleTouchMove = (e: React.TouchEvent) => {
       if (!isMobile || !touchStartRef.current || e.touches.length !== 1) return;
-      if (touchDragActiveRef.current) return;
       const dx = e.touches[0].clientX - touchStartRef.current.x;
       const dy = e.touches[0].clientY - touchStartRef.current.y;
       if (Math.hypot(dx, dy) > 8) {
@@ -1096,7 +1015,6 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
 
     const handleTouchEnd = () => {
       cancelLongPressTimer();
-      if (touchDragActiveRef.current) return;
       if (!isMobile || !touchStartRef.current) return;
       if (swipeDelta > 44) {
         indent(blockId);
@@ -1109,9 +1027,20 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
 
     const isClampedMobileDepth = isMobile && depth >= MOBILE_MAX_INDENT_DEPTH;
 
-    // Vertical alignment offset for larger heading line heights (H1: 32px, H2: 28px, H3: 26px vs body 24px)
-    const headingExtraOffset =
-      headingLevel === 1 ? 4 : headingLevel === 2 ? 2 : headingLevel === 3 ? 1 : 0;
+    // Vertical alignment expressions tracking --inward-line-height dynamically
+    const lineHeightExpr =
+      headingLevel === 1
+        ? '32px'
+        : headingLevel === 2
+          ? '28px'
+          : headingLevel === 3
+            ? '26px'
+            : 'var(--inward-line-height, 24px)';
+    const bulletMarginTop = `calc((${lineHeightExpr} - 20px) / 2)`;
+    const desktopChevronTop = `calc(2px + (${lineHeightExpr} - 20px) / 2)`;
+    const baseStemTop = `calc(${lineHeightExpr} / 2 + 10px)`;
+    const parentStemTop = `calc(${lineHeightExpr} / 2 + 2px)`;
+    const threadElbowHeight = `calc(${lineHeightExpr} / 2 + 3px)`;
 
     // Bullet threading geometry (connects parent bullet center -> child bullet center)
     const threadLeftClass = isMobile
@@ -1120,11 +1049,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
         : '-left-[8px]'
       : '-left-[15px]';
     const threadElbowWidthClass = isMobile ? 'w-[21px]' : 'w-[22px]';
-    const threadElbowHeightPx = 17 + headingExtraOffset;
     const parentStemLeftClass = isMobile ? 'left-[13px]' : 'left-[9px]';
-    const parentStemTopPx = 16 + headingExtraOffset;
-    const chevronTopPx = 6 + headingExtraOffset;
-    const bulletMarginTopPx = 4 + headingExtraOffset;
 
     return (
       <div
@@ -1142,7 +1067,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
         {/* Degrande-style Bullet Threading: rounded L-elbow curving into active child's bullet */}
         {threadRole === 'elbow' && (
           <div
-            style={{ height: `${threadElbowHeightPx}px` }}
+            style={{ height: threadElbowHeight }}
             className={`pointer-events-none absolute ${threadLeftClass} top-0 ${threadElbowWidthClass} z-10 rounded-bl-[9px] border-b-2 border-l-2 border-amber-500/90`}
           />
         )}
@@ -1177,6 +1102,9 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
           onDragOver={handleDragOver}
           onDragLeave={handleDragLeave}
           onDrop={handleDrop}
+          onContextMenu={(e) => {
+            if (isMobile && !isZoomRoot) e.preventDefault();
+          }}
           onTouchStart={handleTouchStart}
           onTouchMove={handleTouchMove}
           onTouchEnd={handleTouchEnd}
@@ -1189,7 +1117,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
             activeChildIdx === -1 &&
             (!isMobile || depth < MOBILE_MAX_INDENT_DEPTH - 1) && (
               <div
-                style={{ top: `${23 + headingExtraOffset}px` }}
+                style={{ top: baseStemTop }}
                 className={`pointer-events-none absolute ${
                   isMobile ? 'left-[13.5px]' : 'left-[9.5px]'
                 } bottom-0 z-10 w-px bg-stone-200/90`}
@@ -1199,7 +1127,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
           {/* Active parent vertical stem: connects bullet center to children regardless of wrapped line count */}
           {activeChildIdx !== -1 && (
             <div
-              style={{ top: `${parentStemTopPx}px` }}
+              style={{ top: parentStemTop }}
               className={`pointer-events-none absolute ${parentStemLeftClass} bottom-0 z-10 w-[2px] bg-amber-500/90`}
             />
           )}
@@ -1211,7 +1139,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
               aria-label={block.collapsed ? '展开子节点' : '折叠子节点'}
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => toggleCollapseBlock(blockId)}
-              style={{ top: `${chevronTopPx}px` }}
+              style={{ top: desktopChevronTop }}
               className={`absolute -left-[18px] flex h-5 w-4 items-center justify-center rounded text-stone-400 hover:bg-stone-200/70 hover:text-stone-700 transition-opacity ${
                 hasChildren || Boolean(block.viewConfig)
                   ? 'opacity-0 group-hover:opacity-100'
@@ -1259,7 +1187,9 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                 }}
                 title={
                   isMobile
-                    ? '点击选中此块'
+                    ? hasMultiSelection
+                      ? '勾选此节点'
+                      : '打开节点操作菜单'
                     : '点击聚焦 (Zoom) · Ctrl/Shift+点击多选 · Alt+点击右侧打开 · 右键菜单 · 拖拽排序'
                 }
                 onClick={(e) => {
@@ -1268,10 +1198,10 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                     return;
                   }
                   if (isMobile) {
-                    if (hasChildren || Boolean(block.viewConfig)) {
-                      toggleCollapseBlock(blockId);
+                    if (hasMultiSelection) {
+                      toggleBlockInSelection(blockId);
                     } else {
-                      selectBlock(blockId);
+                      setMobileComposerMode({ kind: 'menu', nodeId: blockId });
                     }
                   } else if (e.ctrlKey || e.metaKey) {
                     toggleBlockInSelection(blockId);
@@ -1283,26 +1213,38 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                     zoomToBlock(blockId);
                   }
                 }}
-                style={{ marginTop: `${bulletMarginTopPx}px` }}
+                style={{ marginTop: bulletMarginTop }}
                 className={`flex items-center justify-center rounded-full transition-colors hover:bg-amber-100 ${
                   isMobile ? 'mr-1 h-5 w-5' : 'mr-1.5 h-5 w-5 cursor-grab active:cursor-grabbing'
                 }`}
               >
-                <span
-                  className={`block rounded-full transition-all ${
-                    block.collapsed && hasChildren
-                      ? isMobile
-                        ? 'h-1.5 w-1.5 bg-amber-600'
-                        : 'h-2 w-2 bg-amber-600 ring-3 ring-amber-200'
-                      : isSelected || isBlockSelected
+                {isMobile && hasMultiSelection ? (
+                  <span
+                    className={`flex h-4 w-4 items-center justify-center rounded-full transition-colors ${
+                      isBlockSelected
+                        ? 'bg-amber-600 text-white'
+                        : 'border border-stone-300 bg-white'
+                    }`}
+                  >
+                    {isBlockSelected && <Check size={10} strokeWidth={3} />}
+                  </span>
+                ) : (
+                  <span
+                    className={`block rounded-full transition-all ${
+                      block.collapsed && hasChildren
                         ? isMobile
                           ? 'h-1.5 w-1.5 bg-amber-600'
-                          : 'h-2 w-2 bg-amber-600 ring-2 ring-amber-200/90'
-                        : isAncestorOfActive
-                          ? 'h-1.5 w-1.5 bg-amber-600'
-                          : 'h-1.5 w-1.5 bg-stone-400 group-hover:bg-amber-600'
-                  }`}
-                />
+                          : 'h-2 w-2 bg-amber-600 ring-3 ring-amber-200'
+                        : isSelected || isBlockSelected
+                          ? isMobile
+                            ? 'h-1.5 w-1.5 bg-amber-600'
+                            : 'h-2 w-2 bg-amber-600 ring-2 ring-amber-200/90'
+                          : isAncestorOfActive
+                            ? 'h-1.5 w-1.5 bg-amber-600'
+                            : 'h-1.5 w-1.5 bg-stone-400 group-hover:bg-amber-600'
+                    }`}
+                  />
+                )}
               </button>
 
               {bulletMenuOpen && bulletMenuPos && createPortal((() => {
@@ -1426,7 +1368,10 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
 
           {/* Compact depth indicator when mobile indentation is clamped */}
           {isClampedMobileDepth && (
-            <span className="mt-1.5 mr-1 shrink-0 rounded bg-amber-100 px-1 text-[10px] font-medium text-amber-700">
+            <span
+              style={{ marginTop: `calc((${lineHeightExpr} - 15px) / 2)` }}
+              className="mr-1 shrink-0 rounded bg-amber-100 px-1 text-[10px] font-medium text-amber-700"
+            >
               L{depth + 1}
             </span>
           )}
@@ -2477,7 +2422,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                   e.stopPropagation();
                   toggleCollapseBlock(blockId);
                 }}
-                style={{ marginTop: `${Math.max(0, bulletMarginTopPx - 1)}px` }}
+                style={{ marginTop: bulletMarginTop }}
                 className={`ml-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded transition-colors active:bg-stone-200/70 ${
                   block.collapsed ? 'text-amber-700/75' : 'text-stone-300/80'
                 }`}
@@ -2528,41 +2473,6 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
             ))}
           </div>
         )}
-
-        {touchDragUi &&
-          typeof document !== 'undefined' &&
-          createPortal(
-            <>
-              {touchDragUi.indicator &&
-                (touchDragUi.indicator.mode === 'inside' ? (
-                  <div
-                    style={{
-                      top: touchDragUi.indicator.top,
-                      left: touchDragUi.indicator.left,
-                      width: touchDragUi.indicator.width,
-                      height: touchDragUi.indicator.height,
-                    }}
-                    className="pointer-events-none fixed z-50 rounded-lg bg-amber-200/40 ring-1 ring-amber-500"
-                  />
-                ) : (
-                  <div
-                    style={{
-                      top: touchDragUi.indicator.top - 1,
-                      left: touchDragUi.indicator.left + 12,
-                      width: Math.max(40, touchDragUi.indicator.width - 16),
-                    }}
-                    className="pointer-events-none fixed z-50 h-0.5 rounded-full bg-amber-600"
-                  />
-                ))}
-              <div
-                style={{ top: Math.max(16, touchDragUi.y - 36) }}
-                className="pointer-events-none fixed left-1/2 z-50 max-w-[82vw] -translate-x-1/2 truncate rounded-full border border-amber-300 bg-white/95 px-3 py-1 text-xs font-medium text-stone-800 shadow-lg"
-              >
-                {touchDragUi.label}
-              </div>
-            </>,
-            document.body,
-          )}
       </div>
     );
   },

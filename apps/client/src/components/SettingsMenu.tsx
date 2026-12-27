@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Cloud,
+  Command,
   Download,
   ImageOff,
   Keyboard,
@@ -8,6 +9,7 @@ import {
   Minus,
   MoreHorizontal,
   MoveHorizontal,
+  PanelLeft,
   Plus,
   Redo2,
   RotateCcw,
@@ -23,10 +25,15 @@ import { formatAssetBytes } from '../utils/assetStore';
 import { cleanupUnusedAssets, findUnusedLocalAssets } from '../utils/syncClient';
 import {
   DEFAULT_FONT_SIZE,
+  DEFAULT_UI_FONT_SIZE,
   MAX_FONT_SIZE,
+  MAX_UI_FONT_SIZE,
   MIN_FONT_SIZE,
+  MIN_UI_FONT_SIZE,
   applyFontSize,
+  applyUiFontSize,
   loadFontSize,
+  loadUiFontSize,
 } from '../utils/uiPrefs';
 
 interface SettingsMenuProps {
@@ -39,6 +46,7 @@ interface SettingsMenuProps {
 export const SettingsMenu: React.FC<SettingsMenuProps> = ({ isMobile }) => {
   const [open, setOpen] = useState(false);
   const [fontSize, setFontSize] = useState<number>(() => loadFontSize());
+  const [uiFontSize, setUiFontSize] = useState<number>(() => loadUiFontSize());
   const rootRef = useRef<HTMLDivElement | null>(null);
 
   const db = useInwardStore((s) => s.db);
@@ -52,11 +60,13 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({ isMobile }) => {
   const setExportOpen = useInwardStore((s) => s.setExportOpen);
   const setTrashOpen = useInwardStore((s) => s.setTrashOpen);
   const setSyncOpen = useInwardStore((s) => s.setSyncOpen);
+  const setShortcutsOpen = useInwardStore((s) => s.setShortcutsOpen);
   const syncConfig = useInwardStore((s) => s.syncConfig);
   const syncProvider = syncConfig.provider;
   const showToast = useInwardStore((s) => s.showToast);
   const removeBlock = useInwardStore((s) => s.removeBlock);
-  const toggleFullWidthNode = useInwardStore((s) => s.toggleFullWidthNode);
+  const fullWidth = useInwardStore((s) => s.fullWidth);
+  const setFullWidth = useInwardStore((s) => s.setFullWidth);
   const toggleViewModeForNode = useInwardStore((s) => s.toggleViewModeForNode);
   const vimMode = useInwardStore((s) => s.vimMode);
   const setVimMode = useInwardStore((s) => s.setVimMode);
@@ -71,8 +81,6 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({ isMobile }) => {
     viewMode === 'page' && zoomedBlockId ? db.nodes[zoomedBlockId] : null;
   const canDeleteZoomedBlock = Boolean(zoomedBlock && !zoomedBlock.deletedAt);
   const activeCanvasNode = viewMode === 'page' ? zoomedBlock ?? activePage : null;
-  const canToggleFullWidth =
-    !isMobile && Boolean(activeCanvasNode && !activeCanvasNode.deletedAt);
   const canToggleViewTable = Boolean(
     activeCanvasNode &&
       !activeCanvasNode.deletedAt &&
@@ -126,8 +134,9 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({ isMobile }) => {
     );
   };
 
-  const itemClass =
-    'flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left text-[13px] text-stone-700 hover:bg-stone-100 disabled:pointer-events-none disabled:opacity-35';
+  const itemClass = isMobile
+    ? 'flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left text-[14.5px] text-stone-700 active:bg-stone-100 disabled:pointer-events-none disabled:opacity-35'
+    : 'flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left text-[13px] text-stone-700 hover:bg-stone-100 disabled:pointer-events-none disabled:opacity-35';
 
   return (
     <div ref={rootRef} className="relative">
@@ -135,15 +144,23 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({ isMobile }) => {
         type="button"
         title="更多"
         onClick={() => setOpen((v) => !v)}
-        className={`rounded-md p-1.5 text-stone-500 transition-colors hover:bg-stone-200/60 hover:text-stone-800 ${
+        className={`${
+          isMobile
+            ? 'flex h-10 w-10 items-center justify-center rounded-lg active:bg-stone-200/70'
+            : 'rounded-md p-1.5 hover:bg-stone-200/60 hover:text-stone-800'
+        } text-stone-500 transition-colors ${
           open ? 'bg-stone-200/60 text-stone-800' : ''
         }`}
       >
-        <MoreHorizontal size={18} />
+        <MoreHorizontal size={isMobile ? 20 : 18} />
       </button>
 
       {open && (
-        <div className="absolute right-0 top-full z-50 mt-1 w-52 rounded-lg border border-stone-200 bg-white p-1 shadow-lg">
+        <div
+          className={`absolute right-0 top-full z-50 mt-1 rounded-lg border border-stone-200 bg-white shadow-lg ${
+            isMobile ? 'w-60 p-1.5' : 'w-52 p-1'
+          }`}
+        >
           <button type="button" disabled={!canUndo} onClick={run(undo)} className={itemClass}>
             <Undo2 size={15} className="text-stone-400" />
             <span className="flex-1">撤销</span>
@@ -192,10 +209,14 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({ isMobile }) => {
           <div className="my-1 h-px bg-stone-100" />
 
           {/* Cross-platform body font size control */}
-          <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-[13px] text-stone-700">
-            <div className="flex items-center gap-2.5">
+          <div
+            className={`flex items-center justify-between gap-2 text-stone-700 ${
+              isMobile ? 'px-3 py-2.5 text-[14.5px]' : 'px-2.5 py-1.5 text-[13px]'
+            }`}
+          >
+            <div className={`flex items-center ${isMobile ? 'gap-3' : 'gap-2.5'}`}>
               <Type size={15} className="text-stone-400" />
-              <span>字体大小</span>
+              <span>正文字号</span>
             </div>
             <div className="flex items-center gap-1">
               <button
@@ -203,15 +224,19 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({ isMobile }) => {
                 title="减小字号"
                 disabled={fontSize <= MIN_FONT_SIZE}
                 onClick={() => setFontSize(applyFontSize(fontSize - 1))}
-                className="flex h-6 w-6 items-center justify-center rounded border border-stone-200 text-stone-600 transition-colors hover:bg-stone-100 disabled:opacity-35"
+                className={`flex items-center justify-center rounded border border-stone-200 text-stone-600 transition-colors hover:bg-stone-100 disabled:opacity-35 ${
+                  isMobile ? 'h-8 w-8' : 'h-6 w-6'
+                }`}
               >
-                <Minus size={12} />
+                <Minus size={isMobile ? 14 : 12} />
               </button>
               <button
                 type="button"
-                title="点击还原默认字号 (15px)"
+                title="点击还原默认正文字号 (15px)"
                 onClick={() => setFontSize(applyFontSize(DEFAULT_FONT_SIZE))}
-                className="min-w-[36px] rounded px-1 py-0.5 text-center text-[12px] tabular-nums text-stone-600 hover:bg-stone-100"
+                className={`rounded px-1 py-0.5 text-center tabular-nums text-stone-600 hover:bg-stone-100 ${
+                  isMobile ? 'min-w-[40px] text-[13.5px]' : 'min-w-[36px] text-[12px]'
+                }`}
               >
                 {fontSize}
               </button>
@@ -220,12 +245,82 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({ isMobile }) => {
                 title="增大字号"
                 disabled={fontSize >= MAX_FONT_SIZE}
                 onClick={() => setFontSize(applyFontSize(fontSize + 1))}
-                className="flex h-6 w-6 items-center justify-center rounded border border-stone-200 text-stone-600 transition-colors hover:bg-stone-100 disabled:opacity-35"
+                className={`flex items-center justify-center rounded border border-stone-200 text-stone-600 transition-colors hover:bg-stone-100 disabled:opacity-35 ${
+                  isMobile ? 'h-8 w-8' : 'h-6 w-6'
+                }`}
               >
-                <Plus size={12} />
+                <Plus size={isMobile ? 14 : 12} />
               </button>
             </div>
           </div>
+
+          {/* Independent UI / sidebar font size control */}
+          <div
+            className={`flex items-center justify-between gap-2 text-stone-700 ${
+              isMobile ? 'px-3 py-2.5 text-[14.5px]' : 'px-2.5 py-1.5 text-[13px]'
+            }`}
+          >
+            <div className={`flex items-center ${isMobile ? 'gap-3' : 'gap-2.5'}`}>
+              <PanelLeft size={15} className="text-stone-400" />
+              <span>界面字号</span>
+            </div>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                title="减小界面字号"
+                disabled={uiFontSize <= MIN_UI_FONT_SIZE}
+                onClick={() => setUiFontSize(applyUiFontSize(uiFontSize - 1))}
+                className={`flex items-center justify-center rounded border border-stone-200 text-stone-600 transition-colors hover:bg-stone-100 disabled:opacity-35 ${
+                  isMobile ? 'h-8 w-8' : 'h-6 w-6'
+                }`}
+              >
+                <Minus size={isMobile ? 14 : 12} />
+              </button>
+              <button
+                type="button"
+                title="点击还原默认界面字号 (13px)"
+                onClick={() => setUiFontSize(applyUiFontSize(DEFAULT_UI_FONT_SIZE))}
+                className={`rounded px-1 py-0.5 text-center tabular-nums text-stone-600 hover:bg-stone-100 ${
+                  isMobile ? 'min-w-[40px] text-[13.5px]' : 'min-w-[36px] text-[12px]'
+                }`}
+              >
+                {uiFontSize}
+              </button>
+              <button
+                type="button"
+                title="增大界面字号"
+                disabled={uiFontSize >= MAX_UI_FONT_SIZE}
+                onClick={() => setUiFontSize(applyUiFontSize(uiFontSize + 1))}
+                className={`flex items-center justify-center rounded border border-stone-200 text-stone-600 transition-colors hover:bg-stone-100 disabled:opacity-35 ${
+                  isMobile ? 'h-8 w-8' : 'h-6 w-6'
+                }`}
+              >
+                <Plus size={isMobile ? 14 : 12} />
+              </button>
+            </div>
+          </div>
+
+          {!isMobile && (
+            <button
+              type="button"
+              onClick={() => setFullWidth(!fullWidth)}
+              className={itemClass}
+            >
+              <MoveHorizontal size={15} className="text-stone-400" />
+              <span className="flex-1">宽屏显示</span>
+              <span
+                className={`inline-flex h-4 w-7 items-center rounded-full p-0.5 transition-colors ${
+                  fullWidth ? 'bg-stone-800' : 'bg-stone-200'
+                }`}
+              >
+                <span
+                  className={`h-3 w-3 rounded-full bg-white shadow-xs transition-transform ${
+                    fullWidth ? 'translate-x-3' : 'translate-x-0'
+                  }`}
+                />
+              </span>
+            </button>
+          )}
 
           {!isMobile && (
             <button
@@ -271,6 +366,20 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({ isMobile }) => {
             </button>
           )}
 
+          {!isMobile && (
+            <button
+              type="button"
+              onClick={() => {
+                setOpen(false);
+                setShortcutsOpen(true);
+              }}
+              className={itemClass}
+            >
+              <Command size={15} className="text-stone-400" />
+              <span className="flex-1">快捷键设置</span>
+            </button>
+          )}
+
           {canToggleViewTable && activeCanvasNode && (
             <button
               type="button"
@@ -287,28 +396,6 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({ isMobile }) => {
                 <span
                   className={`h-3 w-3 rounded-full bg-white shadow-xs transition-transform ${
                     activeCanvasNode.viewConfig ? 'translate-x-3' : 'translate-x-0'
-                  }`}
-                />
-              </span>
-            </button>
-          )}
-
-          {canToggleFullWidth && activeCanvasNode && (
-            <button
-              type="button"
-              onClick={() => toggleFullWidthNode(activeCanvasNode.id)}
-              className={itemClass}
-            >
-              <MoveHorizontal size={15} className="text-stone-400" />
-              <span className="flex-1">宽屏显示</span>
-              <span
-                className={`inline-flex h-4 w-7 items-center rounded-full p-0.5 transition-colors ${
-                  activeCanvasNode.fullWidth ? 'bg-stone-800' : 'bg-stone-200'
-                }`}
-              >
-                <span
-                  className={`h-3 w-3 rounded-full bg-white shadow-xs transition-transform ${
-                    activeCanvasNode.fullWidth ? 'translate-x-3' : 'translate-x-0'
                   }`}
                 />
               </span>

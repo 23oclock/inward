@@ -64,4 +64,20 @@ if (fs.existsSync(manifestPath)) {
   }
 }
 
-console.log('Patched Android MainActivity.kt (WindowInsets) and AndroidManifest.xml (adjustResize).');
+const bgDrawablePath = path.join(androidDir, 'res', 'drawable', 'ic_launcher_background.xml');
+fs.mkdirSync(path.dirname(bgDrawablePath), { recursive: true });
+fs.writeFileSync(
+  bgDrawablePath,
+  `<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <gradient
+        android:angle="315"
+        android:startColor="#FAF6EE"
+        android:endColor="#EDE6D8"
+        android:type="linear" />
+</shape>
+`,
+  'utf8',
+);
+
+console.log('Patched Android MainActivity.kt (WindowInsets), AndroidManifest.xml (adjustResize), and launcher background.');

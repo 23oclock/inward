@@ -89,6 +89,7 @@ jobs:
       - name: Initialize & Patch Android Project
         run: |
           npm run tauri:android:init --workspace=@inward/client -- --ci
+          npm exec --workspace=@inward/client -- tauri icon src-tauri/icons/icon-manifest.json
           node apps/client/src-tauri/patch-android.mjs
       - name: Build Android Release APK
         run: npm run tauri:android:build --workspace=@inward/client -- --target aarch64

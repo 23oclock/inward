@@ -29,6 +29,7 @@ import {
   getTodayDateString,
 } from '@inward/core';
 import { useInwardStore } from '../store/useInwardStore';
+import { getCurrentUiZoom } from '../utils/uiPrefs';
 import { BlockNode } from './BlockNode';
 import { PropertyCell } from './PropertyCell';
 import { RichInlineContent } from './RichInlineContent';
@@ -926,7 +927,8 @@ export const DataTableView: React.FC<DataTableViewProps> = ({
   }
 
   // Warm-Paper Minimalist Multi-Dimensional Table (desktop + mobile horizontal scroll, uniform 30px row height)
-  const colSpanCount = (showCheckboxCol ? 1 : 0) + columns.length + (showRowDeleteCol ? 1 : 0);
+  const colSpanCount =
+    (showCheckboxCol ? 1 : 0) + columns.length + 1 + (showRowDeleteCol ? 1 : 0);
   const colConfigByField = new Map(view.columns.map((c) => [c.field, c]));
 
   const getColWidth = (col: FieldDescriptor, idx: number): number => {
@@ -946,16 +948,27 @@ export const DataTableView: React.FC<DataTableViewProps> = ({
     const startX = e.clientX;
     const startWidth = getColWidth(col, idx);
     const minW = getMinColumnWidth(col, idx === 0);
+    const zoom = getCurrentUiZoom() || 1;
     let latestWidth = startWidth;
 
+    const prevCursor = document.body.style.cursor;
+    const prevUserSelect = document.body.style.userSelect;
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+
     const onMove = (ev: PointerEvent) => {
-      latestWidth = Math.max(minW, Math.min(720, Math.round(startWidth + (ev.clientX - startX))));
+      latestWidth = Math.max(
+        minW,
+        Math.min(720, Math.round(startWidth + (ev.clientX - startX) / zoom)),
+      );
       setResizingWidths((prev) => ({ ...prev, [col.field]: latestWidth }));
     };
 
     const onUp = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevUserSelect;
       setResizingWidths((prev) => {
         if (!(col.field in prev)) return prev;
         const next = { ...prev };
@@ -988,6 +1001,7 @@ export const DataTableView: React.FC<DataTableViewProps> = ({
         {columns.map((col, idx) => (
           <col key={col.field} style={{ width: `${getColWidth(col, idx)}px` }} />
         ))}
+        <col />
         {showRowDeleteCol && <col style={{ width: '34px' }} />}
       </colgroup>
       <thead>
@@ -1058,6 +1072,7 @@ export const DataTableView: React.FC<DataTableViewProps> = ({
               </th>
             );
           })}
+          <th className="p-0" aria-hidden="true" />
           {showRowDeleteCol && <th className="w-[34px] px-1.5 py-0" />}
         </tr>
       </thead>
@@ -1189,6 +1204,7 @@ export const DataTableView: React.FC<DataTableViewProps> = ({
                                 </div>
                               </td>
                             ))}
+                            <td className="p-0" aria-hidden="true" />
                             {showRowDeleteCol && (
                               <td className="px-1.5 py-0 text-right align-middle">
                                 <div className="flex h-[30px] items-center justify-end">

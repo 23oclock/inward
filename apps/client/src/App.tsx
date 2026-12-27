@@ -25,6 +25,7 @@ import { SearchModal } from './components/SearchModal';
 import { ExportModal } from './components/ExportModal';
 import { TrashModal } from './components/TrashModal';
 import { SyncModal } from './components/SyncModal';
+import { ShortcutsModal } from './components/ShortcutsModal';
 import { RightSidebar } from './components/RightSidebar';
 import { RichInlineContent } from './components/RichInlineContent';
 import { SettingsMenu } from './components/SettingsMenu';
@@ -33,12 +34,20 @@ import {
   isSyntheticClipboardCopy,
   readBlocksFromClipboardData,
 } from './utils/blockClipboard';
+import {
+  type ShortcutId,
+  eventToVimToken,
+  getEffectiveShortcut,
+  matchesCombo,
+} from './utils/shortcuts';
 import { saveImageAsset } from './utils/assetStore';
 import {
   applyFontSize,
+  applyUiFontSize,
   applyUiZoom,
   getCurrentUiZoom,
   loadFontSize,
+  loadUiFontSize,
   loadUiZoom,
 } from './utils/uiPrefs';
 
@@ -125,8 +134,9 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     void init();
-    // Restore saved font size & desktop UI zoom scale on startup
+    // Restore saved body/UI font sizes & desktop UI zoom scale on startup
     applyFontSize(loadFontSize());
+    applyUiFontSize(loadUiFontSize());
     if (window.innerWidth >= 768) {
       const savedZoom = loadUiZoom();
       if (savedZoom !== 1) applyUiZoom(savedZoom);
@@ -166,6 +176,65 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
+  // Auto-hide mouse cursor during keyboard operation in desktop Vim mode
+  useEffect(() => {
+    const root = document.documentElement;
+    if (!vimMode) {
+      root.classList.remove('inward-hide-cursor');
+      return;
+    }
+
+    let hidden = false;
+    let lastPos: { x: number; y: number } | null = null;
+
+    const showCursor = () => {
+      if (!hidden) return;
+      hidden = false;
+      root.classList.remove('inward-hide-cursor');
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (window.innerWidth < 768) return;
+      if (e.key === 'Shift' || e.key === 'Control' || e.key === 'Alt' || e.key === 'Meta') {
+        return;
+      }
+      if (!hidden) {
+        hidden = true;
+        lastPos = null;
+        root.classList.add('inward-hide-cursor');
+      }
+    };
+
+    const onMouseMove = (e: MouseEvent) => {
+      if (!hidden) {
+        lastPos = { x: e.clientX, y: e.clientY };
+        return;
+      }
+      if (!lastPos) {
+        lastPos = { x: e.clientX, y: e.clientY };
+        return;
+      }
+      if (Math.hypot(e.clientX - lastPos.x, e.clientY - lastPos.y) >= 4) {
+        lastPos = { x: e.clientX, y: e.clientY };
+        showCursor();
+      }
+    };
+
+    const onPointerOrWheel = () => showCursor();
+
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('pointerdown', onPointerOrWheel);
+    window.addEventListener('wheel', onPointerOrWheel, { passive: true });
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('pointerdown', onPointerOrWheel);
+      window.removeEventListener('wheel', onPointerOrWheel);
+      root.classList.remove('inward-hide-cursor');
+    };
+  }, [vimMode]);
+
   // Global shortcuts & outliner block selection/clipboard:
   // Escape clear focus/selection, Ctrl+A upward selection, Ctrl+C/X/V copy/cut/paste,
   // Backspace/Delete remove selected blocks, Ctrl+K search, Ctrl+Z undo/redo, Alt+←/→ back/forward
@@ -179,7 +248,7 @@ export const App: React.FC = () => {
     };
 
     const hasOpenModal = (s: ReturnType<typeof useInwardStore.getState>) =>
-      s.searchOpen || s.exportOpen || s.trashOpen || s.syncOpen;
+      s.searchOpen || s.exportOpen || s.trashOpen || s.syncOpen || s.shortcutsOpen;
 
     // Two-key sequence buffer for outline-level Vim motions/operators (gg, dd, yy, >>, <<, za/zc/zo)
     let vimPendingKey = '';
@@ -205,6 +274,9 @@ export const App: React.FC = () => {
       const state = useInwardStore.getState();
       const modalOpen = hasOpenModal(state);
       const inEditable = isEditableElement(document.activeElement);
+      const shortcuts = state.customShortcuts;
+      const matchId = (id: ShortcutId) =>
+        matchesCombo(e, getEffectiveShortcut(id, shortcuts));
 
       if (e.key === 'Escape') {
         clearVimPending();
@@ -221,21 +293,113 @@ export const App: React.FC = () => {
         return;
       }
 
-      if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
-        if (e.key === 'ArrowLeft') {
+      if (matchId('navBack')) {
+        e.preventDefault();
+        goBack();
+        return;
+      }
+      if (matchId('navForward')) {
+        e.preventDefault();
+        goForward();
+        return;
+      }
+
+      const hasModOrAlt = e.ctrlKey || e.metaKey || e.altKey;
+      if (!modalOpen && (hasModOrAlt || !inEditable)) {
+        if (matchId('search')) {
           e.preventDefault();
-          goBack();
+          setSearchOpen(true);
           return;
         }
-        if (e.key === 'ArrowRight') {
+        if (matchId('toggleLeftSidebar')) {
           e.preventDefault();
-          goForward();
+          setLeftSidebarOpen((prev) => !prev);
+          return;
+        }
+        if (matchId('toggleVimMode')) {
+          e.preventDefault();
+          state.setVimMode(!state.vimMode);
+          return;
+        }
+        if (matchId('toggleOrgCycleMode')) {
+          e.preventDefault();
+          state.setOrgCycleMode(!state.orgCycleMode);
           return;
         }
       }
 
+      if (
+        !modalOpen &&
+        !inEditable &&
+        state.vimMode &&
+        window.innerWidth >= 768 &&
+        matchId('vimRedo')
+      ) {
+        e.preventDefault();
+        redo();
+        return;
+      }
+
+      if (!modalOpen && !inEditable) {
+        if (state.selectedBlockIds.length > 0) {
+          if (matchId('outdent')) {
+            e.preventDefault();
+            state.outdentSelectedBlocks();
+            return;
+          }
+          if (matchId('indent')) {
+            e.preventDefault();
+            state.indentSelectedBlocks();
+            return;
+          }
+        }
+        if (state.orgCycleMode && window.innerWidth >= 768) {
+          if (matchId('orgCycleGlobal')) {
+            e.preventDefault();
+            state.orgCycleGlobalView();
+            return;
+          }
+          if (matchId('orgCycleNode')) {
+            const visible = state.getCurrentVisibleOrder();
+            const hoveredId =
+              desktopMainRef.current?.querySelector<HTMLElement>('[data-block-row-id]:hover')
+                ?.dataset.blockRowId ?? null;
+            const targetId =
+              state.activeBlockId && visible.includes(state.activeBlockId)
+                ? state.activeBlockId
+                : hoveredId && visible.includes(hoveredId)
+                  ? hoveredId
+                  : state.vimMode
+                    ? (visible[0] ?? null)
+                    : null;
+            if (targetId) {
+              e.preventDefault();
+              if (state.vimMode && state.activeBlockId !== targetId) {
+                selectBlock(targetId);
+              }
+              state.orgCycleBlock(targetId);
+              return;
+            }
+          }
+        }
+        if (state.activeBlockId) {
+          if (matchId('moveUp')) {
+            e.preventDefault();
+            if (state.selectedBlockIds.length > 0) state.moveSelectedBlocksUp();
+            else state.moveUp(state.activeBlockId);
+            return;
+          }
+          if (matchId('moveDown')) {
+            e.preventDefault();
+            if (state.selectedBlockIds.length > 0) state.moveSelectedBlocksDown();
+            else state.moveDown(state.activeBlockId);
+            return;
+          }
+        }
+      }
+
       // Block-selection mode keys (without Ctrl/Meta/Alt):
-      // Delete/Backspace to delete, Enter to edit, Shift+↑/↓ to extend selection, Tab/Shift+Tab to batch indent/outdent
+      // Delete/Backspace to delete, Enter to edit, Shift+↑/↓ to extend selection
       if (!e.ctrlKey && !e.metaKey && !e.altKey && !modalOpen && !inEditable) {
         if (
           e.shiftKey &&
@@ -245,39 +409,6 @@ export const App: React.FC = () => {
           e.preventDefault();
           state.extendBlockSelectionByStep(e.key === 'ArrowDown' ? 'down' : 'up');
           return;
-        }
-        if (e.key === 'Tab' && state.selectedBlockIds.length > 0) {
-          e.preventDefault();
-          if (e.shiftKey) state.outdentSelectedBlocks();
-          else state.indentSelectedBlocks();
-          return;
-        }
-        if (e.key === 'Tab' && state.orgCycleMode && window.innerWidth >= 768) {
-          if (e.shiftKey) {
-            e.preventDefault();
-            state.orgCycleGlobalView();
-            return;
-          }
-          const visible = state.getCurrentVisibleOrder();
-          const hoveredId =
-            desktopMainRef.current?.querySelector<HTMLElement>('[data-block-row-id]:hover')
-              ?.dataset.blockRowId ?? null;
-          const targetId =
-            state.activeBlockId && visible.includes(state.activeBlockId)
-              ? state.activeBlockId
-              : hoveredId && visible.includes(hoveredId)
-                ? hoveredId
-                : state.vimMode
-                  ? (visible[0] ?? null)
-                  : null;
-          if (targetId) {
-            e.preventDefault();
-            if (state.vimMode && state.activeBlockId !== targetId) {
-              selectBlock(targetId);
-            }
-            state.orgCycleBlock(targetId);
-            return;
-          }
         }
         if (
           (e.key === 'Backspace' || e.key === 'Delete') &&
@@ -302,6 +433,8 @@ export const App: React.FC = () => {
               : state.selectedBlockIds[0] ?? visible[0] ?? null;
           const isVisual = state.selectedBlockIds.length > 0;
           const k = e.key;
+          const token = eventToVimToken(e);
+          const vimBinding = (id: ShortcutId) => getEffectiveShortcut(id, shortcuts);
 
           const moveFocus = (delta: number) => {
             if (visible.length === 0) return;
@@ -315,51 +448,58 @@ export const App: React.FC = () => {
           };
 
           // Handle pending two-key sequences first
-          if (vimPendingKey) {
-            const seq = vimPendingKey + k;
+          if (vimPendingKey && token) {
+            const seq = `${vimPendingKey} ${token}`;
             clearVimPending();
-            if (seq === 'gg' && visible.length > 0) {
+            if (seq === vimBinding('vimTop') && visible.length > 0) {
               e.preventDefault();
               if (isVisual) state.selectBlockRangeTo(visible[0]);
               else selectBlock(visible[0]);
               return;
             }
-            if (seq === 'dd' && currentId) {
+            if (seq === vimBinding('vimCutLine') && currentId) {
               e.preventDefault();
               state.vimCutBlock(currentId);
               return;
             }
-            if (seq === 'yy' && currentId) {
+            if (seq === vimBinding('vimCopyLine') && currentId) {
               e.preventDefault();
               state.vimYankBlock(currentId);
               return;
             }
-            if (seq === 'cc' && currentId) {
+            if (seq === vimBinding('vimChangeLine') && currentId) {
               e.preventDefault();
               state.vimChangeBlock(currentId);
               return;
             }
-            if ((seq === 'za' || seq === 'zc' || seq === 'zo') && currentId) {
+            if (
+              (seq === vimBinding('vimToggleFold') ||
+                seq === vimBinding('vimFold') ||
+                seq === vimBinding('vimUnfold')) &&
+              currentId
+            ) {
               e.preventDefault();
               const node = state.db.nodes[currentId];
               if (node) {
-                if (seq === 'za') state.toggleCollapseBlock(currentId);
-                else if (seq === 'zc' && !node.collapsed) state.toggleCollapseBlock(currentId);
-                else if (seq === 'zo' && node.collapsed) state.toggleCollapseBlock(currentId);
+                if (seq === vimBinding('vimToggleFold')) state.toggleCollapseBlock(currentId);
+                else if (seq === vimBinding('vimFold') && !node.collapsed)
+                  state.toggleCollapseBlock(currentId);
+                else if (seq === vimBinding('vimUnfold') && node.collapsed)
+                  state.toggleCollapseBlock(currentId);
               }
               return;
             }
-            if (seq === 'zm') {
+            if (seq === vimBinding('vimFoldAll')) {
               e.preventDefault();
               state.vimSetAllCollapsed(true);
               return;
             }
-            if (seq === 'zr') {
+            if (seq === vimBinding('vimUnfoldAll')) {
               e.preventDefault();
               state.vimSetAllCollapsed(false);
               return;
             }
-            if (seq === 'zz' && currentId) {
+            if (seq === vimBinding('vimCenter') && currentId) {
               e.preventDefault();
               const safeId =
                 typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
@@ -373,19 +513,19 @@ export const App: React.FC = () => {
             }
           }
 
-          if (k === 'j' || k === 'ArrowDown') {
+          if (token === vimBinding('vimDown') || k === 'ArrowDown') {
             e.preventDefault();
             if (isVisual) state.extendBlockSelectionByStep('down');
             else moveFocus(1);
             return;
           }
-          if (k === 'k' || k === 'ArrowUp') {
+          if (token === vimBinding('vimUp') || k === 'ArrowUp') {
             e.preventDefault();
             if (isVisual) state.extendBlockSelectionByStep('up');
             else moveFocus(-1);
             return;
           }
-          if (k === 'h' && currentId && !isVisual) {
+          if (token === vimBinding('vimCollapse') && currentId && !isVisual) {
             e.preventDefault();
             const node = state.db.nodes[currentId];
             if (node && !node.collapsed && (node.children.length > 0 || Boolean(node.viewConfig))) {
@@ -395,7 +535,7 @@ export const App: React.FC = () => {
             }
             return;
           }
-          if (k === 'l' && currentId && !isVisual) {
+          if (token === vimBinding('vimExpand') && currentId && !isVisual) {
             e.preventDefault();
             const node = state.db.nodes[currentId];
             if (node && node.collapsed && (node.children.length > 0 || Boolean(node.viewConfig))) {
@@ -406,14 +546,14 @@ export const App: React.FC = () => {
             }
             return;
           }
-          if (k === 'G' && visible.length > 0) {
+          if (token === vimBinding('vimBottom') && visible.length > 0) {
             e.preventDefault();
             const last = visible[visible.length - 1];
             if (isVisual) state.selectBlockRangeTo(last);
             else selectBlock(last);
             return;
           }
-          if (k === 'V' && currentId) {
+          if (token === vimBinding('vimVisual') && currentId) {
             e.preventDefault();
             if (isVisual) {
               state.setVimSubMode('normal');
@@ -424,121 +564,159 @@ export const App: React.FC = () => {
             }
             return;
           }
-          if (k === 'i' || k === 'I') {
+          if (token === vimBinding('vimInsert') || token === vimBinding('vimInsertStart')) {
             if (currentId) {
               e.preventDefault();
               state.startEditingBlock(currentId, 0);
             }
             return;
           }
-          if (k === 'a' || k === 'A' || k === 'Enter') {
+          if (
+            token === vimBinding('vimAppend') ||
+            token === vimBinding('vimAppendEnd') ||
+            k === 'Enter'
+          ) {
             if (currentId) {
               e.preventDefault();
               state.startEditingBlock(currentId, 99999);
             }
             return;
           }
-          if (k === 'o' && currentId) {
+          if (token === vimBinding('vimNewBelow') && currentId) {
             e.preventDefault();
             state.insertEmptySiblingAndEdit(currentId, 'after');
             return;
           }
-          if (k === 'O' && currentId) {
+          if (token === vimBinding('vimNewAbove') && currentId) {
             e.preventDefault();
             state.insertEmptySiblingAndEdit(currentId, 'before');
             return;
           }
-          if (k === 'p') {
+          if (token === vimBinding('vimPasteBelow')) {
             e.preventDefault();
             state.vimPasteBlocks(currentId, 'after');
             return;
           }
-          if (k === 'P') {
+          if (token === vimBinding('vimPasteAbove')) {
             e.preventDefault();
             state.vimPasteBlocks(currentId, 'before');
             return;
           }
-          if (k === 'J' && currentId) {
+          if (token === vimBinding('vimMoveDown') && currentId) {
             e.preventDefault();
             if (isVisual) state.moveSelectedBlocksDown();
             else state.moveDown(currentId);
             return;
           }
-          if (k === 'K' && currentId) {
+          if (token === vimBinding('vimMoveUp') && currentId) {
             e.preventDefault();
             if (isVisual) state.moveSelectedBlocksUp();
             else state.moveUp(currentId);
             return;
           }
-          if (k === '>') {
+          if (token === vimBinding('vimIndent')) {
             e.preventDefault();
             if (isVisual) state.indentSelectedBlocks();
             else if (currentId) state.indent(currentId);
             return;
           }
-          if (k === '<') {
+          if (token === vimBinding('vimOutdent')) {
             e.preventDefault();
             if (isVisual) state.outdentSelectedBlocks();
             else if (currentId) state.outdent(currentId);
             return;
           }
-          if (k === 'u') {
+          if (token === vimBinding('vimUndo')) {
             e.preventDefault();
             undo();
             return;
           }
-          if (k === '/') {
+          if (token === vimBinding('vimSearch')) {
             e.preventDefault();
             setSearchOpen(true);
             return;
           }
           if (isVisual) {
-            if (k === 'd' || k === 'x') {
+            if (k === 'd' || k === 'x' || token === vimBinding('vimDeleteSingle')) {
               e.preventDefault();
               state.cutSelectedBlocks();
               state.setVimSubMode('normal');
               return;
             }
-            if (k === 'y') {
+            if (k === 'y' || token === vimBinding('vimCopySingle')) {
               e.preventDefault();
               state.copySelectedBlocks();
               state.setVimSubMode('normal');
               if (currentId) selectBlock(currentId);
               return;
             }
-          } else {
-            if (k === 'x' && currentId) {
+          } else if (token) {
+            const twoKeyStarters = new Set(
+              (
+                [
+                  'vimTop',
+                  'vimCutLine',
+                  'vimCopyLine',
+                  'vimChangeLine',
+                  'vimToggleFold',
+                  'vimFold',
+                  'vimUnfold',
+                  'vimFoldAll',
+                  'vimUnfoldAll',
+                  'vimCenter',
+                ] as ShortcutId[]
+              )
+                .map((id) => vimBinding(id).split(' '))
+                .filter((parts) => parts.length === 2)
+                .map((parts) => parts[0]),
+            );
+            if (twoKeyStarters.has(token)) {
+              e.preventDefault();
+              setVimPending(token);
+              return;
+            }
+            if (token === vimBinding('vimDeleteSingle') && currentId) {
               e.preventDefault();
               state.vimCutBlock(currentId);
               return;
             }
-            if (k === 'g' || k === 'd' || k === 'y' || k === 'c' || k === 'z') {
+            if (token === vimBinding('vimCopySingle') && currentId) {
               e.preventDefault();
-              setVimPending(k);
+              state.vimYankBlock(currentId);
               return;
             }
           }
         }
       }
 
-      const mod = e.ctrlKey || e.metaKey;
-      if (!mod) return;
+      const inPlainInput =
+        document.activeElement?.tagName === 'TEXTAREA' ||
+        document.activeElement?.tagName === 'INPUT';
 
-      // Desktop font/UI zoom shortcuts: Ctrl + / Ctrl - / Ctrl 0
+      // Desktop font/UI zoom shortcuts
       if (window.innerWidth >= 768 && !e.altKey) {
-        if (e.key === '=' || e.key === '+' || e.code === 'NumpadAdd') {
+        if (
+          matchId('zoomIn') ||
+          ((e.ctrlKey || e.metaKey) && e.code === 'NumpadAdd')
+        ) {
           e.preventDefault();
           const next = applyUiZoom(loadUiZoom() + 0.1);
           state.showToast(`界面缩放 ${Math.round(next * 100)}%`);
           return;
         }
-        if (e.key === '-' || e.key === '_' || e.code === 'NumpadSubtract') {
+        if (
+          matchId('zoomOut') ||
+          ((e.ctrlKey || e.metaKey) && e.code === 'NumpadSubtract')
+        ) {
           e.preventDefault();
           const next = applyUiZoom(loadUiZoom() - 0.1);
           state.showToast(`界面缩放 ${Math.round(next * 100)}%`);
           return;
         }
-        if (e.key === '0' || e.code === 'Numpad0') {
+        if (
+          matchId('zoomReset') ||
+          ((e.ctrlKey || e.metaKey) && e.code === 'Numpad0')
+        ) {
           e.preventDefault();
           applyUiZoom(1);
           state.showToast('界面缩放已还原 100%');
@@ -546,15 +724,25 @@ export const App: React.FC = () => {
         }
       }
 
-      const key = e.key.toLowerCase();
-      const inPlainInput =
-        document.activeElement?.tagName === 'TEXTAREA' ||
-        document.activeElement?.tagName === 'INPUT';
+      if (!inPlainInput && !modalOpen) {
+        if (matchId('redo')) {
+          e.preventDefault();
+          redo();
+          return;
+        }
+        if (matchId('undo')) {
+          e.preventDefault();
+          undo();
+          return;
+        }
+      }
 
-      if (key === 'k') {
-        e.preventDefault();
-        setSearchOpen(true);
-      } else if (key === 'r' && state.vimMode && !inEditable && !modalOpen) {
+      const mod = e.ctrlKey || e.metaKey;
+      if (!mod) return;
+
+      const key = e.key.toLowerCase();
+
+      if (key === 'y' && !e.shiftKey && !e.altKey && !inPlainInput && !modalOpen) {
         e.preventDefault();
         redo();
       } else if (key === 'o' && state.vimMode && !inEditable && !modalOpen) {
@@ -575,10 +763,6 @@ export const App: React.FC = () => {
           top: -Math.round(window.innerHeight * 0.45),
           behavior: 'smooth',
         });
-      } else if (key === 'z' && !inPlainInput) {
-        e.preventDefault();
-        if (e.shiftKey) redo();
-        else undo();
       } else if (key === 'a' && !e.shiftKey && !e.altKey && !modalOpen && !inEditable) {
         e.preventDefault();
         state.expandBlockSelection();
@@ -726,7 +910,7 @@ export const App: React.FC = () => {
     if (st.activeBlockId || st.selectedBlockIds.length > 0) {
       selectBlock(null);
     }
-    if (st.mobileComposerMode.kind === 'reply') {
+    if (st.mobileComposerMode.kind === 'reply' || st.mobileComposerMode.kind === 'menu') {
       st.setMobileComposerMode({ kind: 'create' });
     }
 
@@ -958,18 +1142,37 @@ export const App: React.FC = () => {
 
   const renderMobileShell = () => (
     <div className="relative flex h-full w-full flex-col bg-[#fbfaf8]">
-      <header className="flex h-12 shrink-0 items-center justify-between px-2.5">
+      <header className="flex h-14 shrink-0 items-center justify-between px-2">
         <div className="flex items-center gap-0.5">
           <button
             type="button"
             onClick={() => setMobileDrawerOpen(true)}
             title="菜单"
             aria-label="打开菜单"
-            className="rounded-md p-1.5 text-stone-500 transition-colors active:bg-stone-200/70"
+            className="flex h-10 w-10 items-center justify-center rounded-lg text-stone-500 transition-colors active:bg-stone-200/70"
           >
-            <PanelLeft size={18} />
+            <PanelLeft size={20} />
           </button>
-          {navHistoryButtons}
+          <button
+            type="button"
+            disabled={!canGoBack}
+            onClick={goBack}
+            title="后退"
+            aria-label="后退"
+            className="flex h-10 w-10 items-center justify-center rounded-lg text-stone-500 transition-colors active:bg-stone-200/70 disabled:pointer-events-none disabled:opacity-25"
+          >
+            <ArrowLeft size={20} />
+          </button>
+          <button
+            type="button"
+            disabled={!canGoForward}
+            onClick={goForward}
+            title="前进"
+            aria-label="前进"
+            className="flex h-10 w-10 items-center justify-center rounded-lg text-stone-500 transition-colors active:bg-stone-200/70 disabled:pointer-events-none disabled:opacity-25"
+          >
+            <ArrowRight size={20} />
+          </button>
         </div>
         <div className="flex items-center gap-0.5">
           <button
@@ -977,13 +1180,34 @@ export const App: React.FC = () => {
             onClick={() => setSearchOpen(true)}
             title="搜索"
             aria-label="搜索"
-            className="rounded-md p-1.5 text-stone-500 transition-colors active:bg-stone-200/70"
+            className="flex h-10 w-10 items-center justify-center rounded-lg text-stone-500 transition-colors active:bg-stone-200/70"
           >
-            <Search size={16} />
+            <Search size={20} />
           </button>
-          {favoriteToggleButton}
-          {homeButton}
-          {rightSidebarButton}
+          {activeCanvasNode && !activeCanvasNode.deletedAt && (
+            <button
+              type="button"
+              onClick={() => toggleFavoriteNode(activeCanvasNode.id)}
+              title={activeCanvasNode.favorited ? '取消收藏' : '收藏到左侧栏'}
+              aria-label={activeCanvasNode.favorited ? '取消收藏' : '收藏到左侧栏'}
+              className={`flex h-10 w-10 items-center justify-center rounded-lg transition-colors active:bg-stone-200/70 ${
+                activeCanvasNode.favorited ? 'text-amber-500' : 'text-stone-400'
+              }`}
+            >
+              <Star size={20} fill={activeCanvasNode.favorited ? 'currentColor' : 'none'} />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={openJournals}
+            title="回到日记主页"
+            aria-label="回到日记主页"
+            className={`flex h-10 w-10 items-center justify-center rounded-lg transition-colors active:bg-stone-200/70 ${
+              viewMode === 'journals' ? 'text-stone-800' : 'text-stone-500'
+            }`}
+          >
+            <Home size={20} />
+          </button>
           <SettingsMenu isMobile={true} />
         </div>
       </header>
@@ -1043,7 +1267,7 @@ export const App: React.FC = () => {
                   openJournals();
                   setMobileDrawerOpen(false);
                 }}
-                className="flex items-center gap-1.5 rounded-md px-1.5 py-1 text-[13px] font-medium text-stone-700 active:bg-stone-200/70"
+                className="flex items-center gap-1.5 rounded-md px-1.5 py-1 text-[length:var(--inward-ui-font-size,13px)] font-medium text-stone-700 active:bg-stone-200/70"
               >
                 <Home size={15} />
                 <span>今日日记</span>
@@ -1060,7 +1284,7 @@ export const App: React.FC = () => {
 
             {favoritedNodes.length > 0 && (
               <div className="mt-1 px-2">
-                <div className="mb-1 px-2.5 text-[11px] font-medium text-stone-400">收藏</div>
+                <div className="mb-1 px-2.5 text-[length:var(--inward-ui-font-size-sm,11px)] font-medium text-stone-400">收藏</div>
                 <div className="space-y-0.5">
                   {favoritedNodes.map((node) => {
                     const isActive =
@@ -1078,7 +1302,7 @@ export const App: React.FC = () => {
                           openPageById(node.id);
                           setMobileDrawerOpen(false);
                         }}
-                        className={`flex w-full items-center rounded-md px-2.5 py-2 text-left text-[13.5px] transition-colors ${
+                        className={`flex w-full items-center rounded-md px-2.5 py-2 text-left text-[length:var(--inward-ui-font-size,13px)] transition-colors ${
                           isActive
                             ? 'bg-stone-200/75 font-medium text-stone-900'
                             : 'text-stone-700 active:bg-stone-200/60'
@@ -1100,7 +1324,7 @@ export const App: React.FC = () => {
             )}
 
             <div className="mt-4 flex-1 overflow-y-auto px-2 pb-6">
-              <div className="mb-1 px-2.5 text-[11px] font-medium text-stone-400">最近</div>
+              <div className="mb-1 px-2.5 text-[length:var(--inward-ui-font-size-sm,11px)] font-medium text-stone-400">最近</div>
               <div className="space-y-0.5">
                 {pages.map((p) => (
                   <div
@@ -1117,7 +1341,7 @@ export const App: React.FC = () => {
                         openPageById(p.id);
                         setMobileDrawerOpen(false);
                       }}
-                      className="flex min-w-0 flex-1 items-center px-2.5 py-2 text-left text-[13.5px]"
+                      className="flex min-w-0 flex-1 items-center px-2.5 py-2 text-left text-[length:var(--inward-ui-font-size,13px)]"
                     >
                       <span className="truncate">
                         <RichInlineContent
@@ -1186,7 +1410,7 @@ export const App: React.FC = () => {
           />
           {favoritedNodes.length > 0 && (
             <div className="mt-1 px-2">
-              <div className="mb-1 px-2.5 text-[11px] font-medium text-stone-400">收藏</div>
+              <div className="mb-1 px-2.5 text-[length:var(--inward-ui-font-size-sm,11px)] font-medium text-stone-400">收藏</div>
               <div className="space-y-0.5">
                 {favoritedNodes.map((node) => {
                   const isActive =
@@ -1208,7 +1432,7 @@ export const App: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => openPageById(node.id)}
-                        className="flex min-w-0 flex-1 items-center px-2.5 py-1.5 text-left text-[13px]"
+                        className="flex min-w-0 flex-1 items-center px-2.5 py-1.5 text-left text-[length:var(--inward-ui-font-size,13px)]"
                       >
                         <span className="truncate">
                           <RichInlineContent
@@ -1238,7 +1462,7 @@ export const App: React.FC = () => {
           )}
 
           <div className="mt-5 flex-1 overflow-y-auto px-2 pb-4">
-            <div className="mb-1 px-2.5 text-[11px] font-medium text-stone-400">最近</div>
+            <div className="mb-1 px-2.5 text-[length:var(--inward-ui-font-size-sm,11px)] font-medium text-stone-400">最近</div>
             {pages.map((p) => (
               <div
                 key={p.id}
@@ -1251,7 +1475,7 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => openPageById(p.id)}
-                  className="flex min-w-0 flex-1 items-center px-2.5 py-1.5 text-left text-[13px]"
+                  className="flex min-w-0 flex-1 items-center px-2.5 py-1.5 text-left text-[length:var(--inward-ui-font-size,13px)]"
                 >
                   <span className="truncate">
                     <RichInlineContent
@@ -1330,31 +1554,20 @@ export const App: React.FC = () => {
           />
         )}
 
-        <div className="absolute right-4 bottom-4 z-30 flex items-center gap-2">
-          {vimMode && (
-            <span
-              title="Vim 模式已开启（可在右上角 ••• 菜单开关）"
-              className={`select-none rounded-full border px-2 py-0.5 font-mono text-[10.5px] font-medium tracking-wide shadow-xs backdrop-blur-sm ${
-                vimSubMode === 'insert'
-                  ? 'border-emerald-300/80 bg-emerald-50/90 text-emerald-700'
-                  : vimSubMode === 'visual'
-                    ? 'border-amber-300/80 bg-amber-50/90 text-amber-800'
-                    : 'border-stone-200/80 bg-[#fbfaf8]/90 text-stone-500'
-              }`}
-            >
-              {vimSubMode.toUpperCase()}
-            </span>
-          )}
-          <button
-            type="button"
-            onClick={() => setSearchOpen(true)}
-            title="搜索 (Ctrl + K)"
-            aria-label="搜索"
-            className="flex h-8 w-8 items-center justify-center rounded-full border border-stone-200/80 bg-[#fbfaf8]/90 text-stone-500 shadow-xs backdrop-blur-sm transition-colors hover:border-stone-300 hover:bg-white hover:text-stone-900"
+        {vimMode && (
+          <span
+            aria-label={`Vim 模式：${vimSubMode}`}
+            className={`pointer-events-none absolute right-5 bottom-3.5 z-30 select-none font-mono text-[11px] font-medium tracking-wider ${
+              vimSubMode === 'insert'
+                ? 'text-emerald-700/75'
+                : vimSubMode === 'visual'
+                  ? 'text-amber-700/80'
+                  : 'text-stone-400/80'
+            }`}
           >
-            <Search size={14} />
-          </button>
-        </div>
+            {vimSubMode.toUpperCase()}
+          </span>
+        )}
       </div>
 
       <RightSidebar isMobile={false} />
@@ -1368,6 +1581,7 @@ export const App: React.FC = () => {
       <ExportModal />
       <TrashModal />
       <SyncModal />
+      <ShortcutsModal />
 
       {toastMessage && (
         <div className="fixed bottom-20 left-1/2 z-50 -translate-x-1/2 rounded-full bg-stone-900/90 px-4 py-2 text-xs text-white shadow-lg sm:bottom-6">

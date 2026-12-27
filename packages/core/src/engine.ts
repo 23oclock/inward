@@ -410,12 +410,13 @@ function rewriteSubtreeRootId(
 }
 
 /**
- * Promote any child node (with its subtree and properties) into a standalone top-level root node (Page).
+ * Promote any child node (with its subtree and properties) into a standalone top-level root node (Page),
+ * leaving a page reference (`[[PageTitle]]`) at its original position in the parent's children.
  */
 export function promoteNodeToRoot(
   db: InwardDB,
   nodeId: string,
-): { db: InwardDB; rootNode?: InwardNode; error?: string } {
+): { db: InwardDB; rootNode?: InwardNode; referenceNode?: InwardNode; error?: string } {
   const node = db.nodes[nodeId];
   if (!node || node.deletedAt) return { db, error: '节点不存在' };
   if (node.parentId === null) return { db, rootNode: node };
@@ -434,15 +435,37 @@ export function promoteNodeToRoot(
 
   const now = Date.now();
   const nextNodes: Record<string, InwardNode> = { ...db.nodes };
+  const refContent =
+    cleanTitle.includes('[') || cleanTitle.includes(']')
+      ? `[[${nodeId}]]`
+      : `[[${cleanTitle}]]`;
+
+  let referenceNode: InwardNode | undefined;
   const oldParent = nextNodes[node.parentId];
   if (oldParent) {
-    let nextParentChildren = oldParent.children.filter((id) => id !== nodeId);
-    // Keep old root page non-empty
-    if (oldParent.parentId === null && nextParentChildren.length === 0) {
-      const placeholder = makeChildNode(oldParent.id, oldParent.id, '', now);
-      nextNodes[placeholder.id] = placeholder;
-      nextParentChildren = [placeholder.id];
+    const refNode = makeChildNode(oldParent.rootId, oldParent.id, refContent, now);
+    nextNodes[refNode.id] = refNode;
+    referenceNode = refNode;
+
+    const oldIndex = oldParent.children.indexOf(nodeId);
+    let nextParentChildren: string[];
+    if (oldIndex >= 0) {
+      nextParentChildren = [];
+      let inserted = false;
+      for (let i = 0; i < oldParent.children.length; i++) {
+        if (oldParent.children[i] === nodeId) {
+          if (!inserted) {
+            nextParentChildren.push(refNode.id);
+            inserted = true;
+          }
+        } else {
+          nextParentChildren.push(oldParent.children[i]);
+        }
+      }
+    } else {
+      nextParentChildren = [...oldParent.children, refNode.id];
     }
+
     nextNodes[oldParent.id] = {
       ...oldParent,
       children: nextParentChildren,
@@ -480,6 +503,7 @@ export function promoteNodeToRoot(
   return {
     db: { ...db, nodes: nextNodes },
     rootNode: nextNodes[nodeId],
+    referenceNode,
   };
 }
 

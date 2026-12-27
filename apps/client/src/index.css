@@ -21,36 +21,62 @@
   overscroll-behavior: none;
 }
 
-/* Quiet auto-hiding scrollbars: invisible at rest, subtle pill on hover */
-* {
-  scrollbar-width: thin;
-  scrollbar-color: transparent transparent;
+html.inward-hide-cursor,
+html.inward-hide-cursor * {
+  cursor: none !important;
 }
 
-*:hover {
-  scrollbar-color: rgba(120, 113, 108, 0.24) transparent;
+html.inward-hide-cursor #root {
+  pointer-events: none !important;
+}
+
+/* Quiet macOS-style floating scrollbars: invisible at rest, slim warm-stone pill on hover */
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: transparent transparent;
+  }
+
+  *:hover {
+    scrollbar-color: rgba(120, 113, 108, 0.24) transparent;
+  }
 }
 
 ::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
+  width: 10px;
+  height: 10px;
 }
 
-::-webkit-scrollbar-track {
+::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
   background: transparent;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: transparent;
+  background-color: transparent;
   border-radius: 9999px;
+  border: 3px solid transparent;
+  background-clip: content-box;
 }
 
 *:hover::-webkit-scrollbar-thumb {
-  background: rgba(120, 113, 108, 0.22);
+  background-color: rgba(120, 113, 108, 0.24);
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(120, 113, 108, 0.42);
+  background-color: rgba(120, 113, 108, 0.45);
+  border: 2px solid transparent;
+}
+
+::-webkit-scrollbar-thumb:active {
+  background-color: rgba(120, 113, 108, 0.6);
+  border: 2px solid transparent;
 }
 
 .safe-bottom {

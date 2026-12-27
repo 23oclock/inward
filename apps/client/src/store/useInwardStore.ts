@@ -6,13 +6,22 @@ import {
   saveSyncConfig,
 } from '../utils/syncClient';
 import {
+  loadFullWidth,
   loadOrgCycleMode,
   loadVimMode,
+  saveFullWidth,
   saveOrgCycleMode,
   saveVimMode,
 } from '../utils/uiPrefs';
+import {
+  type CustomShortcutsMap,
+  type ShortcutId,
+  loadCustomShortcuts,
+  saveCustomShortcuts,
+} from '../utils/shortcuts';
 import { createAdaptiveStorageAdapter } from '../utils/nativeStorage';
 import {
+  clearCachedClipboardBlocks,
   getCachedClipboardBlocks,
   writeBlocksToClipboard,
 } from '../utils/blockClipboard';
@@ -97,7 +106,8 @@ export type MobileComposerMode =
   | { kind: 'create' }
   | { kind: 'edit'; nodeId: string }
   | { kind: 'reply'; parentId: string }
-  | { kind: 'insertAfter'; afterNodeId: string };
+  | { kind: 'insertAfter'; afterNodeId: string }
+  | { kind: 'menu'; nodeId: string };
 
 export interface RightSidebarItem {
   id: string;
@@ -171,6 +181,8 @@ interface InwardState {
   exportOpen: boolean;
   trashOpen: boolean;
   syncOpen: boolean;
+  shortcutsOpen: boolean;
+  customShortcuts: CustomShortcutsMap;
   syncConfig: SyncConfig;
   syncStatus: 'idle' | 'syncing' | 'synced' | 'error';
   lastSyncError: string | null;
@@ -178,15 +190,18 @@ interface InwardState {
   rightSidebarItems: RightSidebarItem[];
   draggedBlockId: string | null;
   mobileComposerMode: MobileComposerMode;
+  clipboardBadge: { count: number; mode: 'copy' | 'cut' } | null;
   vimMode: boolean;
   vimSubMode: 'normal' | 'insert' | 'visual';
   orgCycleMode: boolean;
+  fullWidth: boolean;
   toastMessage: string | null;
 
   init: () => Promise<void>;
   setVimMode: (enabled: boolean) => void;
   setVimSubMode: (mode: 'normal' | 'insert' | 'visual') => void;
   setOrgCycleMode: (enabled: boolean) => void;
+  setFullWidth: (enabled: boolean) => void;
   orgCycleBlock: (nodeId: string) => void;
   orgCycleGlobalView: () => void;
   insertEmptySiblingAndEdit: (anchorNodeId: string, position: 'before' | 'after') => void;
@@ -199,6 +214,10 @@ interface InwardState {
   setExportOpen: (open: boolean) => void;
   setTrashOpen: (open: boolean) => void;
   setSyncOpen: (open: boolean) => void;
+  setShortcutsOpen: (open: boolean) => void;
+  setCustomShortcut: (id: ShortcutId, binding: string) => void;
+  resetCustomShortcut: (id: ShortcutId) => void;
+  resetAllShortcuts: () => void;
   updateSyncConfig: (next: SyncConfig) => void;
   syncNow: (showFeedback?: boolean) => Promise<void>;
   setRightSidebarOpen: (open: boolean) => void;
@@ -270,6 +289,15 @@ interface InwardState {
   moveDown: (nodeId: string, cursorOffset?: number) => void;
   setDraggedBlockId: (nodeId: string | null) => void;
   setMobileComposerMode: (mode: MobileComposerMode) => void;
+  clearMobileClipboard: () => void;
+  mobileCopyNode: (nodeId: string) => void;
+  mobileCutNode: (nodeId: string) => void;
+  pasteCachedBlocksAt: (
+    target:
+      | { kind: 'after'; nodeId: string }
+      | { kind: 'child'; parentId: string }
+      | { kind: 'page' },
+  ) => boolean;
   createChildUnderParentWithFields: (
     parentId: string,
     content: string,
@@ -497,6 +525,8 @@ export const useInwardStore = create<InwardState>((set, get) => {
     exportOpen: false,
     trashOpen: false,
     syncOpen: false,
+    shortcutsOpen: false,
+    customShortcuts: loadCustomShortcuts(),
     syncConfig: loadSyncConfig(),
     syncStatus: 'idle',
     lastSyncError: null,
@@ -504,9 +534,11 @@ export const useInwardStore = create<InwardState>((set, get) => {
     rightSidebarItems: [],
     draggedBlockId: null,
     mobileComposerMode: { kind: 'create' },
+    clipboardBadge: null,
     vimMode: loadVimMode(),
     vimSubMode: 'normal',
     orgCycleMode: loadOrgCycleMode(),
+    fullWidth: loadFullWidth(),
     toastMessage: null,
 
     init: async () => {
@@ -557,6 +589,23 @@ export const useInwardStore = create<InwardState>((set, get) => {
     setExportOpen: (exportOpen) => set({ exportOpen }),
     setTrashOpen: (trashOpen) => set({ trashOpen }),
     setSyncOpen: (syncOpen) => set({ syncOpen }),
+    setShortcutsOpen: (shortcutsOpen) => set({ shortcutsOpen }),
+    setCustomShortcut: (id, binding) => {
+      const next = { ...get().customShortcuts, [id]: binding };
+      saveCustomShortcuts(next);
+      set({ customShortcuts: next });
+    },
+    resetCustomShortcut: (id) => {
+      const next = { ...get().customShortcuts };
+      delete next[id];
+      saveCustomShortcuts(next);
+      set({ customShortcuts: next });
+    },
+    resetAllShortcuts: () => {
+      saveCustomShortcuts({});
+      set({ customShortcuts: {} });
+      get().showToast('已恢复全部默认快捷键');
+    },
     setVimMode: (enabled) => {
       saveVimMode(enabled);
       set({
@@ -566,6 +615,10 @@ export const useInwardStore = create<InwardState>((set, get) => {
       get().showToast(enabled ? '已开启 Vim 模式（Esc 切回 Normal）' : '已关闭 Vim 模式');
     },
     setVimSubMode: (vimSubMode) => set({ vimSubMode }),
+    setFullWidth: (enabled) => {
+      saveFullWidth(enabled);
+      set({ fullWidth: enabled });
+    },
     insertEmptySiblingAndEdit: (anchorNodeId, position) => {
       const curDb = get().db;
       const anchor = curDb.nodes[anchorNodeId];
@@ -1128,7 +1181,7 @@ export const useInwardStore = create<InwardState>((set, get) => {
           selectedBlockIdSet: new Set(),
           isEditingBlock: false,
         });
-        get().showToast(`已将「${res.rootNode.content}」提升为独立页面`);
+        get().showToast(`已提升为独立页面「${res.rootNode.content}」，原位置已保留页面引用`);
       }
       return true;
     },
@@ -1706,6 +1759,7 @@ export const useInwardStore = create<InwardState>((set, get) => {
       const plainText = exportNodesToMarkdown(db, normalized);
       const payload = serializeNodesToPayload(db, normalized);
       writeBlocksToClipboard(plainText, payload, directClipboardData);
+      set({ clipboardBadge: { count: normalized.length, mode: 'copy' } });
       get().showToast(
         normalized.length === 1 ? '已复制节点' : `已复制 ${normalized.length} 个节点`,
       );
@@ -1735,6 +1789,7 @@ export const useInwardStore = create<InwardState>((set, get) => {
         selectedBlockIds: [],
         selectedBlockIdSet: new Set(),
         isEditingBlock: false,
+        clipboardBadge: { count: normalized.length, mode: 'cut' },
       });
       commit(res.db, {
         focusBlockId: res.focusNodeId,
@@ -1769,6 +1824,7 @@ export const useInwardStore = create<InwardState>((set, get) => {
         selectedBlockIds: [],
         selectedBlockIdSet: new Set(),
         isEditingBlock: false,
+        clipboardBadge: { count: normalized.length, mode: 'cut' },
       });
       commit(res.db, {
         focusBlockId: res.focusNodeId,
@@ -2128,8 +2184,130 @@ export const useInwardStore = create<InwardState>((set, get) => {
                 activeAncestorIds: computeAncestorIdSet(get().db, mobileComposerMode.parentId),
                 isEditingBlock: false,
               }
-            : {}),
+            : mobileComposerMode.kind === 'menu'
+              ? {
+                  activeBlockId: mobileComposerMode.nodeId,
+                  activeAncestorIds: computeAncestorIdSet(get().db, mobileComposerMode.nodeId),
+                  isEditingBlock: false,
+                }
+              : {}),
       }),
+
+    clearMobileClipboard: () => {
+      clearCachedClipboardBlocks();
+      set({ clipboardBadge: null });
+    },
+
+    mobileCopyNode: (nodeId) => {
+      const db = get().db;
+      const node = db.nodes[nodeId];
+      if (!node || node.deletedAt || node.parentId === null) return;
+      const plainText = exportNodesToMarkdown(db, [nodeId]);
+      const payload = serializeNodesToPayload(db, [nodeId]);
+      writeBlocksToClipboard(plainText, payload);
+      set({ clipboardBadge: { count: 1, mode: 'copy' } });
+      get().showToast('已复制节点');
+    },
+
+    mobileCutNode: (nodeId) => {
+      const state = get();
+      const db = state.db;
+      const node = db.nodes[nodeId];
+      if (!node || node.deletedAt || node.parentId === null || nodeId === state.zoomedBlockId) {
+        return;
+      }
+      const plainText = exportNodesToMarkdown(db, [nodeId]);
+      const payload = serializeNodesToPayload(db, [nodeId]);
+      writeBlocksToClipboard(plainText, payload);
+
+      lastTypingNodeId = null;
+      const res = deleteNodes(db, [nodeId], state.getCurrentVisibleOrder());
+      commit(res.db);
+      set({
+        selectedBlockIds: [],
+        selectedBlockIdSet: new Set(),
+        activeBlockId: null,
+        activeAncestorIds: new Set(),
+        isEditingBlock: false,
+        mobileComposerMode: { kind: 'create' },
+        clipboardBadge: { count: 1, mode: 'cut' },
+      });
+      get().showToast('已剪切节点');
+    },
+
+    pasteCachedBlocksAt: (target) => {
+      const cached = getCachedClipboardBlocks();
+      if (!cached || cached.payload.nodes.length === 0) {
+        get().clearMobileClipboard();
+        return false;
+      }
+
+      const state = get();
+      const { db, viewMode, activePageId, zoomedBlockId } = state;
+      lastTypingNodeId = null;
+      let res;
+
+      if (target.kind === 'after') {
+        const anchor = db.nodes[target.nodeId];
+        if (!anchor || anchor.deletedAt) return false;
+        if (anchor.parentId !== null && anchor.id !== zoomedBlockId) {
+          const parent = db.nodes[anchor.parentId];
+          const idx = parent ? parent.children.indexOf(anchor.id) : -1;
+          res = insertNodeSubtrees(db, {
+            parentId: anchor.parentId,
+            insertIndex: idx >= 0 ? idx + 1 : undefined,
+            subtrees: cached.payload.nodes,
+            propertyDefs: cached.payload.propertyDefs,
+          });
+        } else {
+          res = insertNodeSubtrees(db, {
+            parentId: anchor.id,
+            subtrees: cached.payload.nodes,
+            propertyDefs: cached.payload.propertyDefs,
+          });
+        }
+      } else if (target.kind === 'child') {
+        const parent = db.nodes[target.parentId];
+        if (!parent || parent.deletedAt) return false;
+        const baseDb = parent.collapsed
+          ? {
+              ...db,
+              nodes: {
+                ...db.nodes,
+                [parent.id]: { ...parent, collapsed: false },
+              },
+            }
+          : db;
+        res = insertNodeSubtrees(baseDb, {
+          parentId: parent.id,
+          subtrees: cached.payload.nodes,
+          propertyDefs: cached.payload.propertyDefs,
+        });
+      } else {
+        const targetParentId =
+          viewMode === 'page'
+            ? zoomedBlockId ?? activePageId
+            : activePageId ?? getJournalNodes(db)[0]?.id ?? null;
+        if (!targetParentId) return false;
+        res = insertNodeSubtrees(db, {
+          parentId: targetParentId,
+          subtrees: cached.payload.nodes,
+          propertyDefs: cached.payload.propertyDefs,
+        });
+      }
+
+      if (res.insertedIds.length === 0) return false;
+      commit(res.db);
+      get().showToast(
+        res.insertedIds.length === 1
+          ? '已粘贴节点'
+          : `已粘贴 ${res.insertedIds.length} 个节点`,
+      );
+      if (get().clipboardBadge?.mode === 'cut') {
+        get().clearMobileClipboard();
+      }
+      return true;
+    },
 
     createChildUnderParentWithFields: (parentId, content, init) => {
       const trimmed = content.trim();

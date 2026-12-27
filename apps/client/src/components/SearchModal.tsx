@@ -102,7 +102,7 @@ export const SearchModal: React.FC = () => {
                 setSearchOpen(false);
               }
             }}
-            placeholder="搜索页面、视图、笔记块，或输入名称新建..."
+            placeholder="搜索或新建..."
             className="flex-1 bg-transparent text-sm text-stone-900 outline-none placeholder:text-stone-400"
           />
           <button
@@ -131,13 +131,17 @@ export const SearchModal: React.FC = () => {
 
           {!trimmed && (
             <div className="px-3 py-6 text-center text-xs text-stone-400">
-              输入关键词搜索所有页面和块（快捷键 Ctrl/Cmd + K）
+              输入关键词搜索所有页面和块
+              <span className="hidden sm:inline">（快捷键 Ctrl/Cmd + K）</span>
             </div>
           )}
 
           {trimmed && results.length === 0 && (
             <div className="px-3 py-4 text-center text-xs text-stone-400">
-              未找到匹配内容，按回车可直接创建新页面
+              未找到匹配内容，
+              <span className="hidden sm:inline">按回车</span>
+              <span className="sm:hidden">点击上方</span>
+              可直接创建新页面
             </div>
           )}
 
@@ -187,7 +191,7 @@ export const SearchModal: React.FC = () => {
                 {icon}
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
-                    <span className="truncate text-sm font-medium text-stone-800">
+                    <span className="truncate text-[length:calc(var(--inward-ui-font-size,13px)+1px)] font-medium text-stone-800">
                       <RichInlineContent
                         content={getNodeDisplayTitle(res.root)}
                         stripTodoPrefix={false}
@@ -200,7 +204,7 @@ export const SearchModal: React.FC = () => {
                     </span>
                   </div>
                   {res.kind === 'node' && (
-                    <p className="mt-0.5 truncate text-xs text-stone-500">
+                    <p className="mt-0.5 truncate text-[length:var(--inward-ui-font-size-sm,11px)] text-stone-500">
                       <RichInlineContent
                         content={res.snippet}
                         inlineOnly={true}

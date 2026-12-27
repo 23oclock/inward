@@ -17,6 +17,10 @@ export function getCachedClipboardBlocks(): {
   return clipboardCache;
 }
 
+export function clearCachedClipboardBlocks(): void {
+  clipboardCache = null;
+}
+
 export function isSyntheticClipboardCopy(): boolean {
   return syntheticCopyInProgress;
 }

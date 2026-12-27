@@ -7,13 +7,18 @@
 
 const UI_ZOOM_STORAGE_KEY = 'inward_ui_zoom_v1';
 const FONT_SIZE_STORAGE_KEY = 'inward_font_size_v1';
+const UI_FONT_SIZE_STORAGE_KEY = 'inward_ui_font_size_v1';
 const VIM_MODE_STORAGE_KEY = 'inward_vim_mode_v1';
 const ORG_CYCLE_MODE_STORAGE_KEY = 'inward_org_cycle_mode_v1';
+const FULL_WIDTH_STORAGE_KEY = 'inward_full_width_v1';
 
 export const MIN_UI_ZOOM = 0.5;
 export const DEFAULT_FONT_SIZE = 15;
 export const MIN_FONT_SIZE = 12;
 export const MAX_FONT_SIZE = 24;
+export const DEFAULT_UI_FONT_SIZE = 13;
+export const MIN_UI_FONT_SIZE = 11;
+export const MAX_UI_FONT_SIZE = 20;
 
 let currentUiZoom = 1;
 
@@ -96,8 +101,35 @@ export function applyFontSize(px: number): number {
   const root = document.documentElement;
   root.style.setProperty('--inward-font-size', `${clamped}px`);
   root.style.setProperty('--inward-line-height', `${lineHeight}px`);
+  root.style.setProperty('--inward-title-font-size', `${Math.round(clamped * 1.6)}px`);
+  root.style.setProperty('--inward-title-font-size-mobile', `${Math.round(clamped * 1.4)}px`);
   try {
     localStorage.setItem(FONT_SIZE_STORAGE_KEY, String(clamped));
+  } catch {
+    // ignore
+  }
+  return clamped;
+}
+
+export function loadUiFontSize(): number {
+  try {
+    const raw = Number(localStorage.getItem(UI_FONT_SIZE_STORAGE_KEY));
+    if (Number.isFinite(raw) && raw >= MIN_UI_FONT_SIZE && raw <= MAX_UI_FONT_SIZE) {
+      return Math.round(raw);
+    }
+  } catch {
+    // ignore
+  }
+  return DEFAULT_UI_FONT_SIZE;
+}
+
+export function applyUiFontSize(px: number): number {
+  const clamped = Math.max(MIN_UI_FONT_SIZE, Math.min(MAX_UI_FONT_SIZE, Math.round(px)));
+  const root = document.documentElement;
+  root.style.setProperty('--inward-ui-font-size', `${clamped}px`);
+  root.style.setProperty('--inward-ui-font-size-sm', `${Math.max(10, clamped - 2)}px`);
+  try {
+    localStorage.setItem(UI_FONT_SIZE_STORAGE_KEY, String(clamped));
   } catch {
     // ignore
   }
@@ -131,6 +163,22 @@ export function loadOrgCycleMode(): boolean {
 export function saveOrgCycleMode(enabled: boolean): void {
   try {
     localStorage.setItem(ORG_CYCLE_MODE_STORAGE_KEY, enabled ? '1' : '0');
+  } catch {
+    // ignore
+  }
+}
+
+export function loadFullWidth(): boolean {
+  try {
+    return localStorage.getItem(FULL_WIDTH_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function saveFullWidth(enabled: boolean): void {
+  try {
+    localStorage.setItem(FULL_WIDTH_STORAGE_KEY, enabled ? '1' : '0');
   } catch {
     // ignore
   }

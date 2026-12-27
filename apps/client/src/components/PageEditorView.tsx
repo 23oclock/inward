@@ -46,6 +46,7 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({ isMobile }) => {
   const addChildToBlock = useInwardStore((s) => s.addChildToBlock);
   const startEditingBlock = useInwardStore((s) => s.startEditingBlock);
   const zoomToBlock = useInwardStore((s) => s.zoomToBlock);
+  const fullWidth = useInwardStore((s) => s.fullWidth);
 
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState('');
@@ -100,12 +101,19 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({ isMobile }) => {
 
   const journals = useMemo(() => getJournalNodes(db), [db]);
 
-  const containerClass = `mx-auto w-full max-w-3xl flex-1 ${
-    isMobile ? 'px-4 pt-2 pb-24' : 'inward-margin-tags-host px-12 pt-3 pb-16'
+  const isFullWidth = !isMobile && fullWidth;
+  const containerClass = `mx-auto w-full ${
+    isFullWidth ? 'max-w-6xl' : 'max-w-3xl'
+  } flex-1 transition-[max-width] duration-150 ${
+    isMobile
+      ? 'px-4 pt-2 pb-24'
+      : `${isFullWidth ? '' : 'inward-margin-tags-host '}px-12 pt-3 pb-16`
   }`;
   const titleInset = isMobile ? 'px-1' : '';
   const pageTitleClass = `font-semibold tracking-tight text-stone-900 ${
-    isMobile ? 'text-[21px]' : 'text-[24px] leading-tight'
+    isMobile
+      ? 'text-[length:var(--inward-title-font-size-mobile,21px)]'
+      : 'text-[length:var(--inward-title-font-size,24px)] leading-tight'
   }`;
 
   if (viewMode === 'journals') {
@@ -213,17 +221,10 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({ isMobile }) => {
   const pageDisplayTitle = getNodeDisplayTitle(page);
   const activeNode = zoomedBlock ?? page;
   const isViewCanvas = Boolean(activeNode.viewConfig);
-  const isFullWidth = !isMobile && Boolean(activeNode.fullWidth);
   const viewExcludeIds = zoomedBlock
     ? new Set<string>([page.id, ...ancestors.map((a) => a.id), zoomedBlock.id])
     : new Set<string>([page.id]);
-  const activeContainerClass = `mx-auto w-full ${
-    isFullWidth ? 'max-w-6xl' : 'max-w-3xl'
-  } flex-1 transition-[max-width] duration-150 ${
-    isMobile
-      ? 'px-4 pt-2 pb-24'
-      : `${isFullWidth ? '' : 'inward-margin-tags-host '}px-12 pt-3 pb-16`
-  }`;
+  const activeContainerClass = containerClass;
 
   const activePageChildren = page.children.filter((cid) => {
     const c = db.nodes[cid];

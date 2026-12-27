@@ -280,6 +280,7 @@ test('promoteNodeToRoot converts any child subtree into a top-level page preserv
 
   const promoted = promoteNodeToRoot(db, targetId);
   assert.equal(promoted.error, undefined);
+  assert.ok(promoted.referenceNode);
   db = promoted.db;
 
   assert.equal(db.nodes[targetId].parentId, null);
@@ -287,8 +288,48 @@ test('promoteNodeToRoot converts any child subtree into a top-level page preserv
   assert.equal(db.nodes[targetId].normalizedTitle, '新项目灵感');
   assert.equal(db.nodes[targetId].properties[propRes.propertyDef.id], '进行中');
   assert.equal(db.nodes[child1Id].rootId, targetId);
-  // Original journal still retains a placeholder child
+  // Original journal retains a page reference node at the exact same position
   assert.equal(db.nodes[journal.id].children.length, 1);
+  const refId = db.nodes[journal.id].children[0];
+  assert.equal(refId, promoted.referenceNode!.id);
+  assert.equal(db.nodes[refId].parentId, journal.id);
+  assert.equal(db.nodes[refId].rootId, journal.id);
+  assert.equal(db.nodes[refId].content, '[[新项目灵感]]');
+  assert.ok(db.nodes[refId].refs.includes('新项目灵感'));
+  const linked = getLinkedReferences(db, targetId);
+  assert.equal(linked.length, 1);
+  assert.equal(linked[0].sourceRoot.id, journal.id);
+
+  // Promoting a nested child node between siblings preserves exact sibling order and rootId
+  const nestedRes = ensureRootNode(db, '工作日志');
+  db = nestedRes.db;
+  db = importMarkdownIntoRoot(
+    db,
+    nestedRes.node.id,
+    '- 今日事项\n  - 前置项\n  - 架构设计\n    - 模块拆分\n  - 后置项\n',
+    createId,
+  );
+  const parentGroupId = db.nodes[nestedRes.node.id].children[0];
+  const [beforeId, nestedTargetId, afterId] = db.nodes[parentGroupId].children;
+  const nestedPromoted = promoteNodeToRoot(db, nestedTargetId);
+  assert.equal(nestedPromoted.error, undefined);
+  assert.ok(nestedPromoted.referenceNode);
+  db = nestedPromoted.db;
+
+  assert.deepEqual(db.nodes[parentGroupId].children, [
+    beforeId,
+    nestedPromoted.referenceNode!.id,
+    afterId,
+  ]);
+  assert.equal(nestedPromoted.referenceNode!.parentId, parentGroupId);
+  assert.equal(nestedPromoted.referenceNode!.rootId, nestedRes.node.id);
+  assert.equal(nestedPromoted.referenceNode!.content, '[[架构设计]]');
+
+  // Renaming the promoted page updates the left-behind reference link automatically
+  const renamed = renameRootNode(db, nestedTargetId, '系统架构设计');
+  assert.equal(renamed.error, undefined);
+  db = renamed.db;
+  assert.equal(db.nodes[nestedPromoted.referenceNode!.id].content, '[[系统架构设计]]');
 });
 
 test('inline and block math tokens parse accurately without breaking currency', () => {

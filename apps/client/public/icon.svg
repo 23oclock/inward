@@ -1,11 +1,16 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <rect width="512" height="512" rx="112" fill="#fbfaf8"/>
-  <rect x="24" y="24" width="464" height="464" rx="92" fill="none" stroke="#e7e5e4" stroke-width="8"/>
-  <!-- Minimalist warm-paper outliner bullet threading glyph -->
-  <circle cx="164" cy="164" r="24" fill="#d97706"/>
-  <path d="M164 188 V308 Q164 348 204 348 H260" fill="none" stroke="#d97706" stroke-width="18" stroke-linecap="round"/>
-  <rect x="218" y="148" width="154" height="32" rx="16" fill="#292524"/>
-  <rect x="218" y="236" width="124" height="28" rx="14" fill="#78716c"/>
-  <circle cx="284" cy="348" r="20" fill="#292524"/>
-  <rect x="322" y="334" width="58" height="28" rx="14" fill="#a8a29e"/>
+  <defs>
+    <linearGradient id="inward-paper" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FAF6EE"/>
+      <stop offset="100%" stop-color="#EDE6D8"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="116" fill="url(#inward-paper)"/>
+  <rect x="20" y="20" width="472" height="472" rx="98" fill="none" stroke="#786858" stroke-opacity="0.12" stroke-width="6"/>
+  <g transform="translate(256 256) scale(0.84) translate(-258 -252)">
+    <circle cx="176" cy="166" r="30" fill="#C97A4B"/>
+    <path d="M176 220 V294 Q176 346 228 346 H262" fill="none" stroke="#C97A4B" stroke-width="26" stroke-linecap="round"/>
+    <rect x="234" y="144" width="136" height="44" rx="22" fill="#2E2925"/>
+    <rect x="286" y="324" width="84" height="44" rx="22" fill="#2E2925"/>
+  </g>
 </svg>
