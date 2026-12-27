@@ -10,6 +10,13 @@ interface ClipboardCacheEntry {
 let clipboardCache: ClipboardCacheEntry | null = null;
 let syntheticCopyInProgress = false;
 
+export function getCachedClipboardBlocks(): {
+  plainText: string;
+  payload: InwardClipboardPayload;
+} | null {
+  return clipboardCache;
+}
+
 export function isSyntheticClipboardCopy(): boolean {
   return syntheticCopyInProgress;
 }

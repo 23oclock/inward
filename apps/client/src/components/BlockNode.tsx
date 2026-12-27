@@ -45,7 +45,12 @@ import {
 import { TaskMetaPopover } from './TaskMetaPopover';
 import { RichInlineContent, renderRichInlineToHtml } from './RichInlineContent';
 import { InwardImage } from './InwardImage';
-import { saveImageAsset } from '../utils/assetStore';
+import { isLikelyImageFile, saveImageAsset } from '../utils/assetStore';
+import {
+  getZoomedViewportSize,
+  toZoomedPoint,
+  toZoomedRect,
+} from '../utils/uiPrefs';
 import { renderMathToHtml } from '../utils/katexRender';
 import { PropertyCell } from './PropertyCell';
 import { AddPropertyPopover } from './NodePropertiesBar';
@@ -295,7 +300,8 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
       const m = s.mobileComposerMode;
       return (
         (m.kind === 'edit' && m.nodeId === blockId) ||
-        (m.kind === 'reply' && m.parentId === blockId)
+        (m.kind === 'reply' && m.parentId === blockId) ||
+        (m.kind === 'insertAfter' && m.afterNodeId === blockId)
       );
     });
     const setMobileComposerMode = useInwardStore((s) => s.setMobileComposerMode);
@@ -343,9 +349,11 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
     const removeTagFromNode = useInwardStore((s) => s.removeTagFromNode);
     const propertyDefs = useInwardStore((s) => s.db.propertyDefs);
     const showToast = useInwardStore((s) => s.showToast);
+    const vimMode = useInwardStore((s) => s.vimMode);
     const setDraggedBlockId = useInwardStore((s) => s.setDraggedBlockId);
     const dropBlock = useInwardStore((s) => s.dropBlock);
 
+    const rowRef = useRef<HTMLDivElement | null>(null);
     const editorHandleRef = useRef<LiveBlockEditorHandle | null>(null);
     const lastTapRef = useRef<number>(0);
     const bulletMenuRef = useRef<HTMLDivElement | null>(null);
@@ -793,6 +801,12 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
       }
     };
 
+    useEffect(() => {
+      if (!isMobile && vimMode && isSelected && !isEditing) {
+        rowRef.current?.scrollIntoView({ block: 'nearest' });
+      }
+    }, [isMobile, vimMode, isSelected, isEditing]);
+
     const handlePreviewClick = (e: React.MouseEvent<HTMLDivElement>) => {
       if (!isMobile && !isZoomRoot) {
         if (e.ctrlKey || e.metaKey) {
@@ -820,10 +834,18 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
         return;
       }
 
+      // Mobile: if multi-select mode is active, tapping any block toggles its selection cleanly
+      const storeState = useInwardStore.getState();
+      if (storeState.selectedBlockIds.length > 0 && !isZoomRoot) {
+        e.stopPropagation();
+        toggleBlockInSelection(blockId);
+        return;
+      }
+
       // Mobile: single tap selects node for reply/action bar (without dumping text into composer);
       // double tap opens the spacious Edit Sheet directly.
       const now = Date.now();
-      const curMode = useInwardStore.getState().mobileComposerMode;
+      const curMode = storeState.mobileComposerMode;
       if (
         curMode.kind === 'reply' &&
         curMode.parentId === blockId &&
@@ -845,20 +867,25 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
     };
 
     const handlePickImageFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
-      const files = Array.from(e.target.files ?? []).filter((f) =>
-        f.type.startsWith('image/'),
-      );
-      e.target.value = '';
-      if (files.length === 0) return;
+      const inputEl = e.currentTarget;
+      const files = Array.from(inputEl.files ?? []).filter(isLikelyImageFile);
+      if (files.length === 0) {
+        inputEl.value = '';
+        return;
+      }
 
       const markdowns: string[] = [];
-      for (const file of files) {
-        try {
-          const saved = await saveImageAsset(file, file.name);
-          markdowns.push(saved.markdown);
-        } catch (err) {
-          showToast(err instanceof Error ? err.message : '图片保存失败');
+      try {
+        for (const file of files) {
+          try {
+            const saved = await saveImageAsset(file, file.name);
+            markdowns.push(saved.markdown);
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : '图片保存失败');
+          }
         }
+      } finally {
+        inputEl.value = '';
       }
       if (markdowns.length === 0) return;
 
@@ -1125,7 +1152,9 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
         )}
 
         <div
+          ref={rowRef}
           data-block-interactive="true"
+          data-block-row-id={blockId}
           data-marquee-block-id={isZoomRoot ? undefined : blockId}
           className={`group relative flex items-start rounded-lg transition-colors ${
             dropPos === 'inside'
@@ -1134,9 +1163,11 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                 ? ''
                 : isMobileComposerTarget
                   ? 'bg-stone-200/45'
-                  : isMobile && isSelected && !isEditing
-                    ? 'bg-stone-100/80'
-                    : 'hover:bg-stone-100/50'
+                  : !isMobile && vimMode && isSelected && !isEditing
+                    ? 'bg-stone-200/45'
+                    : isMobile && isSelected && !isEditing
+                      ? 'bg-stone-100/80'
+                      : 'hover:bg-stone-100/50'
           } ${isMobile ? 'py-0.5 px-1' : 'py-0.5 pr-1'}`}
           style={
             swipeDelta !== 0
@@ -1183,9 +1214,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
               style={{ top: `${chevronTopPx}px` }}
               className={`absolute -left-[18px] flex h-5 w-4 items-center justify-center rounded text-stone-400 hover:bg-stone-200/70 hover:text-stone-700 transition-opacity ${
                 hasChildren || Boolean(block.viewConfig)
-                  ? block.collapsed
-                    ? 'opacity-100'
-                    : 'opacity-0 group-hover:opacity-100'
+                  ? 'opacity-0 group-hover:opacity-100'
                   : 'pointer-events-none opacity-0'
               }`}
             >
@@ -1211,17 +1240,20 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                     setBulletMenuOpen(false);
                     return;
                   }
-                  const rect = bulletMenuRef.current?.getBoundingClientRect();
+                  const rawRect = bulletMenuRef.current?.getBoundingClientRect();
+                  const rect = rawRect ? toZoomedRect(rawRect) : null;
+                  const pt = toZoomedPoint(e.clientX, e.clientY);
+                  const vp = getZoomedViewportSize();
                   const menuW = 196;
                   const menuH = 268;
                   const left = rect
-                    ? Math.max(8, Math.min(rect.left, window.innerWidth - menuW - 8))
-                    : Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8));
+                    ? Math.max(8, Math.min(rect.left, vp.width - menuW - 8))
+                    : Math.max(8, Math.min(pt.x, vp.width - menuW - 8));
                   const top = rect
-                    ? rect.bottom + 4 + menuH > window.innerHeight
+                    ? rect.bottom + 4 + menuH > vp.height
                       ? Math.max(8, rect.top - menuH - 4)
                       : rect.bottom + 4
-                    : Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
+                    : Math.max(8, Math.min(pt.y, vp.height - menuH - 8));
                   setBulletMenuPos({ left, top });
                   setBulletMenuOpen(true);
                 }}
@@ -1513,6 +1545,9 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                   }}
                   onArrowUpBoundary={handleArrowUpBoundary}
                   onArrowDownBoundary={handleArrowDownBoundary}
+                  onShiftArrowBoundary={(dir) =>
+                    useInwardStore.getState().extendBlockSelectionByStep(dir)
+                  }
                   onEscape={() => selectBlock(null)}
                   onToggleTodo={() => toggleTodo(blockId)}
                   onCycleTaskStatus={() => cycleTaskStatus(blockId)}
@@ -1525,6 +1560,8 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                   onClickBlockRef={handleClickBlockRef}
                   onAutocompleteKey={handleAutocompleteKey}
                   onImageError={(msg) => showToast(msg)}
+                  vimMode={!isMobile && vimMode}
+                  onVimExitInsert={() => selectBlock(blockId)}
                   onBlur={() => {
                     setTimeout(() => {
                       setLinkQuery(null);
@@ -1691,12 +1728,12 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
               ) : (
                 <div
                   onClick={!hasVisibleTags && isMobile ? handlePreviewClick : undefined}
-                  className={`min-h-[24px] cursor-text whitespace-pre-wrap break-words ${
+                  className={`min-h-[var(--inward-line-height,24px)] cursor-text whitespace-pre-wrap break-words ${
                     hasVisibleTags || !isMobile ? 'min-w-0 flex-1' : ''
                   } ${
                     headingLevel
                       ? `inward-heading inward-h${headingLevel}`
-                      : 'text-[15px] leading-[24px] text-[#292524]'
+                      : 'text-[length:var(--inward-font-size,15px)] leading-[var(--inward-line-height,24px)] text-[#292524]'
                   } ${
                     todoStatus === 'DONE' || todoStatus === 'CANCELED'
                       ? 'inward-done'
@@ -1779,15 +1816,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                 )}
 
                 {block.content === '' ? (
-                  <span className="select-none text-stone-300/80">
-                    {!isZoomRoot &&
-                    !block.viewConfig &&
-                    block.children.length === 0 &&
-                    (useInwardStore.getState().db.nodes[block.parentId ?? '']?.children.length ??
-                      0) === 1
-                      ? '输入内容，或按 / 调出命令...'
-                      : '\u200b'}
-                  </span>
+                  <span className="select-none">{'\u200b'}</span>
                 ) : (
                   tokens.map((tok, idx) => {
                     switch (tok.type) {
@@ -2438,7 +2467,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
             )}
           </div>
 
-          {/* Mobile: consistent right-edge gutter so parent content never reflows when gaining/losing children */}
+          {/* Mobile: consistent right-edge gutter; show chevron for both expanded (subtle) and collapsed states */}
           {isMobile && !isZoomRoot && (
             hasChildren || Boolean(block.viewConfig) ? (
               <button

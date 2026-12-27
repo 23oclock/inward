@@ -8,6 +8,7 @@ import {
   parseTodoPrefix,
 } from '@inward/core';
 import { useInwardStore } from '../store/useInwardStore';
+import { getZoomedViewportSize, toZoomedRect } from '../utils/uiPrefs';
 
 interface TaskMetaPopoverProps {
   blockId: string;
@@ -82,13 +83,15 @@ export const TaskMetaPopover: React.FC<TaskMetaPopoverProps> = ({
 
   const popoverStyle: React.CSSProperties | undefined = anchorRect
     ? (() => {
+        const rect = toZoomedRect(anchorRect);
+        const vp = getZoomedViewportSize();
         const estHeight = 220;
-        const spaceBelow = window.innerHeight - anchorRect.bottom;
+        const spaceBelow = vp.height - rect.bottom;
         const top =
-          spaceBelow < estHeight && anchorRect.top > estHeight
-            ? Math.max(8, anchorRect.top - estHeight)
-            : anchorRect.bottom + 4;
-        const left = Math.min(Math.max(8, anchorRect.left), window.innerWidth - 236);
+          spaceBelow < estHeight && rect.top > estHeight
+            ? Math.max(8, rect.top - estHeight)
+            : rect.bottom + 4;
+        const left = Math.min(Math.max(8, rect.left), vp.width - 236);
         return { top, left };
       })()
     : undefined;

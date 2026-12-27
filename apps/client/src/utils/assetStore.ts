@@ -145,6 +145,64 @@ function sanitizeAltFromName(originalName?: string): string {
   return base.replace(/[\[\]\(\)\r\n]/g, ' ').trim().slice(0, 60);
 }
 
+function detectImageTypeFromBytes(
+  bytes: Uint8Array,
+): { mime: string; ext: string } | null {
+  if (bytes.length >= 8) {
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    if (
+      bytes[0] === 0x89 &&
+      bytes[1] === 0x50 &&
+      bytes[2] === 0x4e &&
+      bytes[3] === 0x47
+    ) {
+      return { mime: 'image/png', ext: 'png' };
+    }
+    // JPEG: FF D8 FF
+    if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+      return { mime: 'image/jpeg', ext: 'jpg' };
+    }
+    // GIF: GIF87a / GIF89a
+    if (
+      bytes[0] === 0x47 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x38
+    ) {
+      return { mime: 'image/gif', ext: 'gif' };
+    }
+    // WebP: RIFF....WEBP
+    if (
+      bytes.length >= 12 &&
+      bytes[0] === 0x52 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x46 &&
+      bytes[8] === 0x57 &&
+      bytes[9] === 0x45 &&
+      bytes[10] === 0x42 &&
+      bytes[11] === 0x50
+    ) {
+      return { mime: 'image/webp', ext: 'webp' };
+    }
+    // BMP: BM
+    if (bytes[0] === 0x42 && bytes[1] === 0x4d) {
+      return { mime: 'image/bmp', ext: 'bmp' };
+    }
+  }
+  return null;
+}
+
+/**
+ * Android WebView / Gallery providers often omit `file.type` (empty string) or report `application/octet-stream`.
+ * Treat those as candidate images when coming from an `accept="image/*"` picker and verify via magic bytes on save.
+ */
+export function isLikelyImageFile(file: File): boolean {
+  if (file.type && file.type.startsWith('image/')) return true;
+  if (!file.type || file.type === 'application/octet-stream') return true;
+  return /\.(png|jpe?g|webp|gif|svg|avif|bmp|heic|heif)$/i.test(file.name || '');
+}
+
 /**
  * Store an image Blob losslessly (zero re-encoding/compression) under its content hash.
  */
@@ -156,10 +214,19 @@ export async function saveImageAsset(
     throw new Error('图片体积超过 25 MB 上限，无法保存');
   }
   const buffer = await file.arrayBuffer();
+  if (buffer.byteLength === 0) {
+    throw new Error('读取图片失败（文件内容为空）');
+  }
   const hash = await hashArrayBufferHex(buffer);
-  const ext = inferExtension(file.type, originalName);
+  const sniffed = detectImageTypeFromBytes(new Uint8Array(buffer, 0, Math.min(16, buffer.byteLength)));
+  const hasExplicitImageMime = Boolean(file.type && file.type.startsWith('image/'));
+  const ext = hasExplicitImageMime
+    ? inferExtension(file.type, originalName)
+    : sniffed?.ext ?? inferExtension(file.type, originalName);
   const assetId = `${hash}.${ext}`;
-  const mimeType = file.type || inferMimeFromAssetId(assetId);
+  const mimeType = hasExplicitImageMime
+    ? file.type
+    : sniffed?.mime ?? inferMimeFromAssetId(assetId);
   const losslessBlob = new Blob([buffer], { type: mimeType });
 
   await putAssetBlob(assetId, losslessBlob);

@@ -34,37 +34,13 @@ import {
   readBlocksFromClipboardData,
 } from './utils/blockClipboard';
 import { saveImageAsset } from './utils/assetStore';
-
-const UI_ZOOM_STORAGE_KEY = 'inward_ui_zoom_v1';
-const MIN_UI_ZOOM = 0.8;
-const MAX_UI_ZOOM = 1.5;
-
-function loadUiZoom(): number {
-  try {
-    const raw = Number(localStorage.getItem(UI_ZOOM_STORAGE_KEY));
-    if (Number.isFinite(raw) && raw >= MIN_UI_ZOOM && raw <= MAX_UI_ZOOM) {
-      return Math.round(raw * 100) / 100;
-    }
-  } catch {
-    // ignore
-  }
-  return 1;
-}
-
-function applyUiZoom(zoom: number): number {
-  const clamped = Math.max(
-    MIN_UI_ZOOM,
-    Math.min(MAX_UI_ZOOM, Math.round(zoom * 10) / 10),
-  );
-  (document.documentElement.style as CSSStyleDeclaration & { zoom?: string }).zoom =
-    clamped === 1 ? '' : String(clamped);
-  try {
-    localStorage.setItem(UI_ZOOM_STORAGE_KEY, String(clamped));
-  } catch {
-    // ignore
-  }
-  return clamped;
-}
+import {
+  applyFontSize,
+  applyUiZoom,
+  getCurrentUiZoom,
+  loadFontSize,
+  loadUiZoom,
+} from './utils/uiPrefs';
 
 export const App: React.FC = () => {
   const init = useInwardStore((s) => s.init);
@@ -94,6 +70,8 @@ export const App: React.FC = () => {
   const syncStatus = useInwardStore((s) => s.syncStatus);
   const syncNow = useInwardStore((s) => s.syncNow);
   const setSyncOpen = useInwardStore((s) => s.setSyncOpen);
+  const vimMode = useInwardStore((s) => s.vimMode);
+  const vimSubMode = useInwardStore((s) => s.vimSubMode);
 
   const [leftSidebarOpen, setLeftSidebarOpen] = useState(true);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
@@ -147,7 +125,8 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     void init();
-    // Restore saved desktop UI zoom scale on startup
+    // Restore saved font size & desktop UI zoom scale on startup
+    applyFontSize(loadFontSize());
     if (window.innerWidth >= 768) {
       const savedZoom = loadUiZoom();
       if (savedZoom !== 1) applyUiZoom(savedZoom);
@@ -202,6 +181,25 @@ export const App: React.FC = () => {
     const hasOpenModal = (s: ReturnType<typeof useInwardStore.getState>) =>
       s.searchOpen || s.exportOpen || s.trashOpen || s.syncOpen;
 
+    // Two-key sequence buffer for outline-level Vim motions/operators (gg, dd, yy, >>, <<, za/zc/zo)
+    let vimPendingKey = '';
+    let vimPendingTimer: number | null = null;
+    const clearVimPending = () => {
+      vimPendingKey = '';
+      if (vimPendingTimer !== null) {
+        window.clearTimeout(vimPendingTimer);
+        vimPendingTimer = null;
+      }
+    };
+    const setVimPending = (k: string) => {
+      clearVimPending();
+      vimPendingKey = k;
+      vimPendingTimer = window.setTimeout(() => {
+        vimPendingKey = '';
+        vimPendingTimer = null;
+      }, 700);
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
       const state = useInwardStore.getState();
@@ -209,8 +207,16 @@ export const App: React.FC = () => {
       const inEditable = isEditableElement(document.activeElement);
 
       if (e.key === 'Escape') {
+        clearVimPending();
         if (!modalOpen && (state.selectedBlockIds.length > 0 || state.activeBlockId)) {
-          selectBlock(null);
+          if (state.vimMode && state.selectedBlockIds.length > 0) {
+            const anchor = state.activeBlockId ?? state.selectedBlockIds[0];
+            state.setVimSubMode('normal');
+            selectBlock(anchor);
+          } else {
+            state.setVimSubMode('normal');
+            selectBlock(null);
+          }
         }
         return;
       }
@@ -246,6 +252,33 @@ export const App: React.FC = () => {
           else state.indentSelectedBlocks();
           return;
         }
+        if (e.key === 'Tab' && state.orgCycleMode && window.innerWidth >= 768) {
+          if (e.shiftKey) {
+            e.preventDefault();
+            state.orgCycleGlobalView();
+            return;
+          }
+          const visible = state.getCurrentVisibleOrder();
+          const hoveredId =
+            desktopMainRef.current?.querySelector<HTMLElement>('[data-block-row-id]:hover')
+              ?.dataset.blockRowId ?? null;
+          const targetId =
+            state.activeBlockId && visible.includes(state.activeBlockId)
+              ? state.activeBlockId
+              : hoveredId && visible.includes(hoveredId)
+                ? hoveredId
+                : state.vimMode
+                  ? (visible[0] ?? null)
+                  : null;
+          if (targetId) {
+            e.preventDefault();
+            if (state.vimMode && state.activeBlockId !== targetId) {
+              selectBlock(targetId);
+            }
+            state.orgCycleBlock(targetId);
+            return;
+          }
+        }
         if (
           (e.key === 'Backspace' || e.key === 'Delete') &&
           state.selectedBlockIds.length > 0
@@ -258,6 +291,233 @@ export const App: React.FC = () => {
           e.preventDefault();
           state.startEditingBlock(state.selectedBlockIds[0]);
           return;
+        }
+
+        // Desktop Logseq-style unified block-level Vim Normal / Visual commands
+        if (state.vimMode && window.innerWidth >= 768) {
+          const visible = state.getCurrentVisibleOrder();
+          const currentId =
+            state.activeBlockId && visible.includes(state.activeBlockId)
+              ? state.activeBlockId
+              : state.selectedBlockIds[0] ?? visible[0] ?? null;
+          const isVisual = state.selectedBlockIds.length > 0;
+          const k = e.key;
+
+          const moveFocus = (delta: number) => {
+            if (visible.length === 0) return;
+            if (!state.activeBlockId || !visible.includes(state.activeBlockId)) {
+              selectBlock(visible[0]);
+              return;
+            }
+            const idx = visible.indexOf(state.activeBlockId);
+            const nextIdx = Math.max(0, Math.min(visible.length - 1, idx + delta));
+            selectBlock(visible[nextIdx]);
+          };
+
+          // Handle pending two-key sequences first
+          if (vimPendingKey) {
+            const seq = vimPendingKey + k;
+            clearVimPending();
+            if (seq === 'gg' && visible.length > 0) {
+              e.preventDefault();
+              if (isVisual) state.selectBlockRangeTo(visible[0]);
+              else selectBlock(visible[0]);
+              return;
+            }
+            if (seq === 'dd' && currentId) {
+              e.preventDefault();
+              state.vimCutBlock(currentId);
+              return;
+            }
+            if (seq === 'yy' && currentId) {
+              e.preventDefault();
+              state.vimYankBlock(currentId);
+              return;
+            }
+            if (seq === 'cc' && currentId) {
+              e.preventDefault();
+              state.vimChangeBlock(currentId);
+              return;
+            }
+            if ((seq === 'za' || seq === 'zc' || seq === 'zo') && currentId) {
+              e.preventDefault();
+              const node = state.db.nodes[currentId];
+              if (node) {
+                if (seq === 'za') state.toggleCollapseBlock(currentId);
+                else if (seq === 'zc' && !node.collapsed) state.toggleCollapseBlock(currentId);
+                else if (seq === 'zo' && node.collapsed) state.toggleCollapseBlock(currentId);
+              }
+              return;
+            }
+            if (seq === 'zm') {
+              e.preventDefault();
+              state.vimSetAllCollapsed(true);
+              return;
+            }
+            if (seq === 'zr') {
+              e.preventDefault();
+              state.vimSetAllCollapsed(false);
+              return;
+            }
+            if (seq === 'zz' && currentId) {
+              e.preventDefault();
+              const safeId =
+                typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+                  ? CSS.escape(currentId)
+                  : currentId.replace(/["\\]/g, '\\$&');
+              const rowEl = desktopMainRef.current?.querySelector<HTMLElement>(
+                `[data-block-row-id="${safeId}"]`,
+              );
+              rowEl?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+              return;
+            }
+          }
+
+          if (k === 'j' || k === 'ArrowDown') {
+            e.preventDefault();
+            if (isVisual) state.extendBlockSelectionByStep('down');
+            else moveFocus(1);
+            return;
+          }
+          if (k === 'k' || k === 'ArrowUp') {
+            e.preventDefault();
+            if (isVisual) state.extendBlockSelectionByStep('up');
+            else moveFocus(-1);
+            return;
+          }
+          if (k === 'h' && currentId && !isVisual) {
+            e.preventDefault();
+            const node = state.db.nodes[currentId];
+            if (node && !node.collapsed && (node.children.length > 0 || Boolean(node.viewConfig))) {
+              state.toggleCollapseBlock(currentId);
+            } else if (node?.parentId && visible.includes(node.parentId)) {
+              selectBlock(node.parentId);
+            }
+            return;
+          }
+          if (k === 'l' && currentId && !isVisual) {
+            e.preventDefault();
+            const node = state.db.nodes[currentId];
+            if (node && node.collapsed && (node.children.length > 0 || Boolean(node.viewConfig))) {
+              state.toggleCollapseBlock(currentId);
+            } else if (node && node.children.length > 0) {
+              const firstChild = node.children.find((cid) => visible.includes(cid));
+              if (firstChild) selectBlock(firstChild);
+            }
+            return;
+          }
+          if (k === 'G' && visible.length > 0) {
+            e.preventDefault();
+            const last = visible[visible.length - 1];
+            if (isVisual) state.selectBlockRangeTo(last);
+            else selectBlock(last);
+            return;
+          }
+          if (k === 'V' && currentId) {
+            e.preventDefault();
+            if (isVisual) {
+              state.setVimSubMode('normal');
+              selectBlock(currentId);
+            } else {
+              state.setSelectedBlocks([currentId], currentId, currentId);
+              state.setVimSubMode('visual');
+            }
+            return;
+          }
+          if (k === 'i' || k === 'I') {
+            if (currentId) {
+              e.preventDefault();
+              state.startEditingBlock(currentId, 0);
+            }
+            return;
+          }
+          if (k === 'a' || k === 'A' || k === 'Enter') {
+            if (currentId) {
+              e.preventDefault();
+              state.startEditingBlock(currentId, 99999);
+            }
+            return;
+          }
+          if (k === 'o' && currentId) {
+            e.preventDefault();
+            state.insertEmptySiblingAndEdit(currentId, 'after');
+            return;
+          }
+          if (k === 'O' && currentId) {
+            e.preventDefault();
+            state.insertEmptySiblingAndEdit(currentId, 'before');
+            return;
+          }
+          if (k === 'p') {
+            e.preventDefault();
+            state.vimPasteBlocks(currentId, 'after');
+            return;
+          }
+          if (k === 'P') {
+            e.preventDefault();
+            state.vimPasteBlocks(currentId, 'before');
+            return;
+          }
+          if (k === 'J' && currentId) {
+            e.preventDefault();
+            if (isVisual) state.moveSelectedBlocksDown();
+            else state.moveDown(currentId);
+            return;
+          }
+          if (k === 'K' && currentId) {
+            e.preventDefault();
+            if (isVisual) state.moveSelectedBlocksUp();
+            else state.moveUp(currentId);
+            return;
+          }
+          if (k === '>') {
+            e.preventDefault();
+            if (isVisual) state.indentSelectedBlocks();
+            else if (currentId) state.indent(currentId);
+            return;
+          }
+          if (k === '<') {
+            e.preventDefault();
+            if (isVisual) state.outdentSelectedBlocks();
+            else if (currentId) state.outdent(currentId);
+            return;
+          }
+          if (k === 'u') {
+            e.preventDefault();
+            undo();
+            return;
+          }
+          if (k === '/') {
+            e.preventDefault();
+            setSearchOpen(true);
+            return;
+          }
+          if (isVisual) {
+            if (k === 'd' || k === 'x') {
+              e.preventDefault();
+              state.cutSelectedBlocks();
+              state.setVimSubMode('normal');
+              return;
+            }
+            if (k === 'y') {
+              e.preventDefault();
+              state.copySelectedBlocks();
+              state.setVimSubMode('normal');
+              if (currentId) selectBlock(currentId);
+              return;
+            }
+          } else {
+            if (k === 'x' && currentId) {
+              e.preventDefault();
+              state.vimCutBlock(currentId);
+              return;
+            }
+            if (k === 'g' || k === 'd' || k === 'y' || k === 'c' || k === 'z') {
+              e.preventDefault();
+              setVimPending(k);
+              return;
+            }
+          }
         }
       }
 
@@ -294,6 +554,27 @@ export const App: React.FC = () => {
       if (key === 'k') {
         e.preventDefault();
         setSearchOpen(true);
+      } else if (key === 'r' && state.vimMode && !inEditable && !modalOpen) {
+        e.preventDefault();
+        redo();
+      } else if (key === 'o' && state.vimMode && !inEditable && !modalOpen) {
+        e.preventDefault();
+        goBack();
+      } else if (key === 'i' && state.vimMode && !inEditable && !modalOpen) {
+        e.preventDefault();
+        goForward();
+      } else if (key === 'd' && state.vimMode && !inEditable && !modalOpen) {
+        e.preventDefault();
+        desktopMainRef.current?.scrollBy({
+          top: Math.round(window.innerHeight * 0.45),
+          behavior: 'smooth',
+        });
+      } else if (key === 'u' && state.vimMode && !inEditable && !modalOpen) {
+        e.preventDefault();
+        desktopMainRef.current?.scrollBy({
+          top: -Math.round(window.innerHeight * 0.45),
+          behavior: 'smooth',
+        });
       } else if (key === 'z' && !inPlainInput) {
         e.preventDefault();
         if (e.shiftKey) redo();
@@ -474,7 +755,13 @@ export const App: React.FC = () => {
       const top = Math.min(startY, ev.clientY);
       const width = Math.abs(dx);
       const height = Math.abs(dy);
-      setMarqueeRect({ left, top, width, height });
+      const z = getCurrentUiZoom() || 1;
+      setMarqueeRect({
+        left: left / z,
+        top: top / z,
+        width: width / z,
+        height: height / z,
+      });
 
       const container = desktopMainRef.current;
       if (!container) return;
@@ -1043,15 +1330,31 @@ export const App: React.FC = () => {
           />
         )}
 
-        <button
-          type="button"
-          onClick={() => setSearchOpen(true)}
-          title="搜索 (Ctrl + K)"
-          aria-label="搜索"
-          className="absolute right-4 bottom-4 z-30 flex h-8 w-8 items-center justify-center rounded-full border border-stone-200/80 bg-[#fbfaf8]/90 text-stone-500 shadow-xs backdrop-blur-sm transition-colors hover:border-stone-300 hover:bg-white hover:text-stone-900"
-        >
-          <Search size={14} />
-        </button>
+        <div className="absolute right-4 bottom-4 z-30 flex items-center gap-2">
+          {vimMode && (
+            <span
+              title="Vim 模式已开启（可在右上角 ••• 菜单开关）"
+              className={`select-none rounded-full border px-2 py-0.5 font-mono text-[10.5px] font-medium tracking-wide shadow-xs backdrop-blur-sm ${
+                vimSubMode === 'insert'
+                  ? 'border-emerald-300/80 bg-emerald-50/90 text-emerald-700'
+                  : vimSubMode === 'visual'
+                    ? 'border-amber-300/80 bg-amber-50/90 text-amber-800'
+                    : 'border-stone-200/80 bg-[#fbfaf8]/90 text-stone-500'
+              }`}
+            >
+              {vimSubMode.toUpperCase()}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => setSearchOpen(true)}
+            title="搜索 (Ctrl + K)"
+            aria-label="搜索"
+            className="flex h-8 w-8 items-center justify-center rounded-full border border-stone-200/80 bg-[#fbfaf8]/90 text-stone-500 shadow-xs backdrop-blur-sm transition-colors hover:border-stone-300 hover:bg-white hover:text-stone-900"
+          >
+            <Search size={14} />
+          </button>
+        </div>
       </div>
 
       <RightSidebar isMobile={false} />

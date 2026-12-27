@@ -610,6 +610,7 @@ interface LiveBlockEditorProps {
   onMoveDown: (cursorPos: number) => void;
   onArrowUpBoundary: (cursorPos: number) => void;
   onArrowDownBoundary: (cursorPos: number) => void;
+  onShiftArrowBoundary?: (direction: 'up' | 'down') => void;
   onEscape: () => void;
   onToggleTodo: () => void;
   onCycleTaskStatus: () => void;
@@ -626,6 +627,8 @@ interface LiveBlockEditorProps {
   onClickBlockRef: (blockId: string, shiftKey: boolean) => void;
   onAutocompleteKey: (key: 'ArrowDown' | 'ArrowUp' | 'Enter' | 'Tab' | 'Escape') => void;
   onImageError?: (message: string) => void;
+  vimMode?: boolean;
+  onVimExitInsert?: () => void;
   onBlur?: () => void;
   editorHandleRef?: React.MutableRefObject<LiveBlockEditorHandle | null>;
 }
@@ -633,8 +636,8 @@ interface LiveBlockEditorProps {
 const inwardTheme = EditorView.theme({
   '&': {
     backgroundColor: 'transparent',
-    fontSize: '15px',
-    lineHeight: '24px',
+    fontSize: 'var(--inward-font-size, 15px)',
+    lineHeight: 'var(--inward-line-height, 24px)',
     color: '#292524',
   },
   '&.cm-focused': {
@@ -642,12 +645,12 @@ const inwardTheme = EditorView.theme({
   },
   '.cm-scroller': {
     fontFamily: 'inherit',
-    lineHeight: '24px',
+    lineHeight: 'var(--inward-line-height, 24px)',
     overflow: 'visible',
   },
   '.cm-content': {
     padding: '0',
-    minHeight: '24px',
+    minHeight: 'var(--inward-line-height, 24px)',
     caretColor: '#b45309',
   },
   '.cm-line': {
@@ -724,6 +727,7 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
   onMoveDown,
   onArrowUpBoundary,
   onArrowDownBoundary,
+  onShiftArrowBoundary,
   onEscape,
   onToggleTodo,
   onCycleTaskStatus,
@@ -734,6 +738,8 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
   onClickBlockRef,
   onAutocompleteKey,
   onImageError,
+  vimMode = false,
+  onVimExitInsert,
   onBlur,
   editorHandleRef,
 }) => {
@@ -793,6 +799,7 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
     onMoveDown,
     onArrowUpBoundary,
     onArrowDownBoundary,
+    onShiftArrowBoundary,
     onEscape,
     onToggleTodo,
     onCycleTaskStatus,
@@ -803,6 +810,8 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
     onClickBlockRef,
     onAutocompleteKey,
     onImageError,
+    vimMode,
+    onVimExitInsert,
     onBlur,
   });
   cbRef.current = {
@@ -821,6 +830,7 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
     onMoveDown,
     onArrowUpBoundary,
     onArrowDownBoundary,
+    onShiftArrowBoundary,
     onEscape,
     onToggleTodo,
     onCycleTaskStatus,
@@ -831,6 +841,8 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
     onClickBlockRef,
     onAutocompleteKey,
     onImageError,
+    vimMode,
+    onVimExitInsert,
     onBlur,
   };
 
@@ -1209,6 +1221,43 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
           },
         },
         {
+          key: 'Shift-ArrowUp',
+          run: (view) => {
+            if (view.composing || !cbRef.current.onShiftArrowBoundary) return false;
+            const head = view.state.selection.main.head;
+            const headCoords = view.coordsAtPos(head);
+            const startCoords = view.coordsAtPos(0);
+            if (
+              head === 0 ||
+              (headCoords && startCoords && Math.abs(headCoords.top - startCoords.top) < 4)
+            ) {
+              view.contentDOM.blur();
+              cbRef.current.onShiftArrowBoundary('up');
+              return true;
+            }
+            return false;
+          },
+        },
+        {
+          key: 'Shift-ArrowDown',
+          run: (view) => {
+            if (view.composing || !cbRef.current.onShiftArrowBoundary) return false;
+            const head = view.state.selection.main.head;
+            const endPos = view.state.doc.length;
+            const headCoords = view.coordsAtPos(head);
+            const endCoords = view.coordsAtPos(endPos);
+            if (
+              head === endPos ||
+              (headCoords && endCoords && Math.abs(headCoords.top - endCoords.top) < 4)
+            ) {
+              view.contentDOM.blur();
+              cbRef.current.onShiftArrowBoundary('down');
+              return true;
+            }
+            return false;
+          },
+        },
+        {
           key: 'Escape',
           run: () => {
             if (cbRef.current.latexQuery) {
@@ -1219,8 +1268,22 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
               cbRef.current.onAutocompleteKey('Escape');
               return true;
             }
+            if (cbRef.current.vimMode && cbRef.current.onVimExitInsert) {
+              cbRef.current.onVimExitInsert();
+              return true;
+            }
             cbRef.current.onEscape();
             return true;
+          },
+        },
+        {
+          key: 'Ctrl-[',
+          run: () => {
+            if (cbRef.current.vimMode && cbRef.current.onVimExitInsert) {
+              cbRef.current.onVimExitInsert();
+              return true;
+            }
+            return false;
           },
         },
       ]),

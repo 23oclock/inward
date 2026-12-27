@@ -5,8 +5,17 @@ import {
   loadSyncConfig,
   saveSyncConfig,
 } from '../utils/syncClient';
+import {
+  loadOrgCycleMode,
+  loadVimMode,
+  saveOrgCycleMode,
+  saveVimMode,
+} from '../utils/uiPrefs';
 import { createAdaptiveStorageAdapter } from '../utils/nativeStorage';
-import { writeBlocksToClipboard } from '../utils/blockClipboard';
+import {
+  getCachedClipboardBlocks,
+  writeBlocksToClipboard,
+} from '../utils/blockClipboard';
 import {
   type DatabaseView,
   type DatabaseViewScope,
@@ -55,6 +64,8 @@ import {
   moveNodeUp,
   normalizeInwardDB,
   normalizeSelectedBlockIds,
+  orgCycleGlobal,
+  orgCycleNode,
   outdentNode,
   parseMarkdownToSubtrees,
   promoteNodeToRoot,
@@ -85,7 +96,8 @@ export type ViewMode = 'journals' | 'page';
 export type MobileComposerMode =
   | { kind: 'create' }
   | { kind: 'edit'; nodeId: string }
-  | { kind: 'reply'; parentId: string };
+  | { kind: 'reply'; parentId: string }
+  | { kind: 'insertAfter'; afterNodeId: string };
 
 export interface RightSidebarItem {
   id: string;
@@ -166,9 +178,23 @@ interface InwardState {
   rightSidebarItems: RightSidebarItem[];
   draggedBlockId: string | null;
   mobileComposerMode: MobileComposerMode;
+  vimMode: boolean;
+  vimSubMode: 'normal' | 'insert' | 'visual';
+  orgCycleMode: boolean;
   toastMessage: string | null;
 
   init: () => Promise<void>;
+  setVimMode: (enabled: boolean) => void;
+  setVimSubMode: (mode: 'normal' | 'insert' | 'visual') => void;
+  setOrgCycleMode: (enabled: boolean) => void;
+  orgCycleBlock: (nodeId: string) => void;
+  orgCycleGlobalView: () => void;
+  insertEmptySiblingAndEdit: (anchorNodeId: string, position: 'before' | 'after') => void;
+  vimCutBlock: (nodeId: string) => void;
+  vimYankBlock: (nodeId: string) => void;
+  vimPasteBlocks: (anchorNodeId: string | null, position: 'after' | 'before') => boolean;
+  vimChangeBlock: (nodeId: string) => void;
+  vimSetAllCollapsed: (collapsed: boolean) => void;
   setSearchOpen: (open: boolean) => void;
   setExportOpen: (open: boolean) => void;
   setTrashOpen: (open: boolean) => void;
@@ -211,6 +237,8 @@ interface InwardState {
   extendBlockSelectionByStep: (direction: 'up' | 'down') => void;
   indentSelectedBlocks: () => void;
   outdentSelectedBlocks: () => void;
+  moveSelectedBlocksUp: () => void;
+  moveSelectedBlocksDown: () => void;
   batchAddTagToNodes: (nodeIds: string[], tag: string) => number;
   batchDeleteNodes: (nodeIds: string[]) => { deletedCount: number; skippedCount: number };
   clearBlockSelection: () => void;
@@ -244,6 +272,18 @@ interface InwardState {
   setMobileComposerMode: (mode: MobileComposerMode) => void;
   createChildUnderParentWithFields: (
     parentId: string,
+    content: string,
+    init?: {
+      tags?: string[];
+      status?: TodoStatus;
+      scheduled?: string | null;
+      deadline?: string | null;
+      priority?: TaskPriority | null;
+      properties?: Record<string, PropertyValue>;
+    },
+  ) => string | null;
+  createSiblingAfterWithFields: (
+    afterNodeId: string,
     content: string,
     init?: {
       tags?: string[];
@@ -464,6 +504,9 @@ export const useInwardStore = create<InwardState>((set, get) => {
     rightSidebarItems: [],
     draggedBlockId: null,
     mobileComposerMode: { kind: 'create' },
+    vimMode: loadVimMode(),
+    vimSubMode: 'normal',
+    orgCycleMode: loadOrgCycleMode(),
     toastMessage: null,
 
     init: async () => {
@@ -514,6 +557,274 @@ export const useInwardStore = create<InwardState>((set, get) => {
     setExportOpen: (exportOpen) => set({ exportOpen }),
     setTrashOpen: (trashOpen) => set({ trashOpen }),
     setSyncOpen: (syncOpen) => set({ syncOpen }),
+    setVimMode: (enabled) => {
+      saveVimMode(enabled);
+      set({
+        vimMode: enabled,
+        vimSubMode: get().isEditingBlock ? 'insert' : 'normal',
+      });
+      get().showToast(enabled ? '已开启 Vim 模式（Esc 切回 Normal）' : '已关闭 Vim 模式');
+    },
+    setVimSubMode: (vimSubMode) => set({ vimSubMode }),
+    insertEmptySiblingAndEdit: (anchorNodeId, position) => {
+      const curDb = get().db;
+      const anchor = curDb.nodes[anchorNodeId];
+      if (!anchor || anchor.deletedAt) return;
+      const now = Date.now();
+      const targetParentId = anchor.parentId ?? anchor.id;
+      const parent = curDb.nodes[targetParentId];
+      if (!parent || parent.deletedAt) return;
+
+      const created = makeChildNode(
+        parent.parentId === null ? parent.id : parent.rootId,
+        parent.id,
+        '',
+        now,
+      );
+      const nextChildren = [...parent.children];
+      if (anchor.parentId === null) {
+        if (position === 'before') nextChildren.unshift(created.id);
+        else nextChildren.push(created.id);
+      } else {
+        const idx = nextChildren.indexOf(anchorNodeId);
+        if (idx >= 0) {
+          nextChildren.splice(position === 'before' ? idx : idx + 1, 0, created.id);
+        } else {
+          nextChildren.push(created.id);
+        }
+      }
+      const nextDb: InwardDB = {
+        ...curDb,
+        nodes: {
+          ...curDb.nodes,
+          [parent.id]: {
+            ...parent,
+            collapsed: false,
+            children: nextChildren,
+            updatedAt: now,
+          },
+          [created.id]: created,
+        },
+      };
+      set({ vimSubMode: 'insert' });
+      commit(nextDb, { focusBlockId: created.id, cursorOffset: 0, forceEditing: true });
+    },
+
+    vimCutBlock: (nodeId) => {
+      const state = get();
+      const node = state.db.nodes[nodeId];
+      if (!node || node.deletedAt || node.parentId === null || nodeId === state.zoomedBlockId) {
+        return;
+      }
+      set({
+        selectedBlockIds: [nodeId],
+        selectedBlockIdSet: new Set([nodeId]),
+      });
+      state.cutSelectedBlocks();
+      set({
+        isEditingBlock: false,
+        vimSubMode: 'normal',
+      });
+    },
+
+    vimYankBlock: (nodeId) => {
+      const db = get().db;
+      const node = db.nodes[nodeId];
+      if (!node || node.deletedAt) return;
+      const plainText = exportNodesToMarkdown(db, [nodeId]);
+      const payload = serializeNodesToPayload(db, [nodeId]);
+      writeBlocksToClipboard(plainText, payload);
+      get().showToast('已复制节点');
+    },
+
+    vimPasteBlocks: (anchorNodeId, position) => {
+      const cached = getCachedClipboardBlocks();
+      if (!cached || cached.payload.nodes.length === 0) {
+        get().showToast('剪贴板为空（先用 dd 剪切或 yy 复制节点）');
+        return false;
+      }
+      const { db, viewMode, activePageId, zoomedBlockId } = get();
+      lastTypingNodeId = null;
+
+      const anchor = anchorNodeId ? db.nodes[anchorNodeId] : undefined;
+      let res;
+      if (
+        anchor &&
+        !anchor.deletedAt &&
+        anchor.parentId !== null &&
+        anchor.id !== zoomedBlockId
+      ) {
+        const isEmpty =
+          anchor.content === '' &&
+          anchor.children.length === 0 &&
+          anchor.tags.length === 0 &&
+          Object.keys(anchor.properties || {}).length === 0;
+        if (isEmpty) {
+          res = insertNodeSubtrees(db, {
+            replaceIds: [anchor.id],
+            subtrees: cached.payload.nodes,
+            propertyDefs: cached.payload.propertyDefs,
+          });
+        } else {
+          const parent = db.nodes[anchor.parentId];
+          const idx = parent ? parent.children.indexOf(anchor.id) : -1;
+          res = insertNodeSubtrees(db, {
+            parentId: anchor.parentId,
+            insertIndex:
+              idx >= 0 ? (position === 'before' ? idx : idx + 1) : undefined,
+            subtrees: cached.payload.nodes,
+            propertyDefs: cached.payload.propertyDefs,
+          });
+        }
+      } else {
+        const targetParentId =
+          viewMode === 'page'
+            ? zoomedBlockId ?? activePageId
+            : activePageId ?? getJournalNodes(db)[0]?.id ?? null;
+        if (!targetParentId) return false;
+        res = insertNodeSubtrees(db, {
+          parentId: targetParentId,
+          subtrees: cached.payload.nodes,
+          propertyDefs: cached.payload.propertyDefs,
+        });
+      }
+
+      if (res.insertedIds.length === 0) return false;
+      const firstId = res.insertedIds[0];
+      commit(res.db);
+      set({
+        activeBlockId: firstId,
+        activeAncestorIds: computeAncestorIdSet(res.db, firstId),
+        selectedBlockIds: [],
+        selectedBlockIdSet: new Set(),
+        selectionAnchorId: null,
+        selectionFocusId: null,
+        isEditingBlock: false,
+        vimSubMode: 'normal',
+      });
+      get().showToast(
+        res.insertedIds.length === 1
+          ? '已粘贴节点'
+          : `已粘贴 ${res.insertedIds.length} 个节点`,
+      );
+      return true;
+    },
+
+    vimChangeBlock: (nodeId) => {
+      const node = get().db.nodes[nodeId];
+      if (!node || node.deletedAt) return;
+      get().updateBlock(nodeId, '');
+      get().startEditingBlock(nodeId, 0);
+    },
+
+    vimSetAllCollapsed: (collapsed) => {
+      const state = get();
+      const { db, viewMode, activePageId, zoomedBlockId } = state;
+      const rootIds =
+        viewMode === 'journals'
+          ? getJournalNodes(db).map((j) => j.id)
+          : zoomedBlockId
+            ? [zoomedBlockId]
+            : activePageId
+              ? [activePageId]
+              : [];
+      if (rootIds.length === 0) return;
+
+      const now = Date.now();
+      const nextNodes = { ...db.nodes };
+      let changed = false;
+
+      const visit = (id: string, isRootLevel: boolean) => {
+        const n = nextNodes[id];
+        if (!n || n.deletedAt) return;
+        if (!isRootLevel && (n.children.length > 0 || Boolean(n.viewConfig))) {
+          if (n.collapsed !== collapsed) {
+            nextNodes[id] = { ...n, collapsed, updatedAt: now };
+            changed = true;
+          }
+        }
+        for (const cid of n.children) {
+          visit(cid, false);
+        }
+      };
+
+      for (const rid of rootIds) {
+        visit(rid, true);
+      }
+
+      if (changed) {
+        commit({ ...db, nodes: nextNodes });
+      }
+      state.showToast(collapsed ? '已全部折叠' : '已全部展开');
+    },
+
+    setOrgCycleMode: (enabled) => {
+      saveOrgCycleMode(enabled);
+      set({ orgCycleMode: enabled });
+      get().showToast(
+        enabled
+          ? '已开启 Org Cycle 模式（非编辑态 Tab 局部循环 / Shift+Tab 全局循环）'
+          : '已关闭 Org Cycle 模式',
+      );
+    },
+
+    orgCycleBlock: (nodeId) => {
+      const state = get();
+      const res = orgCycleNode(state.db, nodeId);
+      if (res.state === 'noop') return;
+      commit(res.db, { recordHistory: false });
+      const label =
+        res.state === 'folded'
+          ? 'Org Cycle：已折叠'
+          : res.state === 'children'
+            ? 'Org Cycle：仅展开子节点'
+            : 'Org Cycle：已展开整棵子树';
+      state.showToast(label);
+    },
+
+    orgCycleGlobalView: () => {
+      const state = get();
+      const { db, viewMode, activePageId, zoomedBlockId } = state;
+      const rootIds =
+        viewMode === 'journals'
+          ? getJournalNodes(db).map((j) => j.id)
+          : zoomedBlockId
+            ? [zoomedBlockId]
+            : activePageId
+              ? [activePageId]
+              : [];
+      if (rootIds.length === 0) return;
+
+      const res = orgCycleGlobal(db, rootIds);
+      if (res.state === 'noop') return;
+      commit(res.db, { recordHistory: false });
+
+      const activeId = get().activeBlockId;
+      if (activeId) {
+        const visible = get().getCurrentVisibleOrder();
+        const visibleSet = new Set(visible);
+        if (!visibleSet.has(activeId)) {
+          let cur: string | null = res.db.nodes[activeId]?.parentId ?? null;
+          const seen = new Set<string>();
+          while (cur && !seen.has(cur)) {
+            seen.add(cur);
+            if (visibleSet.has(cur)) {
+              get().selectBlock(cur);
+              break;
+            }
+            cur = res.db.nodes[cur]?.parentId ?? null;
+          }
+        }
+      }
+
+      const label =
+        res.state === 'overview'
+          ? 'Org Cycle：总览（仅一级）'
+          : res.state === 'contents'
+            ? 'Org Cycle：目录（展开两层）'
+            : 'Org Cycle：已全部展开';
+      state.showToast(label);
+    },
 
     updateSyncConfig: (next) => {
       saveSyncConfig(next);
@@ -936,7 +1247,10 @@ export const useInwardStore = create<InwardState>((set, get) => {
         activeAncestorIds: computeAncestorIdSet(get().db, nodeId),
         selectedBlockIds: [],
         selectedBlockIdSet: new Set(),
+        selectionAnchorId: null,
+        selectionFocusId: null,
         isEditingBlock: false,
+        vimSubMode: 'normal',
       });
     },
 
@@ -952,7 +1266,10 @@ export const useInwardStore = create<InwardState>((set, get) => {
         activeAncestorIds: computeAncestorIdSet(get().db, nodeId),
         selectedBlockIds: [],
         selectedBlockIdSet: new Set(),
+        selectionAnchorId: null,
+        selectionFocusId: null,
         isEditingBlock: true,
+        vimSubMode: 'insert',
         cursorRequest: {
           blockId: nodeId,
           offset: cursorOffset ?? 99999,
@@ -967,7 +1284,7 @@ export const useInwardStore = create<InwardState>((set, get) => {
         const lifted = liftNodeInlineTags(get().db, prevActiveId);
         if (lifted !== get().db) commit(lifted, { recordHistory: false });
       }
-      set({ isEditingBlock: false });
+      set({ isEditingBlock: false, vimSubMode: 'normal' });
     },
 
     setActiveBlock: (nodeId, cursorOffset) => {
@@ -982,7 +1299,10 @@ export const useInwardStore = create<InwardState>((set, get) => {
           activeAncestorIds: new Set(),
           selectedBlockIds: [],
           selectedBlockIdSet: new Set(),
+          selectionAnchorId: null,
+          selectionFocusId: null,
           isEditingBlock: false,
+          vimSubMode: 'normal',
         });
         return;
       }
@@ -992,7 +1312,10 @@ export const useInwardStore = create<InwardState>((set, get) => {
         activeAncestorIds: computeAncestorIdSet(get().db, nodeId),
         selectedBlockIds: [],
         selectedBlockIdSet: new Set(),
+        selectionAnchorId: null,
+        selectionFocusId: null,
         isEditingBlock: true,
+        vimSubMode: 'insert',
         cursorRequest: {
           blockId: nodeId,
           offset: cursorOffset ?? 99999,
@@ -1190,17 +1513,19 @@ export const useInwardStore = create<InwardState>((set, get) => {
 
       const curSelected = normalizeSelectedBlockIds(db, state.selectedBlockIds);
       let anchor =
-        state.selectionAnchorId ?? curSelected[0] ?? state.activeBlockId ?? null;
+        curSelected.length > 0
+          ? state.selectionAnchorId ?? curSelected[0] ?? state.activeBlockId ?? null
+          : state.activeBlockId ?? null;
       if (!anchor || !visibleOrder.includes(anchor)) {
         anchor = visibleOrder[0];
       }
       const curFocus =
-        state.selectionFocusId ??
-        (curSelected.length > 0
-          ? direction === 'down'
-            ? curSelected[curSelected.length - 1]
-            : curSelected[0]
-          : anchor);
+        curSelected.length > 0
+          ? state.selectionFocusId ??
+            (direction === 'down'
+              ? curSelected[curSelected.length - 1]
+              : curSelected[0])
+          : anchor;
       const focusIdx = visibleOrder.indexOf(curFocus);
       const nextIdx =
         focusIdx < 0
@@ -1256,6 +1581,34 @@ export const useInwardStore = create<InwardState>((set, get) => {
       let nextDb = db;
       for (let i = normalized.length - 1; i >= 0; i--) {
         nextDb = outdentNode(nextDb, normalized[i], zoomedBlockId).db;
+      }
+      if (nextDb !== db) {
+        commit(nextDb);
+      }
+    },
+
+    moveSelectedBlocksUp: () => {
+      const { db, selectedBlockIds } = get();
+      const normalized = normalizeSelectedBlockIds(db, selectedBlockIds);
+      if (normalized.length === 0) return;
+      lastTypingNodeId = null;
+      let nextDb = db;
+      for (const id of normalized) {
+        nextDb = moveNodeUp(nextDb, id).db;
+      }
+      if (nextDb !== db) {
+        commit(nextDb);
+      }
+    },
+
+    moveSelectedBlocksDown: () => {
+      const { db, selectedBlockIds } = get();
+      const normalized = normalizeSelectedBlockIds(db, selectedBlockIds);
+      if (normalized.length === 0) return;
+      lastTypingNodeId = null;
+      let nextDb = db;
+      for (let i = normalized.length - 1; i >= 0; i--) {
+        nextDb = moveNodeDown(nextDb, normalized[i]).db;
       }
       if (nextDb !== db) {
         commit(nextDb);
@@ -1341,6 +1694,7 @@ export const useInwardStore = create<InwardState>((set, get) => {
         activeBlockId: null,
         activeAncestorIds: new Set(),
         isEditingBlock: false,
+        vimSubMode: 'normal',
       });
     },
 
@@ -1854,6 +2208,72 @@ export const useInwardStore = create<InwardState>((set, get) => {
 
       commit(nextDb);
       return targetId;
+    },
+
+    createSiblingAfterWithFields: (afterNodeId, content, init) => {
+      const trimmed = content.trim();
+      if (!trimmed) return null;
+      const curDb = get().db;
+      const anchor = curDb.nodes[afterNodeId];
+      if (!anchor || anchor.deletedAt) return null;
+      if (!anchor.parentId) {
+        return get().createChildUnderParentWithFields(anchor.id, trimmed, init);
+      }
+      const parent = curDb.nodes[anchor.parentId];
+      if (!parent || parent.deletedAt) return null;
+
+      const finalContent = init?.status
+        ? setTaskStatusInContent(trimmed, init.status)
+        : trimmed;
+      const now = Date.now();
+      const created = makeChildNode(anchor.rootId, parent.id, finalContent, now);
+      const insertIdx = parent.children.indexOf(afterNodeId);
+      const nextChildren = [...parent.children];
+      if (insertIdx >= 0) {
+        nextChildren.splice(insertIdx + 1, 0, created.id);
+      } else {
+        nextChildren.push(created.id);
+      }
+
+      let nextDb: InwardDB = {
+        ...curDb,
+        nodes: {
+          ...curDb.nodes,
+          [parent.id]: {
+            ...parent,
+            collapsed: false,
+            children: nextChildren,
+            updatedAt: now,
+          },
+          [created.id]: created,
+        },
+      };
+
+      nextDb = liftNodeInlineTags(nextDb, created.id);
+      if (init?.tags) {
+        for (const t of init.tags) {
+          nextDb = addNodeTag(nextDb, created.id, t);
+        }
+      }
+      if (
+        init?.scheduled !== undefined ||
+        init?.deadline !== undefined ||
+        init?.priority !== undefined
+      ) {
+        nextDb = updateNodeTaskMeta(nextDb, created.id, {
+          scheduled: init.scheduled,
+          deadline: init.deadline,
+          priority: init.priority,
+        });
+      }
+      if (init?.properties) {
+        for (const [pid, val] of Object.entries(init.properties)) {
+          nextDb = setNodeProperty(nextDb, created.id, pid, val);
+        }
+      }
+
+      commit(nextDb);
+      return created.id;
     },
 
     dropBlock: (sourceId, targetId, position) => {

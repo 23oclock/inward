@@ -1,0 +1,137 @@
+/**
+ * Persisted UI display preferences:
+ * 1. Desktop UI zoom (`Ctrl +` / `Ctrl -` / `Ctrl 0`, unconstrained upper bound)
+ *    with viewport coordinate helpers so fixed portals stay pixel-accurate at any zoom level.
+ * 2. Cross-platform editor/body font size adjustable from Settings menu (12px ~ 24px).
+ */
+
+const UI_ZOOM_STORAGE_KEY = 'inward_ui_zoom_v1';
+const FONT_SIZE_STORAGE_KEY = 'inward_font_size_v1';
+const VIM_MODE_STORAGE_KEY = 'inward_vim_mode_v1';
+const ORG_CYCLE_MODE_STORAGE_KEY = 'inward_org_cycle_mode_v1';
+
+export const MIN_UI_ZOOM = 0.5;
+export const DEFAULT_FONT_SIZE = 15;
+export const MIN_FONT_SIZE = 12;
+export const MAX_FONT_SIZE = 24;
+
+let currentUiZoom = 1;
+
+export function loadUiZoom(): number {
+  try {
+    const raw = Number(localStorage.getItem(UI_ZOOM_STORAGE_KEY));
+    if (Number.isFinite(raw) && raw >= MIN_UI_ZOOM && raw <= 10) {
+      return Math.round(raw * 100) / 100;
+    }
+  } catch {
+    // ignore
+  }
+  return 1;
+}
+
+export function getCurrentUiZoom(): number {
+  return currentUiZoom;
+}
+
+export function applyUiZoom(zoom: number): number {
+  const clamped = Math.max(MIN_UI_ZOOM, Math.round(zoom * 10) / 10);
+  currentUiZoom = clamped;
+  (document.documentElement.style as CSSStyleDeclaration & { zoom?: string }).zoom =
+    clamped === 1 ? '' : String(clamped);
+  try {
+    localStorage.setItem(UI_ZOOM_STORAGE_KEY, String(clamped));
+  } catch {
+    // ignore
+  }
+  return clamped;
+}
+
+/**
+ * Convert raw browser clientX/clientY or DOMRect coordinates into CSS coordinates
+ * for `position: fixed` elements rendered inside a zoomed `<html>` root.
+ */
+export function getZoomedViewportSize(): { width: number; height: number } {
+  const z = getCurrentUiZoom() || 1;
+  return {
+    width: window.innerWidth / z,
+    height: window.innerHeight / z,
+  };
+}
+
+export function toZoomedPoint(x: number, y: number): { x: number; y: number } {
+  const z = getCurrentUiZoom() || 1;
+  return { x: x / z, y: y / z };
+}
+
+export function toZoomedRect(rect: {
+  top: number;
+  bottom: number;
+  left: number;
+  right: number;
+}): { top: number; bottom: number; left: number; right: number } {
+  const z = getCurrentUiZoom() || 1;
+  return {
+    top: rect.top / z,
+    bottom: rect.bottom / z,
+    left: rect.left / z,
+    right: rect.right / z,
+  };
+}
+
+export function loadFontSize(): number {
+  try {
+    const raw = Number(localStorage.getItem(FONT_SIZE_STORAGE_KEY));
+    if (Number.isFinite(raw) && raw >= MIN_FONT_SIZE && raw <= MAX_FONT_SIZE) {
+      return Math.round(raw);
+    }
+  } catch {
+    // ignore
+  }
+  return DEFAULT_FONT_SIZE;
+}
+
+export function applyFontSize(px: number): number {
+  const clamped = Math.max(MIN_FONT_SIZE, Math.min(MAX_FONT_SIZE, Math.round(px)));
+  const lineHeight = Math.round(clamped * 1.6);
+  const root = document.documentElement;
+  root.style.setProperty('--inward-font-size', `${clamped}px`);
+  root.style.setProperty('--inward-line-height', `${lineHeight}px`);
+  try {
+    localStorage.setItem(FONT_SIZE_STORAGE_KEY, String(clamped));
+  } catch {
+    // ignore
+  }
+  return clamped;
+}
+
+export function loadVimMode(): boolean {
+  try {
+    return localStorage.getItem(VIM_MODE_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function saveVimMode(enabled: boolean): void {
+  try {
+    localStorage.setItem(VIM_MODE_STORAGE_KEY, enabled ? '1' : '0');
+  } catch {
+    // ignore
+  }
+}
+
+export function loadOrgCycleMode(): boolean {
+  try {
+    return localStorage.getItem(ORG_CYCLE_MODE_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function saveOrgCycleMode(enabled: boolean): void {
+  try {
+    localStorage.setItem(ORG_CYCLE_MODE_STORAGE_KEY, enabled ? '1' : '0');
+  } catch {
+    // ignore
+  }
+}

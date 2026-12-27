@@ -3,12 +3,17 @@ import {
   Cloud,
   Download,
   ImageOff,
+  Keyboard,
+  ListTree,
+  Minus,
   MoreHorizontal,
   MoveHorizontal,
+  Plus,
   Redo2,
   RotateCcw,
   Table2,
   Trash2,
+  Type,
   Undo2,
 } from 'lucide-react';
 import { getTrashItems, isJournalNode } from '@inward/core';
@@ -16,6 +21,13 @@ import { useInwardStore } from '../store/useInwardStore';
 import { confirmAndDeletePage, isPageDeletable } from '../utils/confirmDeletePage';
 import { formatAssetBytes } from '../utils/assetStore';
 import { cleanupUnusedAssets, findUnusedLocalAssets } from '../utils/syncClient';
+import {
+  DEFAULT_FONT_SIZE,
+  MAX_FONT_SIZE,
+  MIN_FONT_SIZE,
+  applyFontSize,
+  loadFontSize,
+} from '../utils/uiPrefs';
 
 interface SettingsMenuProps {
   isMobile: boolean;
@@ -26,6 +38,7 @@ interface SettingsMenuProps {
  */
 export const SettingsMenu: React.FC<SettingsMenuProps> = ({ isMobile }) => {
   const [open, setOpen] = useState(false);
+  const [fontSize, setFontSize] = useState<number>(() => loadFontSize());
   const rootRef = useRef<HTMLDivElement | null>(null);
 
   const db = useInwardStore((s) => s.db);
@@ -45,6 +58,10 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({ isMobile }) => {
   const removeBlock = useInwardStore((s) => s.removeBlock);
   const toggleFullWidthNode = useInwardStore((s) => s.toggleFullWidthNode);
   const toggleViewModeForNode = useInwardStore((s) => s.toggleViewModeForNode);
+  const vimMode = useInwardStore((s) => s.vimMode);
+  const setVimMode = useInwardStore((s) => s.setVimMode);
+  const orgCycleMode = useInwardStore((s) => s.orgCycleMode);
+  const setOrgCycleMode = useInwardStore((s) => s.setOrgCycleMode);
   const resetDemoData = useInwardStore((s) => s.resetDemoData);
 
   const trashCount = useMemo(() => (open ? getTrashItems(db).totalCount : 0), [db, open]);
@@ -171,6 +188,88 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({ isMobile }) => {
             <ImageOff size={15} className="text-stone-400" />
             <span>清理未使用图片</span>
           </button>
+
+          <div className="my-1 h-px bg-stone-100" />
+
+          {/* Cross-platform body font size control */}
+          <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-[13px] text-stone-700">
+            <div className="flex items-center gap-2.5">
+              <Type size={15} className="text-stone-400" />
+              <span>字体大小</span>
+            </div>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                title="减小字号"
+                disabled={fontSize <= MIN_FONT_SIZE}
+                onClick={() => setFontSize(applyFontSize(fontSize - 1))}
+                className="flex h-6 w-6 items-center justify-center rounded border border-stone-200 text-stone-600 transition-colors hover:bg-stone-100 disabled:opacity-35"
+              >
+                <Minus size={12} />
+              </button>
+              <button
+                type="button"
+                title="点击还原默认字号 (15px)"
+                onClick={() => setFontSize(applyFontSize(DEFAULT_FONT_SIZE))}
+                className="min-w-[36px] rounded px-1 py-0.5 text-center text-[12px] tabular-nums text-stone-600 hover:bg-stone-100"
+              >
+                {fontSize}
+              </button>
+              <button
+                type="button"
+                title="增大字号"
+                disabled={fontSize >= MAX_FONT_SIZE}
+                onClick={() => setFontSize(applyFontSize(fontSize + 1))}
+                className="flex h-6 w-6 items-center justify-center rounded border border-stone-200 text-stone-600 transition-colors hover:bg-stone-100 disabled:opacity-35"
+              >
+                <Plus size={12} />
+              </button>
+            </div>
+          </div>
+
+          {!isMobile && (
+            <button
+              type="button"
+              onClick={() => setVimMode(!vimMode)}
+              className={itemClass}
+            >
+              <Keyboard size={15} className="text-stone-400" />
+              <span className="flex-1">Vim 模式</span>
+              <span
+                className={`inline-flex h-4 w-7 items-center rounded-full p-0.5 transition-colors ${
+                  vimMode ? 'bg-stone-800' : 'bg-stone-200'
+                }`}
+              >
+                <span
+                  className={`h-3 w-3 rounded-full bg-white shadow-xs transition-transform ${
+                    vimMode ? 'translate-x-3' : 'translate-x-0'
+                  }`}
+                />
+              </span>
+            </button>
+          )}
+
+          {!isMobile && (
+            <button
+              type="button"
+              onClick={() => setOrgCycleMode(!orgCycleMode)}
+              className={itemClass}
+            >
+              <ListTree size={15} className="text-stone-400" />
+              <span className="flex-1">Org Cycle 模式</span>
+              <span
+                className={`inline-flex h-4 w-7 items-center rounded-full p-0.5 transition-colors ${
+                  orgCycleMode ? 'bg-stone-800' : 'bg-stone-200'
+                }`}
+              >
+                <span
+                  className={`h-3 w-3 rounded-full bg-white shadow-xs transition-transform ${
+                    orgCycleMode ? 'translate-x-3' : 'translate-x-0'
+                  }`}
+                />
+              </span>
+            </button>
+          )}
 
           {canToggleViewTable && activeCanvasNode && (
             <button

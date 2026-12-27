@@ -927,6 +927,152 @@ export function toggleCollapse(db: InwardDB, nodeId: string): InwardDB {
   };
 }
 
+export type OrgCycleNodeState = 'folded' | 'children' | 'subtree' | 'noop';
+export type OrgCycleGlobalState = 'overview' | 'contents' | 'all' | 'noop';
+
+function isCollapsibleNode(db: InwardDB, node: InwardNode | undefined): boolean {
+  if (!node || node.deletedAt) return false;
+  if (node.viewConfig) return true;
+  return node.children.some((cid) => Boolean(db.nodes[cid] && !db.nodes[cid].deletedAt));
+}
+
+/**
+ * Emacs org-cycle local 3-state visibility cycle for a single node:
+ * FOLDED -> CHILDREN -> SUBTREE -> FOLDED.
+ * Collapsible leaves without collapsible children alternate cleanly between FOLDED and SUBTREE.
+ */
+export function orgCycleNode(
+  db: InwardDB,
+  nodeId: string,
+): { db: InwardDB; state: OrgCycleNodeState } {
+  const node = db.nodes[nodeId];
+  if (!node || !isCollapsibleNode(db, node)) {
+    return { db, state: 'noop' };
+  }
+
+  const directChildren = node.children
+    .map((cid) => db.nodes[cid])
+    .filter((c): c is InwardNode => Boolean(c && !c.deletedAt));
+  const collapsibleDirectChildren = directChildren.filter((c) => isCollapsibleNode(db, c));
+
+  const descendants: InwardNode[] = [];
+  let hasCollapsedDescendant = false;
+  const seen = new Set<string>([nodeId]);
+  const walkDescendants = (ids: string[]) => {
+    for (const cid of ids) {
+      if (seen.has(cid)) continue;
+      seen.add(cid);
+      const child = db.nodes[cid];
+      if (!child || child.deletedAt) continue;
+      descendants.push(child);
+      if (isCollapsibleNode(db, child) && child.collapsed) {
+        hasCollapsedDescendant = true;
+      }
+      if (child.children.length > 0) {
+        walkDescendants(child.children);
+      }
+    }
+  };
+  walkDescendants(node.children);
+
+  const nextNodes: Record<string, InwardNode> = { ...db.nodes };
+
+  if (node.collapsed) {
+    nextNodes[nodeId] = { ...node, collapsed: false };
+    if (collapsibleDirectChildren.length > 0) {
+      for (const child of collapsibleDirectChildren) {
+        nextNodes[child.id] = { ...child, collapsed: true };
+      }
+      return { db: { ...db, nodes: nextNodes }, state: 'children' };
+    }
+    return { db: { ...db, nodes: nextNodes }, state: 'subtree' };
+  }
+
+  if (hasCollapsedDescendant) {
+    nextNodes[nodeId] = { ...node, collapsed: false };
+    for (const desc of descendants) {
+      if (desc.collapsed) {
+        nextNodes[desc.id] = { ...desc, collapsed: false };
+      }
+    }
+    return { db: { ...db, nodes: nextNodes }, state: 'subtree' };
+  }
+
+  nextNodes[nodeId] = { ...node, collapsed: true };
+  return { db: { ...db, nodes: nextNodes }, state: 'folded' };
+}
+
+/**
+ * Emacs org-shifttab global 3-state visibility cycle across the given view roots:
+ * OVERVIEW (level-1 folded) -> CONTENTS (level-1 expanded, deeper folded) -> SHOW ALL -> OVERVIEW.
+ */
+export function orgCycleGlobal(
+  db: InwardDB,
+  rootIds: string[],
+): { db: InwardDB; state: OrgCycleGlobalState } {
+  const depth1Collapsible: InwardNode[] = [];
+  const deeperCollapsible: InwardNode[] = [];
+  const seen = new Set<string>();
+
+  const walk = (id: string, depth: number) => {
+    if (seen.has(id)) return;
+    seen.add(id);
+    const n = db.nodes[id];
+    if (!n || n.deletedAt) return;
+    if (depth >= 1 && isCollapsibleNode(db, n)) {
+      if (depth === 1) depth1Collapsible.push(n);
+      else deeperCollapsible.push(n);
+    }
+    for (const cid of n.children) {
+      walk(cid, depth + 1);
+    }
+  };
+
+  for (const rid of rootIds) {
+    walk(rid, 0);
+  }
+
+  const allCollapsible = [...depth1Collapsible, ...deeperCollapsible];
+  if (allCollapsible.length === 0) {
+    return { db, state: 'noop' };
+  }
+
+  const allDepth1Folded =
+    depth1Collapsible.length > 0 && depth1Collapsible.every((n) => n.collapsed);
+  const anyCollapsed = allCollapsible.some((n) => n.collapsed);
+
+  const nextNodes: Record<string, InwardNode> = { ...db.nodes };
+
+  if (allDepth1Folded) {
+    if (deeperCollapsible.length > 0) {
+      for (const n of depth1Collapsible) {
+        if (n.collapsed) nextNodes[n.id] = { ...n, collapsed: false };
+      }
+      for (const n of deeperCollapsible) {
+        if (!n.collapsed) nextNodes[n.id] = { ...n, collapsed: true };
+      }
+      return { db: { ...db, nodes: nextNodes }, state: 'contents' };
+    }
+    for (const n of allCollapsible) {
+      if (n.collapsed) nextNodes[n.id] = { ...n, collapsed: false };
+    }
+    return { db: { ...db, nodes: nextNodes }, state: 'all' };
+  }
+
+  if (anyCollapsed) {
+    for (const n of allCollapsible) {
+      if (n.collapsed) nextNodes[n.id] = { ...n, collapsed: false };
+    }
+    return { db: { ...db, nodes: nextNodes }, state: 'all' };
+  }
+
+  const targets = depth1Collapsible.length > 0 ? depth1Collapsible : allCollapsible;
+  for (const n of targets) {
+    if (!n.collapsed) nextNodes[n.id] = { ...n, collapsed: true };
+  }
+  return { db: { ...db, nodes: nextNodes }, state: 'overview' };
+}
+
 function cascadeTerminalStatusToActiveSubtasks(
   nodes: Record<string, InwardNode>,
   parentId: string,

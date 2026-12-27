@@ -11,6 +11,7 @@ import {
   normalizeTitle,
 } from '@inward/core';
 import { useInwardStore } from '../store/useInwardStore';
+import { getZoomedViewportSize, toZoomedRect } from '../utils/uiPrefs';
 
 export const SELECT_PILL_CLASSES: Record<PropertyColor, string> = {
   stone: 'bg-stone-100 text-stone-600',
@@ -65,15 +66,17 @@ export const PropertyCell: React.FC<PropertyCellProps> = ({
       return;
     }
     const updatePos = () => {
-      const rect = wrapRef.current?.getBoundingClientRect();
-      if (!rect) return;
+      const rawRect = wrapRef.current?.getBoundingClientRect();
+      if (!rawRect) return;
+      const rect = toZoomedRect(rawRect);
+      const vp = getZoomedViewportSize();
       const estimatedHeight = 230;
-      const spaceBelow = window.innerHeight - rect.bottom;
+      const spaceBelow = vp.height - rect.bottom;
       const top =
         spaceBelow < estimatedHeight && rect.top > estimatedHeight
           ? Math.max(8, rect.top - estimatedHeight)
           : rect.bottom + 4;
-      const left = Math.min(Math.max(8, rect.left), window.innerWidth - 220);
+      const left = Math.min(Math.max(8, rect.left), vp.width - 220);
       setMenuPos({ top, left });
     };
     updatePos();

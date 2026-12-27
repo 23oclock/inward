@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal, flushSync } from 'react-dom';
 import {
+  ArrowDown,
   ArrowUp,
   Calendar,
   Check,
@@ -10,6 +11,9 @@ import {
   CornerDownRight,
   Hash,
   ImagePlus,
+  IndentDecrease,
+  IndentIncrease,
+  ListChecks,
   Maximize2,
   Pencil,
   Sigma,
@@ -33,6 +37,7 @@ import { useInwardStore } from '../store/useInwardStore';
 import {
   getAssetObjectUrl,
   getCachedAssetObjectUrl,
+  isLikelyImageFile,
   saveImageAsset,
 } from '../utils/assetStore';
 import { TaskMetaPopover } from './TaskMetaPopover';
@@ -58,8 +63,21 @@ export const MobileChatComposer: React.FC = () => {
   const toggleCollapseBlock = useInwardStore((s) => s.toggleCollapseBlock);
   const zoomToBlock = useInwardStore((s) => s.zoomToBlock);
   const undo = useInwardStore((s) => s.undo);
+  const moveUp = useInwardStore((s) => s.moveUp);
+  const moveDown = useInwardStore((s) => s.moveDown);
+  const selectedBlockIds = useInwardStore((s) => s.selectedBlockIds);
+  const setSelectedBlocks = useInwardStore((s) => s.setSelectedBlocks);
+  const clearBlockSelection = useInwardStore((s) => s.clearBlockSelection);
+  const moveSelectedBlocksUp = useInwardStore((s) => s.moveSelectedBlocksUp);
+  const moveSelectedBlocksDown = useInwardStore((s) => s.moveSelectedBlocksDown);
+  const indentSelectedBlocks = useInwardStore((s) => s.indentSelectedBlocks);
+  const outdentSelectedBlocks = useInwardStore((s) => s.outdentSelectedBlocks);
+  const deleteSelectedBlocks = useInwardStore((s) => s.deleteSelectedBlocks);
   const createChildUnderParentWithFields = useInwardStore(
     (s) => s.createChildUnderParentWithFields,
+  );
+  const createSiblingAfterWithFields = useInwardStore(
+    (s) => s.createSiblingAfterWithFields,
   );
   const createChildInTodayWithFields = useInwardStore(
     (s) => s.createChildInTodayWithFields,
@@ -144,8 +162,13 @@ export const MobileChatComposer: React.FC = () => {
     mode.kind === 'edit' ? db.nodes[mode.nodeId] ?? null : null;
   const replyParentNode =
     mode.kind === 'reply' ? db.nodes[mode.parentId] ?? null : null;
+  const insertAfterNode =
+    mode.kind === 'insertAfter' ? db.nodes[mode.afterNodeId] ?? null : null;
 
-  const isCardOpen = (mode.kind === 'edit' && Boolean(editingNode)) || composeOpen;
+  const isCardOpen =
+    (mode.kind === 'edit' && Boolean(editingNode)) ||
+    (mode.kind === 'insertAfter' && Boolean(insertAfterNode)) ||
+    composeOpen;
 
   // Populate editor card when entering Edit mode; close stale compose state on page switch
   useEffect(() => {
@@ -170,6 +193,18 @@ export const MobileChatComposer: React.FC = () => {
           el.selectionStart = el.value.length;
           el.selectionEnd = el.value.length;
         }
+      });
+    } else if (mode.kind === 'insertAfter') {
+      const n = useInwardStore.getState().db.nodes[mode.afterNodeId];
+      if (!n || n.deletedAt) {
+        setMobileComposerMode({ kind: 'create' });
+        return;
+      }
+      setDraft('');
+      setAsTask(false);
+      setPendingTags([]);
+      requestAnimationFrame(() => {
+        editorRef.current?.focus({ preventScroll: true });
       });
     } else if (mode.kind === 'reply') {
       const n = useInwardStore.getState().db.nodes[mode.parentId];
@@ -240,6 +275,12 @@ export const MobileChatComposer: React.FC = () => {
 
   const contextLabel = useMemo(() => {
     if (mode.kind === 'edit') return '编辑节点';
+    if (mode.kind === 'insertAfter' && insertAfterNode) {
+      const clean = insertAfterNode.content
+        .trim()
+        .replace(/^(?:TODO|DOING|WAITING|SOMEDAY|DONE|CANCELED)\s+/, '');
+      return `在「${clean.slice(0, 14) || '当前节点'}」下方插入`;
+    }
     if (mode.kind === 'reply' && replyParentNode) {
       const clean = replyParentNode.content
         .trim()
@@ -288,6 +329,8 @@ export const MobileChatComposer: React.FC = () => {
     setCustomTagInput('');
     if (mode.kind === 'edit' && editingNode) {
       setMobileComposerMode({ kind: 'reply', parentId: editingNode.id });
+    } else if (mode.kind === 'insertAfter' && insertAfterNode) {
+      setMobileComposerMode({ kind: 'reply', parentId: insertAfterNode.id });
     } else {
       setComposeOpen(false);
     }
@@ -362,7 +405,28 @@ export const MobileChatComposer: React.FC = () => {
     const trimmed = draft.trim();
     if (!trimmed) return;
 
-    // 2. Reply mode: attach as child under replyParentNode
+    // 2. Insert-after mode: insert a sibling right below anchor node (between two nodes)
+    if (mode.kind === 'insertAfter' && insertAfterNode) {
+      const createdId = createSiblingAfterWithFields(insertAfterNode.id, trimmed, {
+        tags: pendingTags.length > 0 ? pendingTags : undefined,
+        status: asTask ? 'TODO' : undefined,
+      });
+      setDraft('');
+      setAsTask(false);
+      setPendingTags([]);
+      setTagTrayOpen(false);
+      setCustomTagInput('');
+      setMetaOpen(false);
+      setComposeOpen(false);
+      if (createdId) {
+        setMobileComposerMode({ kind: 'reply', parentId: createdId });
+      } else {
+        setMobileComposerMode({ kind: 'create' });
+      }
+      return;
+    }
+
+    // 3. Reply mode: attach as child under replyParentNode
     if (mode.kind === 'reply' && replyParentNode) {
       createChildUnderParentWithFields(replyParentNode.id, trimmed, {
         tags: pendingTags.length > 0 ? pendingTags : undefined,
@@ -457,23 +521,33 @@ export const MobileChatComposer: React.FC = () => {
   }, [draftAssetIds, thumbUrls]);
 
   const handleMobilePickImages = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files ?? []).filter((f) =>
-      f.type.startsWith('image/'),
-    );
-    e.target.value = '';
-    if (files.length === 0) return;
+    const inputEl = e.currentTarget;
+    const rawFiles = Array.from(inputEl.files ?? []);
+    const files = rawFiles.filter(isLikelyImageFile);
+    if (files.length === 0) {
+      inputEl.value = '';
+      if (rawFiles.length > 0) {
+        showToast('所选文件不是支持的图片格式');
+      }
+      return;
+    }
 
     const markdowns: string[] = [];
     const newThumbs: Record<string, string> = {};
-    for (const file of files) {
-      try {
-        const saved = await saveImageAsset(file, file.name);
-        markdowns.push(saved.markdown);
-        const url = getCachedAssetObjectUrl(saved.assetId);
-        if (url) newThumbs[saved.assetId] = url;
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : '图片保存失败');
+    try {
+      for (const file of files) {
+        try {
+          const saved = await saveImageAsset(file, file.name);
+          markdowns.push(saved.markdown);
+          const url = getCachedAssetObjectUrl(saved.assetId);
+          if (url) newThumbs[saved.assetId] = url;
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : '图片保存失败');
+        }
       }
+    } finally {
+      // Clear input ONLY after all File blobs have been fully read (prevents Android WebView URI invalidation)
+      inputEl.value = '';
     }
     if (Object.keys(newThumbs).length > 0) {
       setThumbUrls((prev) => ({ ...prev, ...newThumbs }));
@@ -608,7 +682,7 @@ export const MobileChatComposer: React.FC = () => {
               }
             }}
             placeholder=""
-            className="min-h-0 w-full flex-1 resize-none bg-transparent px-4 py-3 text-[15px] leading-relaxed text-stone-800 outline-none"
+            className="min-h-0 w-full flex-1 resize-none bg-transparent px-4 py-3 text-[length:var(--inward-font-size,15px)] leading-relaxed text-stone-800 outline-none"
           />
 
           {/* Compact horizontal image thumbnails strip when draft contains images */}
@@ -852,13 +926,75 @@ export const MobileChatComposer: React.FC = () => {
         </div>
       )}
 
-      {/* Unified seamless bottom dock: integrates selected-node actions + composer bar into one warm-paper card */}
+      {/* Unified seamless bottom dock: multi-select bar OR selected-node integrated card OR resting bar */}
       <div className="pointer-events-auto px-3 pb-2.5 pt-1">
-        {mode.kind === 'reply' && replyParentNode ? (
+        {selectedBlockIds.length > 0 ? (
+          <div className="flex items-center justify-between gap-2 rounded-2xl border border-amber-300/70 bg-[#f8f6f2]/95 px-3 py-2 text-xs shadow-[0_2px_12px_rgba(28,25,23,0.08)] backdrop-blur-sm">
+            <span className="shrink-0 font-medium text-amber-900">
+              已选 {selectedBlockIds.length} 项
+            </span>
+            <div className="flex items-center gap-0.5">
+              <button
+                type="button"
+                title="上移"
+                aria-label="上移"
+                onClick={moveSelectedBlocksUp}
+                className="rounded-md p-1.5 text-stone-600 active:bg-stone-200/70"
+              >
+                <ArrowUp size={15} />
+              </button>
+              <button
+                type="button"
+                title="下移"
+                aria-label="下移"
+                onClick={moveSelectedBlocksDown}
+                className="rounded-md p-1.5 text-stone-600 active:bg-stone-200/70"
+              >
+                <ArrowDown size={15} />
+              </button>
+              <button
+                type="button"
+                title="反缩进"
+                aria-label="反缩进"
+                onClick={outdentSelectedBlocks}
+                className="rounded-md p-1.5 text-stone-600 active:bg-stone-200/70"
+              >
+                <IndentDecrease size={15} />
+              </button>
+              <button
+                type="button"
+                title="缩进"
+                aria-label="缩进"
+                onClick={indentSelectedBlocks}
+                className="rounded-md p-1.5 text-stone-600 active:bg-stone-200/70"
+              >
+                <IndentIncrease size={15} />
+              </button>
+              <button
+                type="button"
+                title="删除所选"
+                aria-label="删除所选"
+                onClick={() => deleteSelectedBlocks()}
+                className="rounded-md p-1.5 text-rose-500 active:bg-rose-50"
+              >
+                <Trash2 size={15} />
+              </button>
+              <button
+                type="button"
+                title="退出多选"
+                aria-label="退出多选"
+                onClick={clearBlockSelection}
+                className="rounded-md p-1.5 text-stone-400 active:bg-stone-200/70"
+              >
+                <X size={15} />
+              </button>
+            </div>
+          </div>
+        ) : mode.kind === 'reply' && replyParentNode ? (
           <div className="overflow-hidden rounded-2xl border border-stone-200/65 bg-[#f8f6f2]/95 shadow-[0_2px_10px_rgba(28,25,23,0.04)] backdrop-blur-sm">
             {/* Integrated selected-node action header */}
-            <div className="flex items-center justify-between gap-1.5 px-3 py-1.5 text-xs">
-              <div className="flex min-w-0 items-center gap-1.5 text-stone-500">
+            <div className="flex items-center justify-between gap-1 px-2.5 py-1.5 text-xs">
+              <div className="flex min-w-0 items-center gap-1 text-stone-500">
                 <CornerDownRight size={12} className="shrink-0 text-amber-700/80" />
                 <span className="truncate text-[12px]">
                   {replyParentNode.content
@@ -867,20 +1003,51 @@ export const MobileChatComposer: React.FC = () => {
                 </span>
               </div>
               <div className="flex shrink-0 items-center gap-0.5">
+                <button
+                  type="button"
+                  title="上移节点"
+                  aria-label="上移节点"
+                  onClick={() => moveUp(replyParentNode.id)}
+                  className="rounded-md p-1 text-stone-500 active:bg-stone-200/70"
+                >
+                  <ArrowUp size={13.5} />
+                </button>
+                <button
+                  type="button"
+                  title="下移节点"
+                  aria-label="下移节点"
+                  onClick={() => moveDown(replyParentNode.id)}
+                  className="rounded-md p-1 text-stone-500 active:bg-stone-200/70"
+                >
+                  <ArrowDown size={13.5} />
+                </button>
+                <button
+                  type="button"
+                  title="多选模式"
+                  aria-label="多选模式"
+                  onClick={() => {
+                    const targetId = replyParentNode.id;
+                    setMobileComposerMode({ kind: 'create' });
+                    setSelectedBlocks([targetId]);
+                  }}
+                  className="rounded-md p-1 text-stone-500 active:bg-stone-200/70"
+                >
+                  <ListChecks size={13.5} />
+                </button>
                 {(replyParentNode.children.length > 0 || Boolean(replyParentNode.viewConfig)) && (
                   <button
                     type="button"
                     title={replyParentNode.collapsed ? '展开子节点' : '折叠子节点'}
                     aria-label={replyParentNode.collapsed ? '展开子节点' : '折叠子节点'}
                     onClick={() => toggleCollapseBlock(replyParentNode.id)}
-                    className={`rounded-md p-1.5 active:bg-stone-200/70 ${
+                    className={`rounded-md p-1 active:bg-stone-200/70 ${
                       replyParentNode.collapsed ? 'text-amber-700' : 'text-stone-500'
                     }`}
                   >
                     {replyParentNode.collapsed ? (
-                      <ChevronRight size={14} />
+                      <ChevronRight size={13.5} />
                     ) : (
-                      <ChevronDown size={14} />
+                      <ChevronDown size={13.5} />
                     )}
                   </button>
                 )}
@@ -899,7 +1066,7 @@ export const MobileChatComposer: React.FC = () => {
                       el.selectionEnd = el.value.length;
                     }
                   }}
-                  className="rounded-md p-1.5 text-amber-800 active:bg-amber-100/80"
+                  className="rounded-md p-1 text-amber-800 active:bg-amber-100/80"
                 >
                   <Pencil size={13.5} />
                 </button>
@@ -909,7 +1076,7 @@ export const MobileChatComposer: React.FC = () => {
                   aria-label="状态与排期"
                   data-task-meta-trigger="true"
                   onClick={() => setMetaOpen((v) => !v)}
-                  className={`rounded-md p-1.5 active:bg-stone-200/70 ${
+                  className={`rounded-md p-1 active:bg-stone-200/70 ${
                     metaOpen ? 'bg-amber-100/80 text-amber-800' : 'text-stone-500'
                   }`}
                 >
@@ -924,7 +1091,7 @@ export const MobileChatComposer: React.FC = () => {
                     cancelReplyMode();
                     zoomToBlock(targetId);
                   }}
-                  className="rounded-md p-1.5 text-stone-500 active:bg-stone-200/70"
+                  className="rounded-md p-1 text-stone-500 active:bg-stone-200/70"
                 >
                   <Maximize2 size={13.5} />
                 </button>
@@ -937,7 +1104,7 @@ export const MobileChatComposer: React.FC = () => {
                     cancelReplyMode();
                     removeBlock(targetId);
                   }}
-                  className="rounded-md p-1.5 text-rose-500/90 active:bg-rose-50"
+                  className="rounded-md p-1 text-rose-500/90 active:bg-rose-50"
                 >
                   <Trash2 size={13.5} />
                 </button>
@@ -945,7 +1112,7 @@ export const MobileChatComposer: React.FC = () => {
                   type="button"
                   aria-label="取消选中"
                   onClick={cancelReplyMode}
-                  className="rounded-md p-1.5 text-stone-400 active:bg-stone-200/70"
+                  className="rounded-md p-1 text-stone-400 active:bg-stone-200/70"
                 >
                   <X size={14} />
                 </button>
@@ -954,15 +1121,33 @@ export const MobileChatComposer: React.FC = () => {
 
             <div className="mx-3 h-px bg-stone-200/55" />
 
-            {/* Seamlessly integrated reply trigger */}
-            <button
-              type="button"
-              aria-label="添加子节点"
-              onClick={openComposeCard}
-              className="flex h-9 w-full items-center px-3.5 text-left text-[13px] text-stone-400 transition-colors active:bg-stone-200/40"
-            >
-              <span className="truncate">添加子节点...</span>
-            </button>
+            {/* Seamlessly integrated triggers: insert sibling below OR add child */}
+            <div className="flex h-9 items-center">
+              <button
+                type="button"
+                aria-label="在下方插入笔记"
+                onClick={() => {
+                  const targetId = replyParentNode.id;
+                  flushSync(() => {
+                    setMobileComposerMode({ kind: 'insertAfter', afterNodeId: targetId });
+                  });
+                  editorRef.current?.focus({ preventScroll: true });
+                }}
+                className="flex h-full min-w-0 flex-1 items-center px-3.5 text-left text-[13px] text-stone-400 transition-colors active:bg-stone-200/40"
+              >
+                <span className="truncate">在下方插入笔记...</span>
+              </button>
+              <span className="h-4 w-px bg-stone-200/70" aria-hidden="true" />
+              <button
+                type="button"
+                aria-label="添加子节点"
+                onClick={openComposeCard}
+                className="flex h-full shrink-0 items-center gap-1 px-3 text-[12px] text-stone-500 transition-colors active:bg-stone-200/40"
+              >
+                <CornerDownRight size={12} className="text-stone-400" />
+                <span>子节点</span>
+              </button>
+            </div>
           </div>
         ) : (
           <button

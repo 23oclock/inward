@@ -51,6 +51,8 @@ import {
   moveNodeToTarget,
   nodeToDatabaseView,
   normalizeInwardDB,
+  orgCycleGlobal,
+  orgCycleNode,
   outdentNode,
   parseHeadingPrefix,
   parseLocalAssetId,
@@ -1214,4 +1216,94 @@ test('markdown image tokenization and local asset reference extraction', () => {
   const delChild = createChildNode(db, rootRes.node.id, '![图2](assets/drop2.png)');
   db = deleteNode(delChild.db, delChild.focusNodeId!).db;
   assert.deepEqual(collectReferencedAssetIds(db), ['keep1.png']);
+});
+
+test('Emacs org-cycle local and global 3-state visibility cycling', () => {
+  // 3-level tree: root -> A -> A1 -> A1a, plus leaf B
+  let { db, node: root } = ensureRootNode(createEmptyDB(), 'Org Cycle');
+  const aId = root.children[0];
+  db = updateNodeContent(db, aId, 'A');
+  const a1Res = createChildNode(db, aId, 'A1');
+  db = a1Res.db;
+  const a1Id = a1Res.focusNodeId!;
+  const a1aRes = createChildNode(db, a1Id, 'A1a');
+  db = a1aRes.db;
+  const bRes = createChildNode(db, root.id, 'B');
+  db = bRes.db;
+  const bId = bRes.focusNodeId!;
+
+  // Leaf node is a no-op
+  assert.equal(orgCycleNode(db, bId).state, 'noop');
+
+  // Local cycle on A (starting expanded): folded -> children -> subtree -> folded
+  let res = orgCycleNode(db, aId);
+  db = res.db;
+  assert.equal(res.state, 'folded');
+  assert.equal(db.nodes[aId].collapsed, true);
+
+  res = orgCycleNode(db, aId);
+  db = res.db;
+  assert.equal(res.state, 'children');
+  assert.equal(db.nodes[aId].collapsed, false);
+  assert.equal(db.nodes[a1Id].collapsed, true);
+
+  res = orgCycleNode(db, aId);
+  db = res.db;
+  assert.equal(res.state, 'subtree');
+  assert.equal(db.nodes[aId].collapsed, false);
+  assert.equal(db.nodes[a1Id].collapsed, false);
+
+  res = orgCycleNode(db, aId);
+  db = res.db;
+  assert.equal(res.state, 'folded');
+  assert.equal(db.nodes[aId].collapsed, true);
+
+  // Local cycle on A1 (only leaf child A1a): alternates folded <-> subtree
+  db = orgCycleNode(db, aId).db; // children (A1 is folded)
+  let a1Cycle = orgCycleNode(db, a1Id);
+  db = a1Cycle.db;
+  assert.equal(a1Cycle.state, 'subtree');
+  assert.equal(db.nodes[a1Id].collapsed, false);
+  a1Cycle = orgCycleNode(db, a1Id);
+  db = a1Cycle.db;
+  assert.equal(a1Cycle.state, 'folded');
+  assert.equal(db.nodes[a1Id].collapsed, true);
+
+  // Global cycle on 3-level tree: reset to all expanded first
+  db = orgCycleGlobal(db, [root.id]).db;
+  assert.equal(db.nodes[aId].collapsed, false);
+  assert.equal(db.nodes[a1Id].collapsed, false);
+
+  let gRes = orgCycleGlobal(db, [root.id]);
+  db = gRes.db;
+  assert.equal(gRes.state, 'overview');
+  assert.equal(db.nodes[aId].collapsed, true);
+
+  gRes = orgCycleGlobal(db, [root.id]);
+  db = gRes.db;
+  assert.equal(gRes.state, 'contents');
+  assert.equal(db.nodes[aId].collapsed, false);
+  assert.equal(db.nodes[a1Id].collapsed, true);
+
+  gRes = orgCycleGlobal(db, [root.id]);
+  db = gRes.db;
+  assert.equal(gRes.state, 'all');
+  assert.equal(db.nodes[aId].collapsed, false);
+  assert.equal(db.nodes[a1Id].collapsed, false);
+
+  // 2-level tree skips 'contents' and alternates overview <-> all
+  let { db: db2, node: r2 } = ensureRootNode(createEmptyDB(), 'Two Level');
+  const xId = r2.children[0];
+  db2 = updateNodeContent(db2, xId, 'X');
+  db2 = createChildNode(db2, xId, 'X1').db;
+
+  let g2 = orgCycleGlobal(db2, [r2.id]);
+  db2 = g2.db;
+  assert.equal(g2.state, 'overview');
+  assert.equal(db2.nodes[xId].collapsed, true);
+
+  g2 = orgCycleGlobal(db2, [r2.id]);
+  db2 = g2.db;
+  assert.equal(g2.state, 'all');
+  assert.equal(db2.nodes[xId].collapsed, false);
 });

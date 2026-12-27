@@ -1,6 +1,11 @@
 @import "tailwindcss";
 
 @layer base {
+  :root {
+    --inward-font-size: 15px;
+    --inward-line-height: 24px;
+  }
+
   html,
   body,
   #root {
