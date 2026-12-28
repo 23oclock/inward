@@ -1,8 +1,10 @@
 import { isTauriRuntime } from './nativeStorage';
 
 export const GITHUB_REPO = '23oclock/inward';
-export const FALLBACK_APP_VERSION = '0.2.6';
+export const FALLBACK_APP_VERSION = '0.2.7';
 const MIRROR_PREFIX_STORAGE_KEY = 'inward_update_mirror_v1';
+const LAN_UPDATE_URL_STORAGE_KEY = 'inward_lan_update_url_v1';
+export const DEFAULT_LAN_UPDATE_URL = 'http://192.168.1.9:5173';
 
 export interface AndroidUpdateEvent {
   type: 'progress' | 'installing' | 'need_permission' | 'error';
@@ -115,6 +117,45 @@ export function buildDownloadUrl(rawUrl: string, mirrorPrefix: string): string {
   if (!prefix) return rawUrl;
   const normalized = prefix.endsWith('/') ? prefix : `${prefix}/`;
   return `${normalized}${rawUrl}`;
+}
+
+export function loadLanUpdateUrl(): string {
+  try {
+    const saved = localStorage.getItem(LAN_UPDATE_URL_STORAGE_KEY);
+    return saved && saved.trim() ? saved.trim() : DEFAULT_LAN_UPDATE_URL;
+  } catch {
+    return DEFAULT_LAN_UPDATE_URL;
+  }
+}
+
+export function saveLanUpdateUrl(url: string): string {
+  const clean = url.trim();
+  try {
+    if (clean) {
+      localStorage.setItem(LAN_UPDATE_URL_STORAGE_KEY, clean);
+    } else {
+      localStorage.removeItem(LAN_UPDATE_URL_STORAGE_KEY);
+    }
+  } catch {
+    // ignore
+  }
+  return clean;
+}
+
+export function buildLanApkUrl(rawInput: string): string {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return '';
+  const withScheme = /^https?:\/\//i.test(trimmed)
+    ? trimmed
+    : `http://${trimmed}`;
+  const qIdx = withScheme.indexOf('?');
+  const base = qIdx === -1 ? withScheme : withScheme.slice(0, qIdx);
+  const query = qIdx === -1 ? '' : withScheme.slice(qIdx);
+  const apkBase = /\.apk$/i.test(base)
+    ? base
+    : `${base.replace(/\/+$/, '')}/inward-lan.apk`;
+  const sep = query ? '&' : '?';
+  return `${apkBase}${query}${sep}t=${Date.now()}`;
 }
 
 async function fetchJsonWithAdaptiveHttp<T>(url: string): Promise<T> {

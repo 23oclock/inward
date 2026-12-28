@@ -13,10 +13,13 @@ import { useInwardStore } from '../store/useInwardStore';
 import {
   type ReleaseCheckResult,
   buildDownloadUrl,
+  buildLanApkUrl,
   checkLatestRelease,
   getInstalledAppVersion,
   hasAndroidNativeUpdater,
+  loadLanUpdateUrl,
   loadUpdateMirrorPrefix,
+  saveLanUpdateUrl,
   saveUpdateMirrorPrefix,
   startAndroidApkUpdate,
 } from '../utils/appUpdater';
@@ -47,6 +50,8 @@ export const UpdateModal: React.FC = () => {
   const [mirrorPrefix, setMirrorPrefix] = useState<string>(() =>
     loadUpdateMirrorPrefix(),
   );
+  const [lanOpen, setLanOpen] = useState(false);
+  const [lanUrl, setLanUrl] = useState<string>(() => loadLanUpdateUrl());
 
   const cleanupRef = useRef<(() => void) | null>(null);
   const isAndroidNative = hasAndroidNativeUpdater();
@@ -89,41 +94,47 @@ export const UpdateModal: React.FC = () => {
 
   if (!open) return null;
 
-  const handleStartAndroidUpdate = () => {
-    if (!result?.apkAsset) return;
+  const startDownload = (url: string, versionLabel: string, expectedSize = 0) => {
     setError(null);
     setNeedPermission(false);
     setDownloading(true);
     setInstalling(false);
     setProgressPercent(0);
     setDownloadedBytes(0);
-    setTotalBytes(result.apkAsset.size || 0);
+    setTotalBytes(expectedSize);
 
-    const downloadUrl = buildDownloadUrl(result.apkAsset.url, mirrorPrefix);
     cleanupRef.current?.();
-    cleanupRef.current = startAndroidApkUpdate(
-      downloadUrl,
-      result.latestVersion,
-      (ev) => {
-        if (ev.type === 'progress') {
-          setProgressPercent(typeof ev.percent === 'number' ? ev.percent : 0);
-          if (typeof ev.downloaded === 'number') setDownloadedBytes(ev.downloaded);
-          if (typeof ev.total === 'number' && ev.total > 0) setTotalBytes(ev.total);
-        } else if (ev.type === 'installing') {
-          setDownloading(false);
-          setInstalling(true);
-          setProgressPercent(100);
-        } else if (ev.type === 'need_permission') {
-          setDownloading(false);
-          setInstalling(false);
-          setNeedPermission(true);
-        } else if (ev.type === 'error') {
-          setDownloading(false);
-          setInstalling(false);
-          setError(ev.message || '下载安装包失败');
-        }
-      },
-    );
+    cleanupRef.current = startAndroidApkUpdate(url, versionLabel, (ev) => {
+      if (ev.type === 'progress') {
+        setProgressPercent(typeof ev.percent === 'number' ? ev.percent : 0);
+        if (typeof ev.downloaded === 'number') setDownloadedBytes(ev.downloaded);
+        if (typeof ev.total === 'number' && ev.total > 0) setTotalBytes(ev.total);
+      } else if (ev.type === 'installing') {
+        setDownloading(false);
+        setInstalling(true);
+        setProgressPercent(100);
+      } else if (ev.type === 'need_permission') {
+        setDownloading(false);
+        setInstalling(false);
+        setNeedPermission(true);
+      } else if (ev.type === 'error') {
+        setDownloading(false);
+        setInstalling(false);
+        setError(ev.message || '下载安装包失败');
+      }
+    });
+  };
+
+  const handleStartAndroidUpdate = () => {
+    if (!result?.apkAsset) return;
+    const downloadUrl = buildDownloadUrl(result.apkAsset.url, mirrorPrefix);
+    startDownload(downloadUrl, result.latestVersion, result.apkAsset.size || 0);
+  };
+
+  const handleStartLanUpdate = () => {
+    const apkUrl = buildLanApkUrl(lanUrl);
+    if (!apkUrl) return;
+    startDownload(apkUrl, 'lan', 0);
   };
 
   return (
@@ -156,7 +167,7 @@ export const UpdateModal: React.FC = () => {
           <div className="flex items-center justify-between rounded-lg border border-stone-200/70 bg-white px-3 py-2">
             <span className="text-stone-500">当前版本</span>
             <span className="font-mono text-[13px] font-medium text-stone-800">
-              v{result?.currentVersion || currentVersion || '0.2.6'}
+              v{result?.currentVersion || currentVersion || '0.2.7'}
             </span>
           </div>
 
@@ -226,36 +237,6 @@ export const UpdateModal: React.FC = () => {
                 </div>
               )}
 
-              {downloading && (
-                <div className="space-y-1.5 rounded-lg border border-stone-200/70 bg-white p-3">
-                  <div className="flex items-center justify-between text-xs text-stone-600">
-                    <span>正在下载安装包...</span>
-                    <span className="tabular-nums">
-                      {progressPercent >= 0 ? `${progressPercent}%` : '下载中'}
-                      {totalBytes > 0
-                        ? ` · ${formatBytes(downloadedBytes)} / ${formatBytes(totalBytes)}`
-                        : downloadedBytes > 0
-                          ? ` · ${formatBytes(downloadedBytes)}`
-                          : ''}
-                    </span>
-                  </div>
-                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-stone-200">
-                    <div
-                      className="h-full rounded-full bg-stone-900 transition-[width] duration-150"
-                      style={{
-                        width: `${Math.max(4, progressPercent >= 0 ? progressPercent : 35)}%`,
-                      }}
-                    />
-                  </div>
-                </div>
-              )}
-
-              {installing && (
-                <div className="rounded-lg border border-stone-200/70 bg-white px-3 py-2.5 text-xs text-stone-700">
-                  下载完成，正在调起系统安装器（点击「更新」即可保留数据覆盖升级）。
-                </div>
-              )}
-
               {isAndroidNative && result.apkAsset ? (
                 <button
                   type="button"
@@ -284,31 +265,100 @@ export const UpdateModal: React.FC = () => {
             </div>
           )}
 
+          {downloading && (
+            <div className="space-y-1.5 rounded-lg border border-stone-200/70 bg-white p-3">
+              <div className="flex items-center justify-between text-xs text-stone-600">
+                <span>正在下载安装包...</span>
+                <span className="tabular-nums">
+                  {progressPercent >= 0 ? `${progressPercent}%` : '下载中'}
+                  {totalBytes > 0
+                    ? ` · ${formatBytes(downloadedBytes)} / ${formatBytes(totalBytes)}`
+                    : downloadedBytes > 0
+                      ? ` · ${formatBytes(downloadedBytes)}`
+                      : ''}
+                </span>
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-stone-200">
+                <div
+                  className="h-full rounded-full bg-stone-900 transition-[width] duration-150"
+                  style={{
+                    width: `${Math.max(4, progressPercent >= 0 ? progressPercent : 35)}%`,
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
+          {installing && (
+            <div className="rounded-lg border border-stone-200/70 bg-white px-3 py-2.5 text-xs text-stone-700">
+              下载完成，正在调起系统安装器（点击「更新」即可保留数据覆盖升级）。
+            </div>
+          )}
+
           {isAndroidNative && (
-            <div className="border-t border-stone-200/60 pt-2.5">
-              <button
-                type="button"
-                onClick={() => setMirrorOpen((v) => !v)}
-                className="text-xs text-stone-400 hover:text-stone-600"
-              >
-                {mirrorOpen ? '收起下载加速镜像设置' : '下载慢？设置 GitHub 加速镜像'}
-              </button>
-              {mirrorOpen && (
-                <div className="mt-2 space-y-1.5">
-                  <input
-                    type="url"
-                    value={mirrorPrefix}
-                    onChange={(e) =>
-                      setMirrorPrefix(saveUpdateMirrorPrefix(e.target.value))
-                    }
-                    placeholder="可选，如 https://gh-proxy.com/"
-                    className="w-full rounded-md border border-stone-200 bg-white px-2.5 py-1.5 text-xs text-stone-700 outline-none focus:border-amber-600"
-                  />
-                  <div className="text-[11px] text-stone-400">
-                    留空则直连 GitHub Releases；填写前缀后将自动拼接在 APK 下载地址前。
+            <div className="space-y-2 border-t border-stone-200/60 pt-2.5">
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setLanOpen((v) => !v)}
+                  className="text-xs text-stone-500 hover:text-stone-800"
+                >
+                  {lanOpen ? '收起局域网直连更新' : '局域网直连更新（快速调试）'}
+                </button>
+                {lanOpen && (
+                  <div className="mt-2 space-y-2 rounded-lg border border-stone-200/70 bg-white p-2.5">
+                    <input
+                      type="url"
+                      value={lanUrl}
+                      onChange={(e) => setLanUrl(saveLanUpdateUrl(e.target.value))}
+                      placeholder="http://192.168.1.9:5173"
+                      className="w-full rounded-md border border-stone-200 bg-[#fbfaf8] px-2.5 py-1.5 text-xs text-stone-700 outline-none focus:border-amber-600"
+                    />
+                    <div className="text-[11px] text-stone-400">
+                      填电脑局域网地址（默认拼接 /inward-lan.apk）或完整 APK 链接，免插线秒级覆盖安装。
+                    </div>
+                    <button
+                      type="button"
+                      disabled={downloading || !lanUrl.trim()}
+                      onClick={handleStartLanUpdate}
+                      className="flex w-full items-center justify-center gap-1.5 rounded-md bg-stone-900 px-3 py-2 text-xs font-medium text-white transition-colors hover:bg-stone-800 disabled:opacity-50"
+                    >
+                      {downloading ? (
+                        <Loader2 size={14} className="animate-spin" />
+                      ) : (
+                        <Download size={14} />
+                      )}
+                      <span>从局域网下载并更新</span>
+                    </button>
                   </div>
-                </div>
-              )}
+                )}
+              </div>
+
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setMirrorOpen((v) => !v)}
+                  className="text-xs text-stone-400 hover:text-stone-600"
+                >
+                  {mirrorOpen ? '收起下载加速镜像设置' : '下载慢？设置 GitHub 加速镜像'}
+                </button>
+                {mirrorOpen && (
+                  <div className="mt-2 space-y-1.5">
+                    <input
+                      type="url"
+                      value={mirrorPrefix}
+                      onChange={(e) =>
+                        setMirrorPrefix(saveUpdateMirrorPrefix(e.target.value))
+                      }
+                      placeholder="可选，如 https://gh-proxy.com/"
+                      className="w-full rounded-md border border-stone-200 bg-white px-2.5 py-1.5 text-xs text-stone-700 outline-none focus:border-amber-600"
+                    />
+                    <div className="text-[11px] text-stone-400">
+                      留空则直连 GitHub Releases；填写前缀后将自动拼接在 APK 下载地址前。
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </div>
