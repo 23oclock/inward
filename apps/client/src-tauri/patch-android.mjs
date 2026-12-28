@@ -603,10 +603,29 @@ for (const themeRel of ['values/themes.xml', 'values-night/themes.xml']) {
   }
 }
 
-// 7. AndroidManifest.xml (idempotent)
+// 7. Network security config & AndroidManifest.xml (idempotent)
+writeFile(
+  path.join(androidDir, 'res', 'xml', 'network_security_config.xml'),
+  `<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>
+`,
+);
+
 const manifestPath = path.join(androidDir, 'AndroidManifest.xml');
 if (fs.existsSync(manifestPath)) {
   let manifest = fs.readFileSync(manifestPath, 'utf8');
+  manifest = manifest.replace(
+    'android:usesCleartextTraffic="${usesCleartextTraffic}"',
+    'android:usesCleartextTraffic="true"',
+  );
+  if (!manifest.includes('android:networkSecurityConfig')) {
+    manifest = manifest.replace(
+      'android:usesCleartextTraffic="true"',
+      'android:usesCleartextTraffic="true"\n        android:networkSecurityConfig="@xml/network_security_config"',
+    );
+  }
   if (!manifest.includes('android.permission.REQUEST_INSTALL_PACKAGES')) {
     manifest = manifest.replace(
       '<uses-permission android:name="android.permission.INTERNET" />',
