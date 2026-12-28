@@ -298,7 +298,7 @@ class QuickCaptureActivity : AppCompatActivity() {
   companion object {
     private val INBOX_LOCK = Any()
     private val TODO_PREFIX_REGEX =
-      Regex("^(TODO|DOING|DONE|WAITING|SOMEDAY|CANCELED)\\s+", RegexOption.IGNORE_CASE)
+      Regex("^(TODO|DOING|DONE|WAITING|SOMEDAY|CANCELED)\\\\s+", RegexOption.IGNORE_CASE)
   }
 
   private var isTodoMode = false
