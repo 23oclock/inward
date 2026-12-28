@@ -26,6 +26,7 @@ import { ExportModal } from './components/ExportModal';
 import { TrashModal } from './components/TrashModal';
 import { SyncModal } from './components/SyncModal';
 import { ShortcutsModal } from './components/ShortcutsModal';
+import { UpdateModal } from './components/UpdateModal';
 import { RightSidebar } from './components/RightSidebar';
 import { RichInlineContent } from './components/RichInlineContent';
 import { SettingsMenu } from './components/SettingsMenu';
@@ -41,6 +42,7 @@ import {
   matchesCombo,
 } from './utils/shortcuts';
 import { saveImageAsset } from './utils/assetStore';
+import { drainNativeQuickCaptures } from './utils/nativeStorage';
 import {
   applyFontSize,
   applyMobilePadding,
@@ -164,7 +166,7 @@ export const App: React.FC = () => {
     }
   }, [ready]);
 
-  // Background auto-sync on window focus, online reconnect, and periodic 30s poll
+  // Drain native quick captures & run background auto-sync on window focus, online reconnect, and periodic 30s poll
   useEffect(() => {
     if (!ready) return;
     const triggerIfEnabled = () => {
@@ -173,19 +175,29 @@ export const App: React.FC = () => {
         void s.syncNow(false);
       }
     };
+    const drainAndSync = async () => {
+      const items = await drainNativeQuickCaptures();
+      if (items.length > 0) {
+        const count = useInwardStore.getState().ingestQuickCaptures(items);
+        if (count > 0) {
+          useInwardStore.getState().showToast(`已导入 ${count} 条快速记录`);
+        }
+      }
+      triggerIfEnabled();
+    };
     const onVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
-        triggerIfEnabled();
+        void drainAndSync();
       }
     };
-    triggerIfEnabled();
+    void drainAndSync();
     const timer = setInterval(triggerIfEnabled, 30000);
-    window.addEventListener('focus', triggerIfEnabled);
+    window.addEventListener('focus', drainAndSync);
     window.addEventListener('online', triggerIfEnabled);
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       clearInterval(timer);
-      window.removeEventListener('focus', triggerIfEnabled);
+      window.removeEventListener('focus', drainAndSync);
       window.removeEventListener('online', triggerIfEnabled);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
@@ -1628,6 +1640,7 @@ export const App: React.FC = () => {
       <TrashModal />
       <SyncModal />
       <ShortcutsModal />
+      <UpdateModal />
 
       {toastMessage &&
         (toastAction ? (

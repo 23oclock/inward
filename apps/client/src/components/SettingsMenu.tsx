@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowUpCircle,
   Cloud,
   Command,
   Download,
@@ -67,6 +68,7 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({ isMobile }) => {
   const setTrashOpen = useInwardStore((s) => s.setTrashOpen);
   const setSyncOpen = useInwardStore((s) => s.setSyncOpen);
   const setShortcutsOpen = useInwardStore((s) => s.setShortcutsOpen);
+  const setUpdateOpen = useInwardStore((s) => s.setUpdateOpen);
   const syncConfig = useInwardStore((s) => s.syncConfig);
   const syncProvider = syncConfig.provider;
   const showToast = useInwardStore((s) => s.showToast);
@@ -210,6 +212,11 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({ isMobile }) => {
           >
             <ImageOff size={15} className="text-stone-400" />
             <span>清理未使用图片</span>
+          </button>
+
+          <button type="button" onClick={run(() => setUpdateOpen(true))} className={itemClass}>
+            <ArrowUpCircle size={15} className="text-stone-400" />
+            <span>检查更新</span>
           </button>
 
           <div className="my-1 h-px bg-stone-100" />

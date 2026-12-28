@@ -18,6 +18,32 @@ export function isTauriRuntime(): boolean {
   );
 }
 
+export interface QuickCaptureItem {
+  id: string;
+  content: string;
+  journalDate: string;
+  createdAt: number;
+}
+
+let pendingDrainPromise: Promise<QuickCaptureItem[]> | null = null;
+
+export async function drainNativeQuickCaptures(): Promise<QuickCaptureItem[]> {
+  if (!isTauriRuntime()) return [];
+  if (pendingDrainPromise) return pendingDrainPromise;
+  pendingDrainPromise = (async () => {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      const items = await invoke<QuickCaptureItem[]>('drain_quick_captures');
+      return Array.isArray(items) ? items : [];
+    } catch {
+      return [];
+    } finally {
+      pendingDrainPromise = null;
+    }
+  })();
+  return pendingDrainPromise;
+}
+
 interface SqlDatabaseHandle {
   execute: (query: string, bindValues?: unknown[]) => Promise<unknown>;
   select: <T>(query: string, bindValues?: unknown[]) => Promise<T>;

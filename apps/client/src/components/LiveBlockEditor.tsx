@@ -27,6 +27,7 @@ import {
 } from '../utils/blockClipboard';
 import { renderMathToHtml } from '../utils/katexRender';
 import { saveImageAsset } from '../utils/assetStore';
+import { getCurrentUiZoom } from '../utils/uiPrefs';
 import { renderPlainInlineToHtml } from './RichInlineContent';
 import {
   type LatexSnippet,
@@ -1289,6 +1290,8 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
       ]),
     );
 
+    const mathMeasureKey = {};
+
     const syncMathUi = (editorView: EditorView, text: string, from: number, to: number) => {
       const range = findMathRangeAt(text, Math.min(from, to), Math.max(from, to));
       const hasPreview = Boolean(range && range.formula.trim());
@@ -1307,36 +1310,66 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
       if (!hasPreview && !cmdQuery) return;
 
       editorView.requestMeasure({
+        key: mathMeasureKey,
         read(v) {
           const container = containerRef.current;
           const cRect = container?.getBoundingClientRect();
-          if (!cRect) return { left: 0, top: 0, bottom: 24, cmdLeft: 0 };
+          if (!container || !cRect) return null;
+          const cssWidth = container.offsetWidth || cRect.width;
+          const scale =
+            container.offsetWidth > 0
+              ? cRect.width / container.offsetWidth
+              : getCurrentUiZoom() || 1;
           const docLen = v.state.doc.length;
           const headPos = Math.max(0, Math.min(to, docLen));
           const startPos = Math.max(0, Math.min(range!.from, docLen));
-          const headCoords = v.coordsAtPos(headPos);
-          const startCoords = v.coordsAtPos(startPos);
+          const headCoords = v.coordsAtPos(headPos, -1) ?? v.coordsAtPos(headPos, 1);
+          const startCoords = v.coordsAtPos(startPos, 1) ?? v.coordsAtPos(startPos, -1);
+          const cmdPos = cmdQuery ? Math.max(0, Math.min(cmdQuery.from, docLen)) : headPos;
+          const cmdFromCoords = cmdQuery
+            ? (v.coordsAtPos(cmdPos, 1) ?? v.coordsAtPos(cmdPos, -1) ?? headCoords)
+            : headCoords;
           const anchor = headCoords ?? startCoords;
-          if (!anchor) return { left: 0, top: 0, bottom: 24, cmdLeft: 0 };
+          if (!anchor) return null;
 
-          const sameLine = Boolean(
-            startCoords && headCoords && Math.abs(startCoords.top - headCoords.top) < 6,
+          const headX = (anchor.left - cRect.left) / scale;
+          const startX = startCoords ? (startCoords.left - cRect.left) / scale : headX;
+          const sameLineAsStart = Boolean(
+            startCoords && headCoords && Math.abs(startCoords.top - headCoords.top) < 6 * scale,
           );
-          const rawLeft = (sameLine ? startCoords!.left : anchor.left) - cRect.left;
-          const clampedLeft = Math.max(0, Math.min(rawLeft, Math.max(0, cRect.width - 160)));
-          const cmdRawLeft = (headCoords ?? anchor).left - cRect.left;
+          // For short single-line formulas keep aligned with opening `$`; for long or wrapped formulas follow near the cursor
+          const rawPreviewLeft =
+            sameLineAsStart && headX - startX <= 120
+              ? startX
+              : Math.max(0, headX - 40);
+          const clampedLeft = Math.max(
+            0,
+            Math.min(rawPreviewLeft, Math.max(0, cssWidth - 160)),
+          );
+
+          const cmdSameLine = Boolean(
+            cmdFromCoords && headCoords && Math.abs(cmdFromCoords.top - headCoords.top) < 6 * scale,
+          );
+          const rawCmdLeft =
+            cmdSameLine && cmdFromCoords
+              ? (cmdFromCoords.left - cRect.left) / scale
+              : headX;
           const clampedCmdLeft = Math.max(
             0,
-            Math.min(cmdRawLeft, Math.max(0, cRect.width - 256)),
+            Math.min(rawCmdLeft, Math.max(0, cssWidth - 256)),
           );
+
+          const topCss = Math.max(0, Math.round((anchor.top - cRect.top) / scale));
+          const bottomCss = Math.max(18, Math.round((anchor.bottom - cRect.top) / scale));
           return {
             left: Math.round(clampedLeft),
-            top: Math.max(0, Math.round(anchor.top - cRect.top)),
-            bottom: Math.max(24, Math.round(anchor.bottom - cRect.top)),
+            top: topCss,
+            bottom: bottomCss,
             cmdLeft: Math.round(clampedCmdLeft),
           };
         },
         write(pos) {
+          if (!pos) return;
           if (hasPreview && range) {
             setActiveMath((prev) =>
               prev?.formula === range.formula &&

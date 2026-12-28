@@ -183,6 +183,7 @@ interface InwardState {
   trashOpen: boolean;
   syncOpen: boolean;
   shortcutsOpen: boolean;
+  updateOpen: boolean;
   customShortcuts: CustomShortcutsMap;
   syncConfig: SyncConfig;
   syncStatus: 'idle' | 'syncing' | 'synced' | 'error';
@@ -219,6 +220,7 @@ interface InwardState {
   setTrashOpen: (open: boolean) => void;
   setSyncOpen: (open: boolean) => void;
   setShortcutsOpen: (open: boolean) => void;
+  setUpdateOpen: (open: boolean) => void;
   setCustomShortcut: (id: ShortcutId, binding: string) => void;
   resetCustomShortcut: (id: ShortcutId) => void;
   resetAllShortcuts: () => void;
@@ -413,6 +415,9 @@ interface InwardState {
       scheduled?: string;
     },
   ) => string | null;
+  ingestQuickCaptures: (
+    items: Array<{ id: string; content: string; journalDate: string; createdAt: number }>,
+  ) => number;
 
   insertWikiLink: (nodeId: string) => void;
   insertMath: (nodeId: string) => void;
@@ -535,6 +540,7 @@ export const useInwardStore = create<InwardState>((set, get) => {
     trashOpen: false,
     syncOpen: false,
     shortcutsOpen: false,
+    updateOpen: false,
     customShortcuts: loadCustomShortcuts(),
     syncConfig: loadSyncConfig(),
     syncStatus: 'idle',
@@ -600,6 +606,7 @@ export const useInwardStore = create<InwardState>((set, get) => {
     setTrashOpen: (trashOpen) => set({ trashOpen }),
     setSyncOpen: (syncOpen) => set({ syncOpen }),
     setShortcutsOpen: (shortcutsOpen) => set({ shortcutsOpen }),
+    setUpdateOpen: (updateOpen) => set({ updateOpen }),
     setCustomShortcut: (id, binding) => {
       const next = { ...get().customShortcuts, [id]: binding };
       saveCustomShortcuts(next);
@@ -3028,6 +3035,67 @@ export const useInwardStore = create<InwardState>((set, get) => {
 
       commit(nextDb);
       return targetId;
+    },
+
+    ingestQuickCaptures: (items) => {
+      if (!items || items.length === 0) return 0;
+      let nextDb = get().db;
+      let insertedCount = 0;
+
+      for (const item of items) {
+        const trimmed = (item.content || '').trim();
+        if (!trimmed) continue;
+        const dateStr = /^\d{4}-\d{2}-\d{2}$/.test(item.journalDate || '')
+          ? item.journalDate
+          : getTodayDateString();
+        const ensured = ensureJournalNode(nextDb, dateStr);
+        nextDb = ensured.db;
+        const journal = nextDb.nodes[ensured.node.id];
+        if (!journal) continue;
+
+        const activeChildren = journal.children.filter((cid) => {
+          const c = nextDb.nodes[cid];
+          return Boolean(c && !c.deletedAt);
+        });
+        const soleChild =
+          activeChildren.length === 1 ? nextDb.nodes[activeChildren[0]] : null;
+        const now = item.createdAt > 0 ? item.createdAt : Date.now();
+        let targetId: string;
+
+        if (
+          soleChild &&
+          soleChild.content.trim() === '' &&
+          soleChild.children.length === 0 &&
+          soleChild.tags.length === 0 &&
+          Object.keys(soleChild.properties || {}).length === 0
+        ) {
+          targetId = soleChild.id;
+          nextDb = updateNodeContent(nextDb, targetId, trimmed);
+        } else {
+          const created = makeChildNode(journal.id, journal.id, trimmed, now);
+          targetId = created.id;
+          nextDb = {
+            ...nextDb,
+            nodes: {
+              ...nextDb.nodes,
+              [journal.id]: {
+                ...journal,
+                children: [...journal.children, created.id],
+                updatedAt: Math.max(journal.updatedAt, now),
+              },
+              [created.id]: created,
+            },
+          };
+        }
+
+        nextDb = liftNodeInlineTags(nextDb, targetId);
+        insertedCount += 1;
+      }
+
+      if (insertedCount > 0) {
+        commit(nextDb);
+      }
+      return insertedCount;
     },
 
     insertWikiLink: (nodeId) => {

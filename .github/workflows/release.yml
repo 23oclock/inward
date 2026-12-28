@@ -35,6 +35,19 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Sync version from tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          node -e '
+            const fs = require("fs");
+            for (const p of ["apps/client/src-tauri/tauri.conf.json", "apps/client/package.json"]) {
+              const j = JSON.parse(fs.readFileSync(p, "utf8"));
+              j.version = process.argv[1];
+              fs.writeFileSync(p, JSON.stringify(j, null, 2) + "\n");
+            }
+          ' "$VER"
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -59,6 +72,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Sync version from tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          node -e '
+            const fs = require("fs");
+            for (const p of ["apps/client/src-tauri/tauri.conf.json", "apps/client/package.json"]) {
+              const j = JSON.parse(fs.readFileSync(p, "utf8"));
+              j.version = process.argv[1];
+              fs.writeFileSync(p, JSON.stringify(j, null, 2) + "\n");
+            }
+          ' "$VER"
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -94,15 +120,28 @@ jobs:
       - name: Build Android Release APK
         run: npm run tauri:android:build --workspace=@inward/client -- --target aarch64
       - name: Align & Sign APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
         run: |
           OUT_DIR="apps/client/src-tauri/gen/android/app/build/outputs/apk/universal/release"
           UNSIGNED="$OUT_DIR/app-universal-release-unsigned.apk"
           ALIGNED="$OUT_DIR/inward-aligned.apk"
           SIGNED="$OUT_DIR/Inward-android-arm64.apk"
-          KEYSTORE="$RUNNER_TEMP/inward-debug.keystore"
-          keytool -genkeypair -v -keystore "$KEYSTORE" -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Inward,O=Inward,C=CN"
+          KEYSTORE="$RUNNER_TEMP/inward-release.keystore"
+          KS_PASS="${ANDROID_KEYSTORE_PASS:-android}"
+          KEY_ALIAS="${ANDROID_KEY_ALIAS:-androiddebugkey}"
+          KEY_PASS="${ANDROID_KEY_PASS:-android}"
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 secret not set; generating ephemeral keystore (in-place updates will require matching signature)"
+            keytool -genkeypair -v -keystore "$KEYSTORE" -storepass "$KS_PASS" -alias "$KEY_ALIAS" -keypass "$KEY_PASS" -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Inward,O=Inward,C=CN"
+          fi
           "$ANDROID_HOME/build-tools/36.0.0/zipalign" -f -p 4 "$UNSIGNED" "$ALIGNED"
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign --ks "$KEYSTORE" --ks-key-alias androiddebugkey --ks-pass pass:android --key-pass pass:android --out "$SIGNED" "$ALIGNED"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign --ks "$KEYSTORE" --ks-key-alias "$KEY_ALIAS" --ks-pass "pass:$KS_PASS" --key-pass "pass:$KEY_PASS" --out "$SIGNED" "$ALIGNED"
       - uses: actions/upload-artifact@v4
         with:
           name: inward-android-arm64

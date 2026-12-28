@@ -1,5 +1,41 @@
+use std::sync::Mutex;
 #[cfg(desktop)]
-use tauri::{LogicalSize, Manager, Size};
+use tauri::{LogicalSize, Size};
+use tauri::Manager;
+
+static QUICK_CAPTURE_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QuickCaptureItem {
+    id: String,
+    content: String,
+    journal_date: String,
+    created_at: i64,
+}
+
+#[tauri::command]
+fn drain_quick_captures(app: tauri::AppHandle) -> Result<Vec<QuickCaptureItem>, String> {
+    #[cfg(mobile)]
+    {
+        let _guard = QUICK_CAPTURE_LOCK.lock().map_err(|e| e.to_string())?;
+        let data_dir = app.path().data_dir().map_err(|e| e.to_string())?;
+        let inbox_path = data_dir.join("files").join("quick_capture_inbox.json");
+        if !inbox_path.exists() {
+            return Ok(Vec::new());
+        }
+        let raw = std::fs::read_to_string(&inbox_path).map_err(|e| e.to_string())?;
+        let items: Vec<QuickCaptureItem> =
+            serde_json::from_str(&raw).unwrap_or_default();
+        let _ = std::fs::remove_file(&inbox_path);
+        Ok(items)
+    }
+    #[cfg(not(mobile))]
+    {
+        let _ = app;
+        Ok(Vec::new())
+    }
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -8,6 +44,7 @@ pub fn run() {
         .plugin(tauri_plugin_http::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_dialog::init())
+        .invoke_handler(tauri::generate_handler![drain_quick_captures])
         .setup(|_app| {
             #[cfg(desktop)]
             if let Some(window) = _app.get_webview_window("main") {
