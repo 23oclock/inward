@@ -143,7 +143,7 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({ isMobile }) => {
   };
 
   const itemClass = isMobile
-    ? 'flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left text-[14.5px] text-stone-700 active:bg-stone-100 disabled:pointer-events-none disabled:opacity-35'
+    ? 'flex w-full items-center gap-2.5 rounded-lg px-3 py-2.5 text-left text-[13.5px] text-stone-700 active:bg-stone-100 disabled:pointer-events-none disabled:opacity-35'
     : 'flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left text-[13px] text-stone-700 hover:bg-stone-100 disabled:pointer-events-none disabled:opacity-35';
 
   return (
@@ -166,7 +166,7 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({ isMobile }) => {
       {open && (
         <div
           className={`absolute right-0 top-full z-50 mt-1 rounded-lg border border-stone-200 bg-white shadow-lg ${
-            isMobile ? 'w-60 p-1.5' : 'w-52 p-1'
+            isMobile ? 'w-64 p-1.5' : 'w-52 p-1'
           }`}
         >
           <button type="button" disabled={!canUndo} onClick={run(undo)} className={itemClass}>
@@ -224,21 +224,21 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({ isMobile }) => {
           {/* Cross-platform body font size control */}
           <div
             className={`flex items-center justify-between gap-2 text-stone-700 ${
-              isMobile ? 'px-3 py-2.5 text-[14.5px]' : 'px-2.5 py-1.5 text-[13px]'
+              isMobile ? 'px-3 py-2 text-[13.5px]' : 'px-2.5 py-1.5 text-[13px]'
             }`}
           >
-            <div className={`flex items-center ${isMobile ? 'gap-3' : 'gap-2.5'}`}>
-              <Type size={15} className="text-stone-400" />
-              <span>正文字号</span>
+            <div className="flex items-center gap-2.5">
+              <Type size={15} className="shrink-0 text-stone-400" />
+              <span className="whitespace-nowrap">正文字号</span>
             </div>
-            <div className="flex items-center gap-1">
+            <div className="flex shrink-0 items-center gap-1">
               <button
                 type="button"
                 title="减小字号"
                 disabled={fontSize <= MIN_FONT_SIZE}
                 onClick={() => setFontSize(applyFontSize(fontSize - 1))}
                 className={`flex items-center justify-center rounded border border-stone-200 text-stone-600 transition-colors hover:bg-stone-100 disabled:opacity-35 ${
-                  isMobile ? 'h-8 w-8' : 'h-6 w-6'
+                  isMobile ? 'h-7 w-7' : 'h-6 w-6'
                 }`}
               >
                 <Minus size={isMobile ? 14 : 12} />
@@ -248,7 +248,7 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({ isMobile }) => {
                 title="点击还原默认正文字号 (15px)"
                 onClick={() => setFontSize(applyFontSize(DEFAULT_FONT_SIZE))}
                 className={`rounded px-1 py-0.5 text-center tabular-nums text-stone-600 hover:bg-stone-100 ${
-                  isMobile ? 'min-w-[40px] text-[13.5px]' : 'min-w-[36px] text-[12px]'
+                  isMobile ? 'min-w-[30px] text-[13px]' : 'min-w-[36px] text-[12px]'
                 }`}
               >
                 {fontSize}
@@ -259,7 +259,7 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({ isMobile }) => {
                 disabled={fontSize >= MAX_FONT_SIZE}
                 onClick={() => setFontSize(applyFontSize(fontSize + 1))}
                 className={`flex items-center justify-center rounded border border-stone-200 text-stone-600 transition-colors hover:bg-stone-100 disabled:opacity-35 ${
-                  isMobile ? 'h-8 w-8' : 'h-6 w-6'
+                  isMobile ? 'h-7 w-7' : 'h-6 w-6'
                 }`}
               >
                 <Plus size={isMobile ? 14 : 12} />
@@ -270,21 +270,21 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({ isMobile }) => {
           {/* Independent UI / sidebar font size control */}
           <div
             className={`flex items-center justify-between gap-2 text-stone-700 ${
-              isMobile ? 'px-3 py-2.5 text-[14.5px]' : 'px-2.5 py-1.5 text-[13px]'
+              isMobile ? 'px-3 py-2 text-[13.5px]' : 'px-2.5 py-1.5 text-[13px]'
             }`}
           >
-            <div className={`flex items-center ${isMobile ? 'gap-3' : 'gap-2.5'}`}>
-              <PanelLeft size={15} className="text-stone-400" />
-              <span>界面字号</span>
+            <div className="flex items-center gap-2.5">
+              <PanelLeft size={15} className="shrink-0 text-stone-400" />
+              <span className="whitespace-nowrap">界面字号</span>
             </div>
-            <div className="flex items-center gap-1">
+            <div className="flex shrink-0 items-center gap-1">
               <button
                 type="button"
                 title="减小界面字号"
                 disabled={uiFontSize <= MIN_UI_FONT_SIZE}
                 onClick={() => setUiFontSize(applyUiFontSize(uiFontSize - 1))}
                 className={`flex items-center justify-center rounded border border-stone-200 text-stone-600 transition-colors hover:bg-stone-100 disabled:opacity-35 ${
-                  isMobile ? 'h-8 w-8' : 'h-6 w-6'
+                  isMobile ? 'h-7 w-7' : 'h-6 w-6'
                 }`}
               >
                 <Minus size={isMobile ? 14 : 12} />
@@ -294,7 +294,7 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({ isMobile }) => {
                 title="点击还原默认界面字号 (13px)"
                 onClick={() => setUiFontSize(applyUiFontSize(DEFAULT_UI_FONT_SIZE))}
                 className={`rounded px-1 py-0.5 text-center tabular-nums text-stone-600 hover:bg-stone-100 ${
-                  isMobile ? 'min-w-[40px] text-[13.5px]' : 'min-w-[36px] text-[12px]'
+                  isMobile ? 'min-w-[30px] text-[13px]' : 'min-w-[36px] text-[12px]'
                 }`}
               >
                 {uiFontSize}
@@ -305,7 +305,7 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({ isMobile }) => {
                 disabled={uiFontSize >= MAX_UI_FONT_SIZE}
                 onClick={() => setUiFontSize(applyUiFontSize(uiFontSize + 1))}
                 className={`flex items-center justify-center rounded border border-stone-200 text-stone-600 transition-colors hover:bg-stone-100 disabled:opacity-35 ${
-                  isMobile ? 'h-8 w-8' : 'h-6 w-6'
+                  isMobile ? 'h-7 w-7' : 'h-6 w-6'
                 }`}
               >
                 <Plus size={isMobile ? 14 : 12} />
@@ -314,18 +314,18 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({ isMobile }) => {
           </div>
 
           {isMobile && (
-            <div className="flex items-center justify-between gap-2 px-3 py-2.5 text-[14.5px] text-stone-700">
-              <div className="flex items-center gap-3">
-                <MoveHorizontal size={15} className="text-stone-400" />
-                <span>页面边距</span>
+            <div className="flex items-center justify-between gap-2 px-3 py-2 text-[13.5px] text-stone-700">
+              <div className="flex items-center gap-2.5">
+                <MoveHorizontal size={15} className="shrink-0 text-stone-400" />
+                <span className="whitespace-nowrap">页面边距</span>
               </div>
-              <div className="flex items-center gap-1">
+              <div className="flex shrink-0 items-center gap-1">
                 <button
                   type="button"
                   title="减小页面边距"
                   disabled={mobilePadding <= MIN_MOBILE_PADDING}
                   onClick={() => setMobilePadding(applyMobilePadding(mobilePadding - 2))}
-                  className="flex h-8 w-8 items-center justify-center rounded border border-stone-200 text-stone-600 transition-colors hover:bg-stone-100 disabled:opacity-35"
+                  className="flex h-7 w-7 items-center justify-center rounded border border-stone-200 text-stone-600 transition-colors hover:bg-stone-100 disabled:opacity-35"
                 >
                   <Minus size={14} />
                 </button>
@@ -333,7 +333,7 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({ isMobile }) => {
                   type="button"
                   title="点击还原默认页面边距 (14px)"
                   onClick={() => setMobilePadding(applyMobilePadding(DEFAULT_MOBILE_PADDING))}
-                  className="min-w-[40px] rounded px-1 py-0.5 text-center text-[13.5px] tabular-nums text-stone-600 hover:bg-stone-100"
+                  className="min-w-[30px] rounded px-1 py-0.5 text-center text-[13px] tabular-nums text-stone-600 hover:bg-stone-100"
                 >
                   {mobilePadding}
                 </button>
@@ -342,7 +342,7 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({ isMobile }) => {
                   title="增大页面边距"
                   disabled={mobilePadding >= MAX_MOBILE_PADDING}
                   onClick={() => setMobilePadding(applyMobilePadding(mobilePadding + 2))}
-                  className="flex h-8 w-8 items-center justify-center rounded border border-stone-200 text-stone-600 transition-colors hover:bg-stone-100 disabled:opacity-35"
+                  className="flex h-7 w-7 items-center justify-center rounded border border-stone-200 text-stone-600 transition-colors hover:bg-stone-100 disabled:opacity-35"
                 >
                   <Plus size={14} />
                 </button>

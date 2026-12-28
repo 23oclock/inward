@@ -232,7 +232,13 @@ export function findRootNodeByTitle(
 export function ensureRootNode(
   db: InwardDB,
   title: string,
-  options?: { isJournal?: boolean; journalDate?: string; id?: string; firstChildId?: string },
+  options?: {
+    isJournal?: boolean;
+    journalDate?: string;
+    id?: string;
+    firstChildId?: string;
+    initialTimestamp?: number;
+  },
 ): { db: InwardDB; node: InwardNode } {
   const trimmed = title.trim();
   const existing = findRootNodeByTitle(db, trimmed);
@@ -241,13 +247,14 @@ export function ensureRootNode(
   }
 
   const now = Date.now();
+  const ts = options?.initialTimestamp ?? now;
   const rootId =
     options?.id && !db.nodes[options.id] ? options.id : createId();
   const firstChildId =
     options?.firstChildId && !db.nodes[options.firstChildId]
       ? options.firstChildId
       : createId();
-  const firstChild = makeChildNode(rootId, rootId, '', now, firstChildId);
+  const firstChild = makeChildNode(rootId, rootId, '', ts, firstChildId);
 
   const rootNode: InwardNode = {
     id: rootId,
@@ -263,8 +270,8 @@ export function ensureRootNode(
     nodeRefs: extractBlockRefs(trimmed),
     tags: extractTags(trimmed),
     properties: {},
-    createdAt: now,
-    updatedAt: now,
+    createdAt: ts,
+    updatedAt: ts,
     deletedAt: null,
   };
 
@@ -290,12 +297,13 @@ export function ensureJournalNode(
   );
   if (existing) return { db, node: existing };
 
-  // Deterministic IDs prevent duplicate journals when two offline devices open the same day
+  // Deterministic IDs & low initial timestamp prevent duplicate journals or empty placeholders overwriting real edits
   return ensureRootNode(db, dateStr, {
     isJournal: true,
     journalDate: dateStr,
     id: `journal_${dateStr}`,
     firstChildId: `journal_init_${dateStr}`,
+    initialTimestamp: 1,
   });
 }
 

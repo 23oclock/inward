@@ -86,6 +86,20 @@ export function mergeInwardDB(local: InwardDB, remote: InwardDB): MergeResult {
   let changedRemote = false;
   let mergedCount = 0;
 
+  const isUntouchedEmpty = (n: InwardNode | undefined): boolean =>
+    Boolean(
+      n &&
+        !n.deletedAt &&
+        n.content.trim() === '' &&
+        n.children.length === 0 &&
+        n.tags.length === 0 &&
+        !n.viewConfig &&
+        Object.keys(n.properties ?? {}).length === 0,
+    );
+
+  const isUntouchedJournalInit = (n: InwardNode | undefined): boolean =>
+    Boolean(n && n.id.startsWith('journal_init_') && isUntouchedEmpty(n));
+
   const allNodeIds = new Set([
     ...Object.keys(local.nodes),
     ...Object.keys(remote.nodes),
@@ -102,7 +116,16 @@ export function mergeInwardDB(local: InwardDB, remote: InwardDB): MergeResult {
       changedLocal = true;
       mergedCount++;
     } else if (l && r) {
-      if (r.updatedAt > l.updatedAt) {
+      const lInit = isUntouchedJournalInit(l);
+      const rInit = isUntouchedJournalInit(r);
+      if (lInit && !rInit) {
+        nextNodes[id] = r.collapsed === l.collapsed ? r : { ...r, collapsed: l.collapsed };
+        changedLocal = true;
+        mergedCount++;
+      } else if (rInit && !lInit) {
+        nextNodes[id] = l;
+        changedRemote = true;
+      } else if (r.updatedAt > l.updatedAt) {
         nextNodes[id] = r.collapsed === l.collapsed ? r : { ...r, collapsed: l.collapsed };
         changedLocal = true;
         mergedCount++;
@@ -185,17 +208,7 @@ export function mergeInwardDB(local: InwardDB, remote: InwardDB): MergeResult {
   }
 
   // Deduplicate active journals sharing the same journalDate (e.g. legacy random IDs created offline)
-  const isUntouchedEmpty = (n: InwardNode | undefined): boolean =>
-    Boolean(
-      n &&
-        !n.deletedAt &&
-        n.content.trim() === '' &&
-        n.children.length === 0 &&
-        n.tags.length === 0 &&
-        !n.viewConfig &&
-        Object.keys(n.properties ?? {}).length === 0,
-    );
-
+  // and prune redundant untouched journal_init_* placeholders when real content exists
   const rewriteSubtreeRootId = (nodeId: string, newRootId: string, ts: number) => {
     const stack = [nodeId];
     const visited = new Set<string>();
@@ -222,7 +235,34 @@ export function mergeInwardDB(local: InwardDB, remote: InwardDB): MergeResult {
   }
 
   for (const [dateStr, group] of journalsByDate.entries()) {
-    if (group.length <= 1) continue;
+    const now = Date.now();
+    if (group.length === 1) {
+      const survivor = group[0];
+      const activeKids = survivor.children.filter((cid) => nextNodes[cid] && !nextNodes[cid].deletedAt);
+      const hasNonEmpty = activeKids.some((cid) => !isUntouchedEmpty(nextNodes[cid]));
+      if (hasNonEmpty) {
+        const redundantInits = activeKids.filter((cid) => isUntouchedJournalInit(nextNodes[cid]));
+        if (redundantInits.length > 0) {
+          const redundantSet = new Set(redundantInits);
+          for (const cid of redundantInits) {
+            const child = nextNodes[cid];
+            nextNodes[cid] = {
+              ...child,
+              deletedAt: now,
+              updatedAt: Math.max(child.updatedAt, now),
+            };
+          }
+          nextNodes[survivor.id] = {
+            ...survivor,
+            children: activeKids.filter((cid) => !redundantSet.has(cid)),
+            updatedAt: Math.max(survivor.updatedAt, now),
+          };
+          changedLocal = true;
+          changedRemote = true;
+        }
+      }
+      continue;
+    }
     const canonicalId = `journal_${dateStr}`;
     group.sort((a, b) => {
       if (a.id === canonicalId) return -1;
@@ -230,7 +270,6 @@ export function mergeInwardDB(local: InwardDB, remote: InwardDB): MergeResult {
       return a.createdAt - b.createdAt || a.id.localeCompare(b.id);
     });
 
-    const now = Date.now();
     const survivor = group[0];
     const mergedChildren = [...survivor.children];
     const seenChildIds = new Set(mergedChildren);

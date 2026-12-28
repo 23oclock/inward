@@ -1378,3 +1378,59 @@ test('mergeInwardDB preserves local collapsed view state across identical-timest
   assert.equal(newerMerge.db.nodes[parentId].content, 'Parent Edited Remotely');
   assert.equal(newerMerge.db.nodes[parentId].collapsed, true);
 });
+
+test('sync does not resurrect or keep redundant journal_init empty placeholder nodes', () => {
+  // 1) Deleted journal_init placeholder must NOT be resurrected when another device opens the day fresh
+  const devAInit = ensureJournalNode(createEmptyDB(), '2026-12-28');
+  let dbA = createChildNode(devAInit.db, devAInit.node.id, '今日正文').db;
+  dbA = deleteNode(dbA, 'journal_init_2026-12-28').db;
+
+  const devBInit = ensureJournalNode(createEmptyDB(), '2026-12-28');
+  const merged1 = mergeInwardDB(devBInit.db, dbA);
+  const j1 = merged1.db.nodes['journal_2026-12-28'];
+  assert.equal(j1.children.length, 1);
+  assert.equal(merged1.db.nodes[j1.children[0]]?.content, '今日正文');
+  assert.ok(merged1.db.nodes['journal_init_2026-12-28']?.deletedAt);
+
+  // 2) Legacy untouched journal_init with a newer timestamp must NOT overwrite an edited journal_init
+  let editedA = ensureJournalNode(createEmptyDB(), '2026-12-28').db;
+  editedA = updateNodeContent(editedA, 'journal_init_2026-12-28', '早间计划');
+  const staleFreshB = ensureJournalNode(createEmptyDB(), '2026-12-28').db;
+  staleFreshB.nodes['journal_init_2026-12-28'] = {
+    ...staleFreshB.nodes['journal_init_2026-12-28'],
+    updatedAt: editedA.nodes['journal_init_2026-12-28'].updatedAt + 60_000,
+  };
+  const merged2 = mergeInwardDB(editedA, staleFreshB);
+  assert.equal(merged2.db.nodes['journal_init_2026-12-28']?.content, '早间计划');
+
+  // 3) Two offline devices scaffold the same day and add real notes via createChildNode -> redundant init pruned
+  const offA = createChildNode(
+    ensureJournalNode(createEmptyDB(), '2026-12-28').db,
+    'journal_2026-12-28',
+    '电脑记录',
+  ).db;
+  const offB = createChildNode(
+    ensureJournalNode(createEmptyDB(), '2026-12-28').db,
+    'journal_2026-12-28',
+    '手机记录',
+  ).db;
+  const merged3 = mergeInwardDB(offA, offB);
+  const j3Texts = merged3.db.nodes['journal_2026-12-28'].children.map(
+    (id) => merged3.db.nodes[id]?.content,
+  );
+  assert.deepEqual(j3Texts.sort(), ['手机记录', '电脑记录']);
+
+  // 4) Two completely empty journals keep the single journal_init placeholder so the day remains editable
+  const emptyA = ensureJournalNode(createEmptyDB(), '2026-12-28').db;
+  const emptyB = ensureJournalNode(createEmptyDB(), '2026-12-28').db;
+  const mergedEmpty = mergeInwardDB(emptyA, emptyB);
+  assert.deepEqual(mergedEmpty.db.nodes['journal_2026-12-28'].children, ['journal_init_2026-12-28']);
+
+  // 5) User-created empty blocks (non-journal_init ID) alongside real notes are preserved
+  const withUserEmpty = createChildNode(offA, 'journal_2026-12-28', '').db;
+  const mergedUserEmpty = mergeInwardDB(withUserEmpty, offB);
+  const j5Texts = mergedUserEmpty.db.nodes['journal_2026-12-28'].children.map(
+    (id) => mergedUserEmpty.db.nodes[id]?.content,
+  );
+  assert.deepEqual(j5Texts.sort(), ['', '手机记录', '电脑记录']);
+});
