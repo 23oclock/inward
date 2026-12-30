@@ -16,6 +16,7 @@ import {
   getFavoritedNodes,
   getNodeDisplayTitle,
   getNonJournalRootNodes,
+  getTodayDateString,
 } from '@inward/core';
 import { useInwardStore } from './store/useInwardStore';
 import { PageEditorView } from './components/PageEditorView';
@@ -27,6 +28,7 @@ import { TrashModal } from './components/TrashModal';
 import { SyncModal } from './components/SyncModal';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { UpdateModal } from './components/UpdateModal';
+import { ReminderBanner } from './components/ReminderBanner';
 import { RightSidebar } from './components/RightSidebar';
 import { RichInlineContent } from './components/RichInlineContent';
 import { SettingsMenu } from './components/SettingsMenu';
@@ -43,6 +45,15 @@ import {
 } from './utils/shortcuts';
 import { saveImageAsset } from './utils/assetStore';
 import { drainNativeQuickCaptures } from './utils/nativeStorage';
+import {
+  type DueReminderItem,
+  collectDueReminders,
+  collectUpcomingReminders,
+  markReminderFired,
+  playReminderChime,
+  showDesktopNotification,
+} from './utils/taskReminders';
+import { hasAndroidNativeUpdater } from './utils/appUpdater';
 import {
   applyFontSize,
   applyMobilePadding,
@@ -99,6 +110,7 @@ export const App: React.FC = () => {
     const saved = Number(window.localStorage.getItem('inward_left_sidebar_width'));
     return Number.isFinite(saved) && saved >= 180 && saved <= 420 ? saved : 224;
   });
+  const [dueReminders, setDueReminders] = useState<DueReminderItem[]>([]);
   const [windowWidth, setWindowWidth] = useState(
     typeof window !== 'undefined' ? window.innerWidth : 1200,
   );
@@ -202,6 +214,56 @@ export const App: React.FC = () => {
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, [ready]);
+
+  // Task reminder polling (in-app banner + chime + desktop OS notification)
+  useEffect(() => {
+    if (!ready) return;
+    const checkReminders = () => {
+      const latestDb = useInwardStore.getState().db;
+      const due = collectDueReminders(latestDb);
+      if (due.length === 0) return;
+
+      for (const item of due) {
+        markReminderFired(item.nodeId, item.triggerAt);
+        if (!hasAndroidNativeUpdater()) {
+          showDesktopNotification(item, () => {
+            const st = useInwardStore.getState();
+            st.openPageById(item.rootId);
+            st.selectBlock(item.nodeId);
+          });
+        }
+      }
+      playReminderChime();
+      setDueReminders((prev) => {
+        const seen = new Set(prev.map((p) => `${p.nodeId}@${p.triggerAt}`));
+        const additions = due.filter((d) => !seen.has(`${d.nodeId}@${d.triggerAt}`));
+        return additions.length > 0 ? [...prev, ...additions].slice(-4) : prev;
+      });
+    };
+
+    checkReminders();
+    const timer = setInterval(checkReminders, 15000);
+    const onVis = () => {
+      if (document.visibilityState === 'visible') checkReminders();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [ready]);
+
+  // Sync upcoming task reminders to Android native AlarmManager
+  useEffect(() => {
+    if (!ready) return;
+    const syncNative = window.InwardAndroid?.syncTaskReminders;
+    if (!syncNative) return;
+    const timer = setTimeout(() => {
+      const upcoming = collectUpcomingReminders(db);
+      syncNative(JSON.stringify(upcoming));
+    }, 500);
+    return () => clearTimeout(timer);
+  }, [ready, db.nodes]);
 
   useEffect(() => {
     const onResize = () => setWindowWidth(window.innerWidth);
@@ -1641,6 +1703,49 @@ export const App: React.FC = () => {
       <SyncModal />
       <ShortcutsModal />
       <UpdateModal />
+      <ReminderBanner
+        items={dueReminders}
+        isMobile={isMobile}
+        onLocate={(item) => {
+          setDueReminders((prev) =>
+            prev.filter(
+              (r) => !(r.nodeId === item.nodeId && r.triggerAt === item.triggerAt),
+            ),
+          );
+          openPageById(item.rootId);
+          selectBlock(item.nodeId);
+        }}
+        onComplete={(item) => {
+          setDueReminders((prev) =>
+            prev.filter(
+              (r) => !(r.nodeId === item.nodeId && r.triggerAt === item.triggerAt),
+            ),
+          );
+          useInwardStore.getState().setTaskStatus(item.nodeId, 'DONE');
+        }}
+        onSnooze10m={(item) => {
+          setDueReminders((prev) =>
+            prev.filter(
+              (r) => !(r.nodeId === item.nodeId && r.triggerAt === item.triggerAt),
+            ),
+          );
+          const nextDt = new Date(Date.now() + 10 * 60_000);
+          const dateStr = getTodayDateString(nextDt);
+          const hh = String(nextDt.getHours()).padStart(2, '0');
+          const mm = String(nextDt.getMinutes()).padStart(2, '0');
+          useInwardStore.getState().updateTaskMeta(item.nodeId, {
+            scheduled: `${dateStr} ${hh}:${mm}`,
+            reminderOffset: 0,
+          });
+        }}
+        onDismiss={(item) => {
+          setDueReminders((prev) =>
+            prev.filter(
+              (r) => !(r.nodeId === item.nodeId && r.triggerAt === item.triggerAt),
+            ),
+          );
+        }}
+      />
 
       {toastMessage &&
         (toastAction ? (

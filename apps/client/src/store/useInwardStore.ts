@@ -78,6 +78,7 @@ import {
   outdentNode,
   parseMarkdownToSubtrees,
   promoteNodeToRoot,
+  pruneEmptyPastJournals,
   purgeNode,
   removeNodeProperty,
   removeNodeTag,
@@ -345,6 +346,7 @@ interface InwardState {
       scheduled?: string | null;
       deadline?: string | null;
       priority?: TaskPriority | null;
+      reminderOffset?: number | null;
     },
   ) => void;
   quickAddTask: (
@@ -565,8 +567,9 @@ export const useInwardStore = create<InwardState>((set, get) => {
             ? normalizeInwardDB(loaded)
             : createEmptyDB();
         db = ensureSystemViewNodes(db);
-        const todayRes = ensureJournalNode(db, getTodayDateString());
-        db = todayRes.db;
+        const todayStr = getTodayDateString();
+        const todayRes = ensureJournalNode(db, todayStr);
+        db = pruneEmptyPastJournals(todayRes.db, todayStr).db;
         await storage.save(db);
         const initialLoc: NavLocation = {
           viewMode: 'journals',
@@ -961,10 +964,17 @@ export const useInwardStore = create<InwardState>((set, get) => {
           : { db: latestLocal, changedLocal: false, changedRemote: false, mergedCount: 0 };
 
         if (res.changedLocal || finalMerged.changedLocal) {
-          const safeDb = ensureJournalNode(
+          const todayStr = getTodayDateString();
+          const ensuredDb = ensureJournalNode(
             ensureSystemViewNodes(finalMerged.db),
-            getTodayDateString(),
+            todayStr,
           ).db;
+          const latestState = get();
+          const protectedIds =
+            latestState.viewMode === 'page' && latestState.activePageId
+              ? new Set([latestState.activePageId])
+              : undefined;
+          const safeDb = pruneEmptyPastJournals(ensuredDb, todayStr, protectedIds).db;
           set({
             db: safeDb,
             syncConfig: updatedCfg,
@@ -2441,8 +2451,32 @@ export const useInwardStore = create<InwardState>((set, get) => {
         soleChild.tags.length === 0 &&
         Object.keys(soleChild.properties || {}).length === 0
       ) {
-        targetId = soleChild.id;
-        nextDb = updateNodeContent(nextDb, targetId, finalContent);
+        if (soleChild.id.startsWith('journal_init_')) {
+          const created = makeChildNode(targetRootId, parent.id, finalContent, now);
+          targetId = created.id;
+          nextDb = {
+            ...nextDb,
+            nodes: {
+              ...nextDb.nodes,
+              [soleChild.id]: {
+                ...soleChild,
+                deletedAt: now,
+                autoPruned: true,
+                updatedAt: now,
+              },
+              [parent.id]: {
+                ...parent,
+                collapsed: false,
+                children: parent.children.map((cid) => (cid === soleChild.id ? created.id : cid)),
+                updatedAt: now,
+              },
+              [created.id]: created,
+            },
+          };
+        } else {
+          targetId = soleChild.id;
+          nextDb = updateNodeContent(nextDb, targetId, finalContent);
+        }
       } else {
         const created = makeChildNode(targetRootId, parent.id, finalContent, now);
         targetId = created.id;
@@ -2994,8 +3028,32 @@ export const useInwardStore = create<InwardState>((set, get) => {
         soleChild.tags.length === 0 &&
         Object.keys(soleChild.properties || {}).length === 0
       ) {
-        targetId = soleChild.id;
-        nextDb = updateNodeContent(nextDb, targetId, finalContent);
+        if (soleChild.id.startsWith('journal_init_')) {
+          const now = Date.now();
+          const created = makeChildNode(journal.id, journal.id, finalContent, now);
+          targetId = created.id;
+          nextDb = {
+            ...nextDb,
+            nodes: {
+              ...nextDb.nodes,
+              [soleChild.id]: {
+                ...soleChild,
+                deletedAt: now,
+                autoPruned: true,
+                updatedAt: now,
+              },
+              [journal.id]: {
+                ...journal,
+                children: journal.children.map((cid) => (cid === soleChild.id ? created.id : cid)),
+                updatedAt: now,
+              },
+              [created.id]: created,
+            },
+          };
+        } else {
+          targetId = soleChild.id;
+          nextDb = updateNodeContent(nextDb, targetId, finalContent);
+        }
       } else {
         const now = Date.now();
         const created = makeChildNode(journal.id, journal.id, finalContent, now);
@@ -3069,8 +3127,31 @@ export const useInwardStore = create<InwardState>((set, get) => {
           soleChild.tags.length === 0 &&
           Object.keys(soleChild.properties || {}).length === 0
         ) {
-          targetId = soleChild.id;
-          nextDb = updateNodeContent(nextDb, targetId, trimmed);
+          if (soleChild.id.startsWith('journal_init_')) {
+            const created = makeChildNode(journal.id, journal.id, trimmed, now);
+            targetId = created.id;
+            nextDb = {
+              ...nextDb,
+              nodes: {
+                ...nextDb.nodes,
+                [soleChild.id]: {
+                  ...soleChild,
+                  deletedAt: now,
+                  autoPruned: true,
+                  updatedAt: now,
+                },
+                [journal.id]: {
+                  ...journal,
+                  children: journal.children.map((cid) => (cid === soleChild.id ? created.id : cid)),
+                  updatedAt: Math.max(journal.updatedAt, now),
+                },
+                [created.id]: created,
+              },
+            };
+          } else {
+            targetId = soleChild.id;
+            nextDb = updateNodeContent(nextDb, targetId, trimmed);
+          }
         } else {
           const created = makeChildNode(journal.id, journal.id, trimmed, now);
           targetId = created.id;

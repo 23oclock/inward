@@ -85,6 +85,78 @@ export function getTodayDateString(date = new Date()): string {
   return `${y}-${m}-${d}`;
 }
 
+export function extractDatePart(value?: string | null): string {
+  if (!value) return '';
+  const m = value.trim().match(/^(\d{4}-\d{2}-\d{2})/);
+  return m ? m[1] : '';
+}
+
+export function extractTimePart(value?: string | null): string {
+  if (!value) return '';
+  const m = value.trim().match(/^\d{4}-\d{2}-\d{2}\s+(\d{2}:\d{2})$/);
+  return m ? m[1] : '';
+}
+
+export function combineDateAndTime(
+  datePart?: string | null,
+  timePart?: string | null,
+): string | null {
+  const d = extractDatePart(datePart);
+  if (!d) return null;
+  const t = (timePart || '').trim();
+  if (/^\d{2}:\d{2}$/.test(t)) {
+    return `${d} ${t}`;
+  }
+  return d;
+}
+
+export function parseScheduleTimestamp(
+  value?: string | null,
+  defaultTimeIfDateOnly = '09:00',
+): number | null {
+  const d = extractDatePart(value);
+  if (!d) return null;
+  const [y, m, day] = d.split('-').map(Number);
+  const t = extractTimePart(value) || defaultTimeIfDateOnly;
+  const [hh, mm] = t.split(':').map(Number);
+  if (
+    !Number.isFinite(y) ||
+    !Number.isFinite(m) ||
+    !Number.isFinite(day) ||
+    !Number.isFinite(hh) ||
+    !Number.isFinite(mm)
+  ) {
+    return null;
+  }
+  return new Date(y, m - 1, day, hh, mm, 0, 0).getTime();
+}
+
+export function computeReminderTimestamp(
+  scheduled?: string | null,
+  reminderOffset?: number | null,
+): number | null {
+  if (typeof reminderOffset !== 'number' || !Number.isFinite(reminderOffset) || reminderOffset < 0) {
+    return null;
+  }
+  const baseMs = parseScheduleTimestamp(scheduled);
+  if (baseMs === null) return null;
+  return baseMs - reminderOffset * 60_000;
+}
+
+export function isScheduleOverdue(
+  value?: string | null,
+  now = new Date(),
+): boolean {
+  const d = extractDatePart(value);
+  if (!d) return false;
+  const t = extractTimePart(value);
+  if (t) {
+    const ts = parseScheduleTimestamp(value);
+    return ts !== null && ts < now.getTime();
+  }
+  return d < getTodayDateString(now);
+}
+
 export function formatJournalDisplayTitle(dateStr: string): string {
   const [y, m, d] = dateStr.split('-').map(Number);
   if (!y || !m || !d) return dateStr;
@@ -1263,6 +1335,7 @@ export function updateNodeTaskMeta(
     scheduled?: string | null;
     deadline?: string | null;
     priority?: TaskPriority | null;
+    reminderOffset?: number | null;
   },
 ): InwardDB {
   const node = db.nodes[nodeId];
@@ -1277,6 +1350,23 @@ export function updateNodeTaskMeta(
     nextContent = setTaskStatusInContent(node.content, 'TODO');
   }
 
+  const nextScheduled =
+    meta.scheduled !== undefined ? meta.scheduled : (node.scheduled ?? null);
+  let nextReminderOffset: number | null;
+  if (meta.reminderOffset !== undefined) {
+    nextReminderOffset = meta.reminderOffset;
+  } else if (!nextScheduled) {
+    nextReminderOffset = null;
+  } else if (
+    extractTimePart(nextScheduled) &&
+    node.reminderOffset === undefined &&
+    !extractTimePart(node.scheduled)
+  ) {
+    nextReminderOffset = 0;
+  } else {
+    nextReminderOffset = node.reminderOffset ?? null;
+  }
+
   const nextTags = mergeStructuredTags(node.tags, node.content, nextContent);
   return {
     ...db,
@@ -1288,9 +1378,10 @@ export function updateNodeTaskMeta(
         refs: mergeRefsWithTags(nextContent, nextTags),
         nodeRefs: extractBlockRefs(nextContent),
         tags: nextTags,
-        scheduled: meta.scheduled !== undefined ? meta.scheduled : node.scheduled ?? null,
+        scheduled: nextScheduled,
         deadline: meta.deadline !== undefined ? meta.deadline : node.deadline ?? null,
         priority: meta.priority !== undefined ? meta.priority : node.priority ?? null,
+        reminderOffset: nextReminderOffset,
         updatedAt: now,
       },
     },
@@ -1345,8 +1436,7 @@ export function getGtdTasks(
     const isOverdue = Boolean(
       status !== 'DONE' &&
         status !== 'CANCELED' &&
-        ((node.scheduled && node.scheduled < todayStr) ||
-          (node.deadline && node.deadline < todayStr)),
+        (isScheduleOverdue(node.scheduled) || isScheduleOverdue(node.deadline)),
     );
 
     const item: GtdTaskItem = {
@@ -1369,12 +1459,13 @@ export function getGtdTasks(
       continue;
     }
 
+    const schedDate = extractDatePart(node.scheduled);
+    const deadDate = extractDatePart(node.deadline);
     const dueTodayOrOverdue = Boolean(
-      isOverdue || node.scheduled === todayStr || node.deadline === todayStr,
+      isOverdue || schedDate === todayStr || deadDate === todayStr,
     );
     const hasFutureSchedule = Boolean(
-      (node.scheduled && node.scheduled > todayStr) ||
-        (node.deadline && node.deadline > todayStr),
+      (schedDate && schedDate > todayStr) || (deadDate && deadDate > todayStr),
     );
 
     if (dueTodayOrOverdue) {
@@ -1586,12 +1677,102 @@ export function mergeNodeWithPrev(
   };
 }
 
+export function pruneEmptyPastJournals(
+  db: InwardDB,
+  todayStr = getTodayDateString(),
+  protectedIds?: Set<string>,
+): { db: InwardDB; prunedIds: string[] } {
+  const backlinkedTitles = new Set<string>();
+  for (const n of Object.values(db.nodes)) {
+    if (n.deletedAt) continue;
+    for (const ref of n.refs) {
+      backlinkedTitles.add(ref);
+    }
+  }
+
+  let nextNodes: Record<string, InwardNode> | null = null;
+  const prunedIds: string[] = [];
+  const now = Date.now();
+
+  for (const j of Object.values(db.nodes)) {
+    if (
+      j.deletedAt ||
+      j.parentId !== null ||
+      !j.isJournal ||
+      !j.journalDate ||
+      j.journalDate >= todayStr
+    ) {
+      continue;
+    }
+    if (
+      protectedIds?.has(j.id) ||
+      j.favorited ||
+      j.viewConfig ||
+      j.tags.length > 0 ||
+      Object.keys(j.properties || {}).length > 0 ||
+      (j.normalizedTitle && backlinkedTitles.has(j.normalizedTitle))
+    ) {
+      continue;
+    }
+
+    const activeKids = j.children
+      .map((cid) => db.nodes[cid])
+      .filter((c): c is InwardNode => Boolean(c && !c.deletedAt));
+
+    const hasMeaningfulChild = activeKids.some(
+      (c) =>
+        c.content.trim() !== '' ||
+        c.children.length > 0 ||
+        c.tags.length > 0 ||
+        Boolean(c.viewConfig) ||
+        Boolean(c.scheduled) ||
+        Boolean(c.deadline) ||
+        Boolean(c.priority) ||
+        Object.keys(c.properties || {}).length > 0,
+    );
+    if (hasMeaningfulChild) continue;
+
+    if (!nextNodes) nextNodes = { ...db.nodes };
+    for (const child of activeKids) {
+      nextNodes[child.id] = {
+        ...child,
+        deletedAt: now,
+        autoPruned: true,
+        updatedAt: Math.max(child.updatedAt, now),
+      };
+    }
+    nextNodes[j.id] = {
+      ...j,
+      children: [],
+      deletedAt: now,
+      autoPruned: true,
+      updatedAt: Math.max(j.updatedAt, now),
+    };
+    prunedIds.push(j.id);
+  }
+
+  if (!nextNodes) {
+    return { db, prunedIds: [] };
+  }
+  return {
+    db: { ...db, nodes: nextNodes },
+    prunedIds,
+  };
+}
+
 export function getTrashItems(db: InwardDB): TrashSummary {
   const roots: TrashedNodeItem[] = [];
   const children: TrashedNodeItem[] = [];
 
   for (const n of Object.values(db.nodes)) {
-    if (!n.deletedAt) continue;
+    if (!n.deletedAt || n.autoPruned) continue;
+    if (
+      n.id.startsWith('journal_init_') &&
+      n.content.trim().length === 0 &&
+      n.children.length === 0
+    ) {
+      continue;
+    }
 
     if (n.parentId === null) {
       let meaningfulChildren = 0;

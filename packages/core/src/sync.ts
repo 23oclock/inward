@@ -98,7 +98,20 @@ export function mergeInwardDB(local: InwardDB, remote: InwardDB): MergeResult {
     );
 
   const isUntouchedJournalInit = (n: InwardNode | undefined): boolean =>
-    Boolean(n && n.id.startsWith('journal_init_') && isUntouchedEmpty(n));
+    Boolean(n?.id?.startsWith('journal_init_') && isUntouchedEmpty(n));
+
+  const isEmptyJournalInit = (n: InwardNode | undefined): boolean =>
+    Boolean(
+      n?.id?.startsWith('journal_init_') &&
+        n.content.trim() === '' &&
+        n.children.length === 0 &&
+        n.tags.length === 0 &&
+        !n.viewConfig &&
+        Object.keys(n.properties ?? {}).length === 0,
+    );
+
+  const hasRealJournalInitData = (n: InwardNode | undefined): boolean =>
+    Boolean(n?.id?.startsWith('journal_init_') && !isEmptyJournalInit(n));
 
   const allNodeIds = new Set([
     ...Object.keys(local.nodes),
@@ -116,9 +129,20 @@ export function mergeInwardDB(local: InwardDB, remote: InwardDB): MergeResult {
       changedLocal = true;
       mergedCount++;
     } else if (l && r) {
+      const lEmptyInit = isEmptyJournalInit(l);
+      const rEmptyInit = isEmptyJournalInit(r);
+      const lRealInit = hasRealJournalInitData(l);
+      const rRealInit = hasRealJournalInitData(r);
       const lInit = isUntouchedJournalInit(l);
       const rInit = isUntouchedJournalInit(r);
-      if (lInit && !rInit) {
+      if (lEmptyInit && rRealInit) {
+        nextNodes[id] = r.collapsed === l.collapsed ? r : { ...r, collapsed: l.collapsed };
+        changedLocal = true;
+        mergedCount++;
+      } else if (rEmptyInit && lRealInit) {
+        nextNodes[id] = l;
+        changedRemote = true;
+      } else if (lInit && !rInit) {
         nextNodes[id] = r.collapsed === l.collapsed ? r : { ...r, collapsed: l.collapsed };
         changedLocal = true;
         mergedCount++;
@@ -249,6 +273,7 @@ export function mergeInwardDB(local: InwardDB, remote: InwardDB): MergeResult {
             nextNodes[cid] = {
               ...child,
               deletedAt: now,
+              autoPruned: true,
               updatedAt: Math.max(child.updatedAt, now),
             };
           }

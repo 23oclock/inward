@@ -1,13 +1,17 @@
 import React, { useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
-import { Calendar, Clock, Flag, X } from 'lucide-react';
+import { Bell, Calendar, Clock, Flag, X } from 'lucide-react';
 import {
   type TaskPriority,
   type TodoStatus,
+  combineDateAndTime,
+  extractDatePart,
+  extractTimePart,
   getTodayDateString,
   parseTodoPrefix,
 } from '@inward/core';
 import { useInwardStore } from '../store/useInwardStore';
+import { requestReminderPermission } from '../utils/taskReminders';
 import { getZoomedViewportSize, toZoomedRect } from '../utils/uiPrefs';
 
 interface TaskMetaPopoverProps {
@@ -40,6 +44,15 @@ const PRIORITY_OPTIONS: Array<{ value: TaskPriority | null; label: string; color
   { value: 'medium', label: 'P2', color: 'text-amber-700' },
   { value: 'low', label: 'P3', color: 'text-stone-500' },
   { value: null, label: '无', color: 'text-stone-400' },
+];
+
+const REMINDER_OPTIONS: Array<{ value: number | null; label: string }> = [
+  { value: null, label: '关' },
+  { value: 0, label: '准时' },
+  { value: 5, label: '5分' },
+  { value: 15, label: '15分' },
+  { value: 30, label: '30分' },
+  { value: 60, label: '1时' },
 ];
 
 export const TaskMetaPopover: React.FC<TaskMetaPopoverProps> = ({
@@ -80,18 +93,20 @@ export const TaskMetaPopover: React.FC<TaskMetaPopoverProps> = ({
   const today = addDays(0);
   const tomorrow = addDays(1);
   const nextWeek = addDays(7);
+  const schedDate = extractDatePart(block.scheduled);
+  const schedTime = extractTimePart(block.scheduled);
 
   const popoverStyle: React.CSSProperties | undefined = anchorRect
     ? (() => {
         const rect = toZoomedRect(anchorRect);
         const vp = getZoomedViewportSize();
-        const estHeight = 220;
+        const estHeight = 258;
         const spaceBelow = vp.height - rect.bottom;
         const top =
           spaceBelow < estHeight && rect.top > estHeight
             ? Math.max(8, rect.top - estHeight)
             : rect.bottom + 4;
-        const left = Math.min(Math.max(8, rect.left), vp.width - 236);
+        const left = Math.min(Math.max(8, rect.left), vp.width - 260);
         return { top, left };
       })()
     : undefined;
@@ -109,7 +124,7 @@ export const TaskMetaPopover: React.FC<TaskMetaPopoverProps> = ({
           : `absolute z-40 ${
               placement === 'up' ? 'bottom-full mb-1.5' : 'top-full mt-1'
             } ${align === 'right' ? 'right-0' : 'left-0'}`
-      } w-[228px] rounded-lg border border-stone-200 bg-white p-2 text-[11px] shadow-lg`}
+      } w-[252px] rounded-lg border border-stone-200 bg-white p-2 text-[11px] shadow-lg`}
     >
       {/* Compact status pills */}
       <div className="flex flex-wrap gap-1 pb-2">
@@ -133,7 +148,7 @@ export const TaskMetaPopover: React.FC<TaskMetaPopoverProps> = ({
         })}
       </div>
 
-      {/* Scheduled date: quick presets + compact date input */}
+      {/* Scheduled date & minute-level time: quick presets + date + time inputs */}
       <div className="space-y-1 border-t border-stone-100 py-1.5">
         <div className="flex items-center gap-1">
           <Calendar size={11} className="shrink-0 text-stone-400" />
@@ -147,9 +162,13 @@ export const TaskMetaPopover: React.FC<TaskMetaPopoverProps> = ({
               <button
                 key={preset.label}
                 type="button"
-                onClick={() => updateTaskMeta(blockId, { scheduled: preset.val })}
+                onClick={() =>
+                  updateTaskMeta(blockId, {
+                    scheduled: combineDateAndTime(preset.val, schedTime),
+                  })
+                }
                 className={`rounded px-1.5 py-0.5 transition-colors ${
-                  block.scheduled === preset.val
+                  schedDate === preset.val
                     ? 'bg-amber-100 font-medium text-amber-900'
                     : 'bg-stone-100 text-stone-600 hover:bg-stone-200/80'
                 }`}
@@ -162,23 +181,74 @@ export const TaskMetaPopover: React.FC<TaskMetaPopoverProps> = ({
         <div className="flex items-center gap-1">
           <input
             type="date"
-            value={block.scheduled || ''}
-            onChange={(e) =>
-              updateTaskMeta(blockId, { scheduled: e.target.value || null })
-            }
+            value={schedDate}
+            onChange={(e) => {
+              const nextDate = e.target.value;
+              updateTaskMeta(blockId, {
+                scheduled: nextDate ? combineDateAndTime(nextDate, schedTime) : null,
+              });
+            }}
             className="min-w-0 flex-1 rounded border border-stone-200 px-1.5 py-0.5 text-[11px] text-stone-700 outline-none focus:border-amber-500"
+          />
+          <input
+            type="time"
+            value={schedTime}
+            title="设置具体时间（精确到分钟）"
+            onChange={(e) => {
+              const nextTime = e.target.value;
+              const baseDate = schedDate || today;
+              updateTaskMeta(blockId, {
+                scheduled: combineDateAndTime(baseDate, nextTime || null),
+              });
+              if (nextTime) {
+                void requestReminderPermission();
+              }
+            }}
+            className="w-[74px] shrink-0 rounded border border-stone-200 px-1 py-0.5 text-[11px] text-stone-700 outline-none focus:border-amber-500"
           />
           {block.scheduled && (
             <button
               type="button"
               title="清除计划日期"
-              onClick={() => updateTaskMeta(blockId, { scheduled: null })}
+              onClick={() =>
+                updateTaskMeta(blockId, { scheduled: null, reminderOffset: null })
+              }
               className="rounded p-0.5 text-stone-400 hover:bg-stone-100 hover:text-rose-600"
             >
               <X size={12} />
             </button>
           )}
         </div>
+        {schedDate && (
+          <div className="flex items-center gap-1 pt-0.5">
+            <Bell size={11} className="shrink-0 text-stone-400" />
+            <span className="shrink-0 text-stone-400">提醒</span>
+            <div className="ml-auto flex gap-0.5">
+              {REMINDER_OPTIONS.map((opt) => {
+                const active = (block.reminderOffset ?? null) === opt.value;
+                return (
+                  <button
+                    key={String(opt.value)}
+                    type="button"
+                    onClick={() => {
+                      updateTaskMeta(blockId, { reminderOffset: opt.value });
+                      if (opt.value !== null) {
+                        void requestReminderPermission();
+                      }
+                    }}
+                    className={`rounded px-1.5 py-0.5 transition-colors ${
+                      active
+                        ? 'bg-stone-900 font-medium text-white'
+                        : 'bg-stone-100 text-stone-600 hover:bg-stone-200/80'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Deadline: single horizontal row */}

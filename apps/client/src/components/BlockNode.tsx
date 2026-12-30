@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  Bell,
   Calendar,
   Check,
   CheckSquare,
@@ -31,6 +32,7 @@ import {
   getAncestors,
   getNodeDisplayTitle,
   getTodayDateString,
+  isScheduleOverdue,
   parseHeadingPrefix,
   parseTodoPrefix,
   searchNodesForRef,
@@ -2006,13 +2008,16 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                               todoStatus !== 'DONE' &&
                               todoStatus !== 'CANCELED' &&
                               todoStatus !== 'SOMEDAY' &&
-                              block.scheduled < getTodayDateString()
+                              isScheduleOverdue(block.scheduled)
                                 ? 'text-rose-600'
                                 : 'text-stone-400'
                             }`}
                           >
                             <Calendar size={11} />
                             <span>{block.scheduled.slice(5)}</span>
+                            {typeof block.reminderOffset === 'number' && (
+                              <Bell size={10} className="ml-0.5 text-amber-600" />
+                            )}
                           </span>
                         )}
                         {block.deadline && (
@@ -2037,7 +2042,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                               todoStatus !== 'DONE' &&
                               todoStatus !== 'CANCELED' &&
                               todoStatus !== 'SOMEDAY' &&
-                              block.deadline < getTodayDateString()
+                              isScheduleOverdue(block.deadline)
                                 ? 'text-rose-600'
                                 : 'text-amber-700/80'
                             }`}

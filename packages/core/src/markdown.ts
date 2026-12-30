@@ -94,6 +94,9 @@ function renderNodeLines(
   if (node.priority) {
     lines.push(`${indent}  priority:: ${node.priority}`);
   }
+  if (typeof node.reminderOffset === 'number') {
+    lines.push(`${indent}  reminder:: ${node.reminderOffset}`);
+  }
   if (node.favorited) {
     lines.push(`${indent}  favorited:: true`);
   }
@@ -306,9 +309,10 @@ export function importMarkdownIntoRoot(
       const prevId = stack[stack.length - 1].id;
       const prevNode = nextNodes[prevId];
       const trimmedLine = rawLine.trim();
-      const schedMatch = trimmedLine.match(/^SCHEDULED:\s*<(\d{4}-\d{2}-\d{2})>$/);
-      const deadMatch = trimmedLine.match(/^DEADLINE:\s*<(\d{4}-\d{2}-\d{2})>$/);
+      const schedMatch = trimmedLine.match(/^SCHEDULED:\s*<(\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2})?)>$/);
+      const deadMatch = trimmedLine.match(/^DEADLINE:\s*<(\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2})?)>$/);
       const prioMatch = trimmedLine.match(/^priority::\s*(high|medium|low)$/i);
+      const reminderMatch = trimmedLine.match(/^reminder::\s*(\d+)$/i);
       const propMatch = trimmedLine.match(/^([^\s:][^:]*)::\s*(.*)$/);
 
       if (schedMatch) {
@@ -319,6 +323,12 @@ export function importMarkdownIntoRoot(
         nextNodes[prevId] = {
           ...prevNode,
           priority: prioMatch[1].toLowerCase() as 'high' | 'medium' | 'low',
+          updatedAt: now,
+        };
+      } else if (reminderMatch) {
+        nextNodes[prevId] = {
+          ...prevNode,
+          reminderOffset: Number.parseInt(reminderMatch[1], 10),
           updatedAt: now,
         };
       } else if (propMatch) {
@@ -536,9 +546,10 @@ export function parseMarkdownToSubtrees(text: string): SerializedNodeSubtree[] {
     if (hasBulletLines && stack.length > 0) {
       const trimmed = rawLine.trim();
       const prev = stack[stack.length - 1].node;
-      const schedMatch = trimmed.match(/^SCHEDULED:\s*<(\d{4}-\d{2}-\d{2})>$/);
-      const deadMatch = trimmed.match(/^DEADLINE:\s*<(\d{4}-\d{2}-\d{2})>$/);
+      const schedMatch = trimmed.match(/^SCHEDULED:\s*<(\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2})?)>$/);
+      const deadMatch = trimmed.match(/^DEADLINE:\s*<(\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2})?)>$/);
       const prioMatch = trimmed.match(/^priority::\s*(high|medium|low)$/i);
+      const reminderMatch = trimmed.match(/^reminder::\s*(\d+)$/i);
       const tagsMatch = trimmed.match(/^tags::\s*(.*)$/i);
       const viewQueryMatch = trimmed.match(/^view-query::\s*(.*)$/i);
       const idOrFavMatch = trimmed.match(/^(?:id|favorited)::\s*(.*)$/i);
@@ -549,6 +560,8 @@ export function parseMarkdownToSubtrees(text: string): SerializedNodeSubtree[] {
         prev.deadline = deadMatch[1];
       } else if (prioMatch) {
         prev.priority = prioMatch[1].toLowerCase() as 'high' | 'medium' | 'low';
+      } else if (reminderMatch) {
+        prev.reminderOffset = Number.parseInt(reminderMatch[1], 10);
       } else if (tagsMatch) {
         const parsedTags = tagsMatch[1]
           .split(/[,，]/)

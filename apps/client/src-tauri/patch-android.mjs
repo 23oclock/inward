@@ -15,6 +15,10 @@ const writeFile = (filePath, content) => {
 // 1. MainActivity.kt (edge-to-edge WindowInsets + InwardAndroidBridge JS bridge for in-app APK updates)
 const mainActivityContent = `package app.inward.notes
 
+import android.Manifest
+import android.app.AlarmManager
+import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -28,9 +32,12 @@ import android.webkit.WebView
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -85,6 +92,84 @@ class InwardAndroidBridge(
   fun canInstallPackages(): Boolean {
     return Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
       activity.packageManager.canRequestPackageInstalls()
+  }
+
+  @JavascriptInterface
+  fun requestNotificationPermission() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      val granted = ContextCompat.checkSelfPermission(
+        activity,
+        Manifest.permission.POST_NOTIFICATIONS,
+      ) == PackageManager.PERMISSION_GRANTED
+      if (!granted) {
+        activity.runOnUiThread {
+          ActivityCompat.requestPermissions(
+            activity,
+            arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+            1001,
+          )
+        }
+      }
+    }
+  }
+
+  @JavascriptInterface
+  fun syncTaskReminders(remindersJson: String) {
+    try {
+      val alarmManager = activity.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+      val prefs = activity.getSharedPreferences("inward_reminders", Context.MODE_PRIVATE)
+      val prevCodes = prefs.getStringSet("active_codes", emptySet()) ?: emptySet()
+      for (codeStr in prevCodes) {
+        val code = codeStr.toIntOrNull() ?: continue
+        val cancelIntent = Intent(activity, TaskReminderReceiver::class.java)
+        val pi = PendingIntent.getBroadcast(
+          activity,
+          code,
+          cancelIntent,
+          PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
+        )
+        if (pi != null) {
+          alarmManager.cancel(pi)
+          pi.cancel()
+        }
+      }
+
+      val arr = JSONArray(remindersJson)
+      val nextCodes = HashSet<String>()
+      val now = System.currentTimeMillis()
+      for (i in 0 until arr.length()) {
+        val item = arr.optJSONObject(i) ?: continue
+        val id = item.optString("id", "")
+        val title = item.optString("title", "任务提醒")
+        val body = item.optString("body", "")
+        val triggerAt = item.optLong("triggerAt", 0L)
+        if (id.isEmpty() || triggerAt <= now) continue
+
+        val reqCode = (id.hashCode() and 0x7fffffff)
+        nextCodes.add(reqCode.toString())
+        val intent = Intent(activity, TaskReminderReceiver::class.java).apply {
+          putExtra("id", id)
+          putExtra("title", title)
+          putExtra("body", body)
+          putExtra("code", reqCode)
+        }
+        val pi = PendingIntent.getBroadcast(
+          activity,
+          reqCode,
+          intent,
+          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarmManager.canScheduleExactAlarms()
+        if (canExact) {
+          alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
+        } else {
+          alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
+        }
+      }
+      prefs.edit().putStringSet("active_codes", nextCodes).apply()
+    } catch (_: Exception) {
+      // ignore alarm scheduling errors
+    }
   }
 
   @JavascriptInterface
@@ -510,6 +595,70 @@ class QuickCaptureActivity : AppCompatActivity() {
 `;
 writeFile(path.join(javaPkgDir, 'QuickCaptureActivity.kt'), quickCaptureActivityContent);
 
+// 2b. TaskReminderReceiver.kt (background AlarmManager receiver for task reminders)
+writeFile(
+  path.join(javaPkgDir, 'TaskReminderReceiver.kt'),
+  `package app.inward.notes
+
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import androidx.core.app.NotificationCompat
+
+class TaskReminderReceiver : BroadcastReceiver() {
+  override fun onReceive(context: Context, intent: Intent) {
+    val title = intent.getStringExtra("title") ?: "任务提醒"
+    val body = intent.getStringExtra("body") ?: ""
+    val code = intent.getIntExtra("code", (System.currentTimeMillis() and 0x7fffffff).toInt())
+
+    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+    val channelId = "inward_task_reminders"
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      val ch = NotificationChannel(
+        channelId,
+        "任务提醒",
+        NotificationManager.IMPORTANCE_HIGH,
+      ).apply {
+        description = "Inward 任务计划时间到达提醒"
+        enableVibration(true)
+      }
+      nm.createNotificationChannel(ch)
+    }
+
+    val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)?.apply {
+      flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+    }
+    val pending = if (launchIntent != null) {
+      PendingIntent.getActivity(
+        context,
+        code,
+        launchIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+    } else {
+      null
+    }
+
+    val notification = NotificationCompat.Builder(context, channelId)
+      .setSmallIcon(R.mipmap.ic_launcher)
+      .setContentTitle("任务提醒 · $title")
+      .setContentText(body)
+      .setPriority(NotificationCompat.PRIORITY_HIGH)
+      .setDefaults(NotificationCompat.DEFAULT_ALL)
+      .setAutoCancel(true)
+      .apply { if (pending != null) setContentIntent(pending) }
+      .build()
+
+    nm.notify(code, notification)
+  }
+}
+`,
+);
+
 // 3. Shortcut icon & shortcuts.xml
 writeFile(
   path.join(androidDir, 'res', 'drawable', 'ic_shortcut_quick_capture.xml'),
@@ -632,6 +781,12 @@ if (fs.existsSync(manifestPath)) {
       '<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />',
     );
   }
+  if (!manifest.includes('android.permission.POST_NOTIFICATIONS')) {
+    manifest = manifest.replace(
+      '<uses-permission android:name="android.permission.INTERNET" />',
+      '<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
+    );
+  }
   if (!manifest.includes('android:windowSoftInputMode')) {
     manifest = manifest.replace(
       'android:name=".MainActivity"',
@@ -665,6 +820,16 @@ if (fs.existsSync(manifestPath)) {
         <provider`,
     );
   }
+  if (!manifest.includes('android:name=".TaskReminderReceiver"')) {
+    manifest = manifest.replace(
+      '        <provider',
+      `        <receiver
+            android:name=".TaskReminderReceiver"
+            android:exported="false" />
+
+        <provider`,
+    );
+  }
   fs.writeFileSync(manifestPath, manifest, 'utf8');
 }
 
@@ -675,6 +840,7 @@ writeFile(
     @android.webkit.JavascriptInterface <methods>;
 }
 -keep class app.inward.notes.QuickCaptureActivity { *; }
+-keep class app.inward.notes.TaskReminderReceiver { *; }
 `,
 );
 

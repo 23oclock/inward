@@ -92,11 +92,15 @@ export interface InwardNode {
   scheduled?: string | null;
   deadline?: string | null;
   priority?: TaskPriority | null;
+  /** Minutes before `scheduled` to trigger reminder (0 = on time, null = off) */
+  reminderOffset?: number | null;
   completedAt?: number | null;
 
   createdAt: number;
   updatedAt: number;
   deletedAt?: number | null;
+  /** Marks auto-pruned empty placeholders/journals so Trash stays clean */
+  autoPruned?: boolean;
 }
 
 export type FilterOperator =
@@ -210,6 +214,7 @@ export interface SerializedNodeSubtree {
   scheduled?: string | null;
   deadline?: string | null;
   priority?: TaskPriority | null;
+  reminderOffset?: number | null;
   properties?: Record<string, PropertyValue>;
   viewConfig?: NodeViewConfig;
   children: SerializedNodeSubtree[];

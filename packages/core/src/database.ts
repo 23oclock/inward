@@ -27,6 +27,7 @@ import {
   getSubtaskProgress,
   getTodayDateString,
   isJournalNode,
+  isScheduleOverdue,
   makeChildNode,
 } from './engine.ts';
 import {
@@ -1963,6 +1964,14 @@ export function matchesFilterRule(
       }
       return false;
     }
+    if (
+      (rule.field === '$scheduled' || rule.field === '$deadline') &&
+      typeof val === 'string' &&
+      typeof target === 'string' &&
+      /^\d{4}-\d{2}-\d{2}$/.test(target.trim())
+    ) {
+      return val.slice(0, 10) === target.trim();
+    }
     if (typeof val === 'string' && typeof target === 'string') {
       return normalizeTitle(val) === normalizeTitle(target);
     }
@@ -2163,8 +2172,7 @@ export function buildTableRow(
     status &&
       status !== 'DONE' &&
       status !== 'CANCELED' &&
-      ((node.scheduled && node.scheduled < todayStr) ||
-        (node.deadline && node.deadline < todayStr)),
+      (isScheduleOverdue(node.scheduled) || isScheduleOverdue(node.deadline)),
   );
 
   const m = metrics ?? buildNodeMetrics(db);

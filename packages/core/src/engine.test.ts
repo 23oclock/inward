@@ -4,7 +4,9 @@ import {
   addNodeTag,
   applySyncDelta,
   collectReferencedAssetIds,
+  combineDateAndTime,
   computeDeltaSince,
+  computeReminderTimestamp,
   createChildNode,
   createEmptyDB,
   createId,
@@ -44,6 +46,7 @@ import {
   indentNode,
   insertNodeSubtrees,
   isLocalAssetSrc,
+  isScheduleOverdue,
   isTagNode,
   liftNodeInlineTags,
   mergeInwardDB,
@@ -59,6 +62,7 @@ import {
   parseMarkdownToSubtrees,
   parseTodoPrefix,
   promoteNodeToRoot,
+  pruneEmptyPastJournals,
   purgeNode,
   queryTableRows,
   renameRootNode,
@@ -1433,4 +1437,86 @@ test('sync does not resurrect or keep redundant journal_init empty placeholder n
     (id) => mergedUserEmpty.db.nodes[id]?.content,
   );
   assert.deepEqual(j5Texts.sort(), ['', '手机记录', '电脑记录']);
+
+  // 6) Non-empty journal_init_* (edited on mobile) ALWAYS survives empty tombstone from desktop
+  const mobileEdited = updateNodeContent(
+    ensureJournalNode(createEmptyDB(), '2026-12-28').db,
+    'journal_init_2026-12-28',
+    '手机第一条笔记',
+  );
+  const desktopPruned = ensureJournalNode(createEmptyDB(), '2026-12-28').db;
+  desktopPruned.nodes['journal_init_2026-12-28'] = {
+    ...desktopPruned.nodes['journal_init_2026-12-28'],
+    deletedAt: mobileEdited.nodes['journal_init_2026-12-28'].updatedAt + 60_000,
+    updatedAt: mobileEdited.nodes['journal_init_2026-12-28'].updatedAt + 60_000,
+  };
+  const mergedFirstNode = mergeInwardDB(desktopPruned, mobileEdited);
+  assert.equal(mergedFirstNode.db.nodes['journal_init_2026-12-28']?.content, '手机第一条笔记');
+  assert.equal(mergedFirstNode.db.nodes['journal_init_2026-12-28']?.deletedAt, null);
+});
+
+test('minute-level task schedule, reminder offset calculation, markdown round-trip, and overdue checks', () => {
+  assert.equal(combineDateAndTime('2026-12-30', '14:30'), '2026-12-30 14:30');
+  assert.equal(combineDateAndTime('2026-12-30', ''), '2026-12-30');
+
+  let { db, node: page } = ensureRootNode(createEmptyDB(), '日程测试');
+  const taskRes = createChildNode(db, page.id, 'TODO 下午开会');
+  db = taskRes.db;
+  const taskId = db.nodes[page.id].children.at(-1)!;
+
+  // Setting a minute-level scheduled time auto-defaults reminderOffset to 0 (on time)
+  db = updateNodeTaskMeta(db, taskId, { scheduled: '2026-12-30 14:30' });
+  assert.equal(db.nodes[taskId].scheduled, '2026-12-30 14:30');
+  assert.equal(db.nodes[taskId].reminderOffset, 0);
+
+  // Explicit 15-minute early reminder
+  db = updateNodeTaskMeta(db, taskId, { reminderOffset: 15 });
+  const triggerAt = computeReminderTimestamp(
+    db.nodes[taskId].scheduled,
+    db.nodes[taskId].reminderOffset,
+  );
+  assert.equal(triggerAt, new Date(2026, 11, 30, 14, 15, 0, 0).getTime());
+
+  // Overdue precision down to the minute
+  assert.equal(isScheduleOverdue('2026-12-30 14:30', new Date(2026, 11, 30, 14, 29, 0)), false);
+  assert.equal(isScheduleOverdue('2026-12-30 14:30', new Date(2026, 11, 30, 14, 31, 0)), true);
+
+  // GTD today bucket includes minute-level tasks scheduled for today
+  const gtd = getGtdTasks(db, '2026-12-30');
+  assert.equal(gtd.today.some((t) => t.node.id === taskId), true);
+
+  // Markdown export/import round-trip preserves <YYYY-MM-DD HH:mm> and reminder::
+  const md = exportRootToMarkdown(db, page.id);
+  assert.ok(md.includes('SCHEDULED: <2026-12-30 14:30>'));
+  assert.ok(md.includes('reminder:: 15'));
+  const parsed = parseMarkdownToSubtrees(md.split('\n').slice(1).join('\n'));
+  const importedTask = parsed.find((n) => n.content.includes('下午开会'));
+  assert.equal(importedTask?.scheduled, '2026-12-30 14:30');
+  assert.equal(importedTask?.reminderOffset, 15);
+});
+
+test('pruneEmptyPastJournals removes empty past dates without polluting Trash and preserves meaningful ones', () => {
+  let db = createEmptyDB();
+  db = ensureJournalNode(db, '2026-12-30').db; // today -> must stay even if empty
+  db = ensureJournalNode(db, '2026-12-29').db; // empty past -> should be pruned
+  const withNote = ensureJournalNode(db, '2026-12-28');
+  db = createChildNode(withNote.db, withNote.node.id, '重要笔记').db; // past with content -> keep
+  const favEmpty = ensureJournalNode(db, '2026-12-27');
+  db = toggleNodeFavorite(favEmpty.db, favEmpty.node.id).db; // favorited -> keep
+  db = ensureJournalNode(db, '2026-12-26').db; // backlinked -> keep
+  const refPage = ensureRootNode(db, '索引页');
+  db = createChildNode(refPage.db, refPage.node.id, '参考 [[2026-12-26]]').db;
+
+  const pruned = pruneEmptyPastJournals(db, '2026-12-30');
+  assert.deepEqual(pruned.prunedIds, ['journal_2026-12-29']);
+  assert.ok(pruned.db.nodes['journal_2026-12-29']?.deletedAt);
+  assert.equal(pruned.db.nodes['journal_2026-12-29']?.autoPruned, true);
+  assert.equal(pruned.db.nodes['journal_2026-12-30']?.deletedAt, null);
+  assert.equal(pruned.db.nodes['journal_2026-12-28']?.deletedAt, null);
+  assert.equal(pruned.db.nodes['journal_2026-12-27']?.deletedAt, null);
+  assert.equal(pruned.db.nodes['journal_2026-12-26']?.deletedAt, null);
+
+  // Auto-pruned empty journals must NOT pollute Recycle Bin
+  const trash = getTrashItems(pruned.db);
+  assert.equal(trash.totalCount, 0);
 });

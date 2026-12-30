@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import {
   ArrowDown,
   ArrowUp,
+  Bell,
   Calendar,
   Check,
   ChevronDown,
@@ -27,6 +28,7 @@ import {
   getFieldDescriptor,
   getNodeDisplayTitle,
   getTodayDateString,
+  isScheduleOverdue,
 } from '@inward/core';
 import { useInwardStore } from '../store/useInwardStore';
 import { getCurrentUiZoom } from '../utils/uiPrefs';
@@ -45,9 +47,16 @@ export const TASK_STATUS_STYLE: Record<string, string> = {
 };
 
 function formatShortDate(dateStr: string, todayStr: string): string {
-  if (dateStr === todayStr) return '今天';
-  const [, m, d] = dateStr.split('-');
-  return `${Number(m)}/${Number(d)}`;
+  const datePart = dateStr.slice(0, 10);
+  const timePart = dateStr.length > 10 ? dateStr.slice(11) : '';
+  const base =
+    datePart === todayStr
+      ? '今天'
+      : (() => {
+          const [, m, d] = datePart.split('-');
+          return `${Number(m)}/${Number(d)}`;
+        })();
+  return timePart ? `${base} ${timePart}` : base;
 }
 
 function getDefaultColumnWidth(
@@ -57,6 +66,7 @@ function getDefaultColumnWidth(
 ): number {
   if (isFirst || col.field === '$title') return isMobile ? 200 : 280;
   if (col.field === '$tags') return isMobile ? 104 : 132;
+  if (col.field === '$scheduled') return isMobile ? 104 : 120;
   if (
     col.field === '$backlinks' ||
     col.field === '$children' ||
@@ -68,7 +78,6 @@ function getDefaultColumnWidth(
   if (
     col.field === '$status' ||
     col.field === '$priority' ||
-    col.field === '$scheduled' ||
     col.field === '$deadline'
   ) {
     return isMobile ? 76 : 94;
@@ -709,7 +718,9 @@ export const DataTableView: React.FC<DataTableViewProps> = ({
     if (field === '$scheduled' || field === '$deadline') {
       if (row.isRoot) return <span className="text-xs text-stone-300">—</span>;
       const d = field === '$scheduled' ? row.node.scheduled : row.node.deadline;
-      const isDateOverdue = Boolean(row.isOverdue && d && d < todayStr);
+      const isDateOverdue = Boolean(row.isOverdue && d && isScheduleOverdue(d));
+      const hasReminder =
+        field === '$scheduled' && typeof row.node.reminderOffset === 'number';
       const cellKey = `${row.node.id}:${field}`;
       const isOpen = openMetaCell?.key === cellKey;
       return (
@@ -732,6 +743,7 @@ export const DataTableView: React.FC<DataTableViewProps> = ({
               <>
                 {field === '$deadline' ? <Clock size={11} /> : <Calendar size={11} />}
                 <span>{formatShortDate(d, todayStr)}</span>
+                {hasReminder && <Bell size={10} className="text-amber-600" />}
               </>
             ) : (
               <span>—</span>
