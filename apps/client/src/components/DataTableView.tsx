@@ -24,9 +24,12 @@ import {
   DEFAULT_TASKS_VIEW_ID,
   PRIORITY_LABELS,
   STATUS_LABELS,
+  extractTimePart,
+  formatDateTimeShort,
   getDirectParentTagNodes,
   getFieldDescriptor,
   getNodeDisplayTitle,
+  getNodeTimeBounds,
   getTodayDateString,
   isScheduleOverdue,
 } from '@inward/core';
@@ -36,6 +39,7 @@ import { BlockNode } from './BlockNode';
 import { PropertyCell } from './PropertyCell';
 import { RichInlineContent } from './RichInlineContent';
 import { TaskMetaPopover } from './TaskMetaPopover';
+import { TaskTimerBadge } from './TaskTimerBadge';
 
 export const TASK_STATUS_STYLE: Record<string, string> = {
   TODO: 'bg-stone-100 text-stone-600',
@@ -67,6 +71,8 @@ function getDefaultColumnWidth(
   if (isFirst || col.field === '$title') return isMobile ? 200 : 280;
   if (col.field === '$tags') return isMobile ? 104 : 132;
   if (col.field === '$scheduled') return isMobile ? 104 : 120;
+  if (col.field === '$duration') return isMobile ? 76 : 92;
+  if (col.field === '$startedAt' || col.field === '$endedAt') return isMobile ? 108 : 124;
   if (
     col.field === '$backlinks' ||
     col.field === '$children' ||
@@ -126,6 +132,7 @@ export const DataTableView: React.FC<DataTableViewProps> = ({
   const zoomToBlock = useInwardStore((s) => s.zoomToBlock);
   const setNodeProp = useInwardStore((s) => s.setNodeProp);
   const toggleTodo = useInwardStore((s) => s.toggleTodo);
+  const toggleTaskTimer = useInwardStore((s) => s.toggleTaskTimer);
   const batchAddTagToNodes = useInwardStore((s) => s.batchAddTagToNodes);
   const batchDeleteNodes = useInwardStore((s) => s.batchDeleteNodes);
 
@@ -720,7 +727,9 @@ export const DataTableView: React.FC<DataTableViewProps> = ({
       const d = field === '$scheduled' ? row.node.scheduled : row.node.deadline;
       const isDateOverdue = Boolean(row.isOverdue && d && isScheduleOverdue(d));
       const hasReminder =
-        field === '$scheduled' && typeof row.node.reminderOffset === 'number';
+        field === '$scheduled' &&
+        typeof row.node.reminderOffset === 'number' &&
+        Boolean(extractTimePart(row.node.scheduled));
       const cellKey = `${row.node.id}:${field}`;
       const isOpen = openMetaCell?.key === cellKey;
       return (
@@ -757,6 +766,59 @@ export const DataTableView: React.FC<DataTableViewProps> = ({
             />
           )}
         </div>
+      );
+    }
+
+    if (field === '$duration') {
+      if (row.isRoot) return <span className="text-xs text-stone-300">—</span>;
+      const canStart = Boolean(row.status && row.status !== 'DONE' && row.status !== 'CANCELED');
+      const hasDuration =
+        (typeof row.node.timerStartedAt === 'number' && row.node.timerStartedAt > 0) ||
+        (row.node.trackedMs ?? 0) >= 1000;
+      if (!hasDuration && !canStart) {
+        return <span className="text-xs text-stone-300">—</span>;
+      }
+      if (!hasDuration && canStart) {
+        return (
+          <div className="inline-flex items-center">
+            <TaskTimerBadge
+              trackedMs={row.node.trackedMs}
+              timerStartedAt={row.node.timerStartedAt}
+              canStart={canStart}
+              showIdlePlay={true}
+              onToggle={() => toggleTaskTimer(row.node.id)}
+            />
+          </div>
+        );
+      }
+      return (
+        <TaskTimerBadge
+          trackedMs={row.node.trackedMs}
+          timerStartedAt={row.node.timerStartedAt}
+          canStart={canStart}
+          onToggle={() => toggleTaskTimer(row.node.id)}
+        />
+      );
+    }
+
+    if (field === '$startedAt' || field === '$endedAt') {
+      if (row.isRoot) return <span className="text-xs text-stone-300">—</span>;
+      const isRunning =
+        typeof row.node.timerStartedAt === 'number' && row.node.timerStartedAt > 0;
+      if (field === '$endedAt' && isRunning) {
+        return (
+          <span className="whitespace-nowrap text-[11px] font-medium text-amber-700">
+            进行中
+          </span>
+        );
+      }
+      const bounds = getNodeTimeBounds(row.node);
+      const ts = field === '$startedAt' ? bounds.startedAt : bounds.endedAt;
+      if (ts === null) return <span className="text-xs text-stone-300">—</span>;
+      return (
+        <span className="whitespace-nowrap font-mono text-[11px] tabular-nums text-stone-500">
+          {formatDateTimeShort(ts, undefined, true)}
+        </span>
       );
     }
 
@@ -886,6 +948,24 @@ export const DataTableView: React.FC<DataTableViewProps> = ({
                                   if (col.field === '$scheduled' && !row.node.scheduled)
                                     return null;
                                   if (col.field === '$deadline' && !row.node.deadline) return null;
+                                  if (
+                                    col.field === '$duration' &&
+                                    !(
+                                      (typeof row.node.timerStartedAt === 'number' &&
+                                        row.node.timerStartedAt > 0) ||
+                                      (row.node.trackedMs ?? 0) >= 1000
+                                    )
+                                  ) {
+                                    return null;
+                                  }
+                                  if (
+                                    (col.field === '$startedAt' || col.field === '$endedAt') &&
+                                    (col.field === '$startedAt'
+                                      ? getNodeTimeBounds(row.node).startedAt === null
+                                      : getNodeTimeBounds(row.node).endedAt === null)
+                                  ) {
+                                    return null;
+                                  }
                                   if (
                                     !col.isBuiltIn &&
                                     (row.node.properties?.[col.field] === undefined ||

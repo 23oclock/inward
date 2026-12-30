@@ -8,6 +8,11 @@ export type TodoStatus =
 
 export type TaskPriority = 'high' | 'medium' | 'low';
 
+export interface TaskTimeLog {
+  start: number;
+  end: number;
+}
+
 export type PropertyType =
   | 'text'
   | 'number'
@@ -94,6 +99,12 @@ export interface InwardNode {
   priority?: TaskPriority | null;
   /** Minutes before `scheduled` to trigger reminder (0 = on time, null = off) */
   reminderOffset?: number | null;
+  /** Accumulated tracked work duration in milliseconds (excluding currently running session) */
+  trackedMs?: number;
+  /** Start timestamp in ms when the task timer is actively running, null/undefined when paused */
+  timerStartedAt?: number | null;
+  /** Recorded start/end sessions for this task */
+  timeLogs?: TaskTimeLog[];
   completedAt?: number | null;
 
   createdAt: number;
@@ -215,6 +226,8 @@ export interface SerializedNodeSubtree {
   deadline?: string | null;
   priority?: TaskPriority | null;
   reminderOffset?: number | null;
+  trackedMs?: number;
+  timeLogs?: TaskTimeLog[];
   properties?: Record<string, PropertyValue>;
   viewConfig?: NodeViewConfig;
   children: SerializedNodeSubtree[];

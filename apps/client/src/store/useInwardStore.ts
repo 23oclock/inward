@@ -43,6 +43,7 @@ import {
   createChildNode,
   createEmptyDB,
   createId,
+  deleteNodeTimeLog,
   createPropertyDef,
   createSeedDB,
   createViewNode,
@@ -84,6 +85,7 @@ import {
   removeNodeTag,
   renameRootNode,
   restoreNode,
+  resetNodeTimer,
   serializeNodesToPayload,
   setNodeExtendsTags,
   setNodeProperty,
@@ -94,6 +96,7 @@ import {
   toggleCollapse,
   toggleNodeFavorite,
   toggleNodeFullWidth,
+  toggleNodeTimer,
   toggleNodeTodo,
   toggleNodeViewConfig,
   updateNodeContent,
@@ -349,6 +352,9 @@ interface InwardState {
       reminderOffset?: number | null;
     },
   ) => void;
+  toggleTaskTimer: (nodeId: string) => void;
+  resetTaskTimer: (nodeId: string) => void;
+  deleteTaskTimeLog: (nodeId: string, logIndex: number) => void;
   quickAddTask: (
     text: string,
     options?: {
@@ -2638,6 +2644,24 @@ export const useInwardStore = create<InwardState>((set, get) => {
     updateTaskMeta: (nodeId, meta) => {
       lastTypingNodeId = null;
       const nextDb = updateNodeTaskMeta(get().db, nodeId, meta);
+      commit(nextDb);
+    },
+
+    toggleTaskTimer: (nodeId) => {
+      lastTypingNodeId = null;
+      const nextDb = toggleNodeTimer(get().db, nodeId);
+      commit(nextDb);
+    },
+
+    resetTaskTimer: (nodeId) => {
+      lastTypingNodeId = null;
+      const nextDb = resetNodeTimer(get().db, nodeId);
+      commit(nextDb);
+    },
+
+    deleteTaskTimeLog: (nodeId, logIndex) => {
+      lastTypingNodeId = null;
+      const nextDb = deleteNodeTimeLog(get().db, nodeId, logIndex);
       commit(nextDb);
     },
 

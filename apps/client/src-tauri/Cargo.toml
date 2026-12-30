@@ -1,6 +1,6 @@
 [package]
 name = "inward-client"
-version = "0.3.0"
+version = "0.3.1"
 description = "Inward — Database-first Outliner & Multi-dimensional Notes App"
 authors = ["Inward"]
 edition = "2021"
@@ -20,3 +20,7 @@ tauri-plugin-fs = "2"
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-notification = "2"

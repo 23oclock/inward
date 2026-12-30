@@ -18,6 +18,7 @@ import {
   DEFAULT_TASKS_VIEW_ID,
   deleteNode,
   deleteNodes,
+  deleteNodeTimeLog,
   deletePropertyDef,
   deriveInitialFieldsFromFilters,
   emptyTrash,
@@ -28,6 +29,7 @@ import {
   exportRootToMarkdown,
   extractAssetIds,
   formatImageMarkdown,
+  formatTrackedDuration,
   getAllViewNodes,
   getDefaultAllPagesView,
   getDefaultTasksView,
@@ -37,7 +39,10 @@ import {
   getFavoritedNodes,
   getGtdTasks,
   getLinkedReferences,
+  getNodeTimeBounds,
+  getNodeTrackedMs,
   getRelevantPropertyIdsForView,
+  getRowFieldValue,
   getSubtaskProgress,
   getTagAggregationView,
   getTagAncestorIds,
@@ -61,12 +66,14 @@ import {
   parseLocalAssetId,
   parseMarkdownToSubtrees,
   parseTodoPrefix,
+  pauseNodeTimer,
   promoteNodeToRoot,
   pruneEmptyPastJournals,
   purgeNode,
   queryTableRows,
   renameRootNode,
   removeNodeTag,
+  resetNodeTimer,
   restoreNode,
   serializeNodesToPayload,
   setNodeExtendsTags,
@@ -75,9 +82,11 @@ import {
   setNodeSchemaProperties,
   setNodeTaskStatus,
   splitNode,
+  startNodeTimer,
   stripInlineTagsFromContent,
   SYSTEM_TAG_NODE_IDS,
   toggleNodeFavorite,
+  toggleNodeTimer,
   toggleNodeTodo,
   tokenizeInline,
   updateNodeContent,
@@ -828,7 +837,7 @@ test('Supertag inheritance, cycle protection, polymorphic aggregation, and syste
     tasksSchema.builtInFields
       .filter((b) => b.fromTagId === DEFAULT_TASKS_VIEW_ID)
       .map((b) => b.field),
-    ['$status', '$priority', '$scheduled', '$deadline'],
+    ['$status', '$priority', '$scheduled', '$deadline', '$duration', '$startedAt', '$endedAt'],
   );
 
   // Adding a template property on `标签` propagates to BOTH built-in tags and user tags
@@ -1493,6 +1502,25 @@ test('minute-level task schedule, reminder offset calculation, markdown round-tr
   const importedTask = parsed.find((n) => n.content.includes('下午开会'));
   assert.equal(importedTask?.scheduled, '2026-12-30 14:30');
   assert.equal(importedTask?.reminderOffset, 15);
+
+  // Date-only scheduled task has no reminder timestamp without an explicit time
+  assert.equal(computeReminderTimestamp('2026-12-30', 0), null);
+
+  // Clearing the time back to date-only automatically turns off the reminder
+  db = updateNodeTaskMeta(db, taskId, { scheduled: '2026-12-30' });
+  assert.equal(db.nodes[taskId].scheduled, '2026-12-30');
+  assert.equal(db.nodes[taskId].reminderOffset, null);
+
+  // Enabling a reminder on a date-only task explicitly fills 09:00 so time is visible
+  db = updateNodeTaskMeta(db, taskId, { reminderOffset: 15 });
+  assert.equal(db.nodes[taskId].scheduled, '2026-12-30 09:00');
+  assert.equal(db.nodes[taskId].reminderOffset, 15);
+
+  // Adding a time after clearing back to date-only auto-defaults reminderOffset to 0
+  db = updateNodeTaskMeta(db, taskId, { scheduled: '2026-12-30' });
+  assert.equal(db.nodes[taskId].reminderOffset, null);
+  db = updateNodeTaskMeta(db, taskId, { scheduled: '2026-12-30 16:00' });
+  assert.equal(db.nodes[taskId].reminderOffset, 0);
 });
 
 test('pruneEmptyPastJournals removes empty past dates without polluting Trash and preserves meaningful ones', () => {
@@ -1519,4 +1547,71 @@ test('pruneEmptyPastJournals removes empty past dates without polluting Trash an
   // Auto-pruned empty journals must NOT pollute Recycle Bin
   const trash = getTrashItems(pruned.db);
   assert.equal(trash.totalCount, 0);
+});
+
+test('task start/pause timer accumulates duration, enforces single-focus, auto-stops on completion, and round-trips via markdown', () => {
+  let { db, node: page } = ensureRootNode(createEmptyDB(), '计时测试');
+  db = createChildNode(db, page.id, 'TODO 任务A').db;
+  const taskA = db.nodes[page.id].children.at(-1)!;
+  db = createChildNode(db, page.id, 'TODO 任务B').db;
+  const taskB = db.nodes[page.id].children.at(-1)!;
+
+  // Start A at t=1000, pause at t=66000 -> 65s (1m 5s), and auto-promotes TODO -> DOING
+  db = startNodeTimer(db, taskA, 1000);
+  assert.equal(parseTodoPrefix(db.nodes[taskA].content).status, 'DOING');
+  assert.equal(db.nodes[taskA].timerStartedAt, 1000);
+  assert.equal(getNodeTrackedMs(db.nodes[taskA], 11000), 10000);
+  db = pauseNodeTimer(db, taskA, 66000);
+  assert.equal(db.nodes[taskA].timerStartedAt, null);
+  assert.equal(db.nodes[taskA].trackedMs, 65000);
+  assert.equal(formatTrackedDuration(65000), '1m');
+  assert.equal(formatTrackedDuration(65000, { showSeconds: true }), '01:05');
+
+  // Resume A at t=100000, then start B at t=130000 -> A auto-pauses with 65s + 30s = 95s
+  db = toggleNodeTimer(db, taskA, 100000);
+  db = startNodeTimer(db, taskB, 130000);
+  assert.equal(db.nodes[taskA].timerStartedAt, null);
+  assert.equal(db.nodes[taskA].trackedMs, 95000);
+  assert.equal(db.nodes[taskB].timerStartedAt, 130000);
+
+  // Completing B via setNodeTaskStatus settles running timer and stops it
+  db = setNodeTaskStatus(db, taskB, 'DONE');
+  assert.equal(db.nodes[taskB].timerStartedAt, null);
+  assert.ok((db.nodes[taskB].trackedMs ?? 0) >= 0);
+
+  // Default tasks view exposes $duration, $startedAt, $endedAt fields
+  const taskRows = queryTableRows(db, getDefaultTasksView(db)).flatMap((g) => g.rows);
+  const rowA = taskRows.find((r) => r.node.id === taskA);
+  assert.ok(rowA);
+  assert.equal(getRowFieldValue(db, rowA, '$duration'), 95000);
+  assert.equal(getRowFieldValue(db, rowA, '$startedAt'), 1000);
+  assert.equal(getRowFieldValue(db, rowA, '$endedAt'), 130000);
+  assert.deepEqual(db.nodes[taskA].timeLogs, [
+    { start: 1000, end: 66000 },
+    { start: 100000, end: 130000 },
+  ]);
+
+  // Markdown export & import round-trips duration:: and time-logs::
+  const md = exportRootToMarkdown(db, page.id);
+  assert.ok(md.includes('duration:: 1m 35s'));
+  assert.ok(md.includes('time-logs::'));
+  const parsed = parseMarkdownToSubtrees(md.split('\n').slice(1).join('\n'));
+  const importedA = parsed.find((n) => n.content.includes('任务A'));
+  assert.equal(importedA?.trackedMs, 95000);
+  assert.deepEqual(importedA?.timeLogs, [
+    { start: 1000, end: 66000 },
+    { start: 100000, end: 130000 },
+  ]);
+
+  // Deleting a single timeLog entry subtracts its duration and updates bounds
+  db = deleteNodeTimeLog(db, taskA, 0);
+  assert.equal(db.nodes[taskA].trackedMs, 30000);
+  assert.deepEqual(db.nodes[taskA].timeLogs, [{ start: 100000, end: 130000 }]);
+  assert.deepEqual(getNodeTimeBounds(db.nodes[taskA]), { startedAt: 100000, endedAt: 130000 });
+
+  // Reset clears trackedMs, timerStartedAt, and timeLogs
+  db = resetNodeTimer(db, taskA);
+  assert.equal(db.nodes[taskA].trackedMs, 0);
+  assert.equal(db.nodes[taskA].timerStartedAt, null);
+  assert.deepEqual(db.nodes[taskA].timeLogs, []);
 });

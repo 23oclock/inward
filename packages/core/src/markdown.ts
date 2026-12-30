@@ -15,8 +15,13 @@ import {
 } from './database.ts';
 import {
   findRootNodeByTitle,
+  formatDurationMarkdown,
+  formatTimeLogsMarkdown,
   getNodeDisplayTitle,
+  getNodeTrackedMs,
   normalizeSelectedBlockIds,
+  parseDurationMarkdown,
+  parseTimeLogsMarkdown,
 } from './engine.ts';
 
 function collectReferencedNodeIds(db: InwardDB): Set<string> {
@@ -96,6 +101,13 @@ function renderNodeLines(
   }
   if (typeof node.reminderOffset === 'number') {
     lines.push(`${indent}  reminder:: ${node.reminderOffset}`);
+  }
+  const trackedMs = getNodeTrackedMs(node);
+  if (trackedMs >= 1000) {
+    lines.push(`${indent}  duration:: ${formatDurationMarkdown(trackedMs)}`);
+  }
+  if (node.timeLogs && node.timeLogs.length > 0) {
+    lines.push(`${indent}  time-logs:: ${formatTimeLogsMarkdown(node.timeLogs)}`);
   }
   if (node.favorited) {
     lines.push(`${indent}  favorited:: true`);
@@ -313,6 +325,8 @@ export function importMarkdownIntoRoot(
       const deadMatch = trimmedLine.match(/^DEADLINE:\s*<(\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2})?)>$/);
       const prioMatch = trimmedLine.match(/^priority::\s*(high|medium|low)$/i);
       const reminderMatch = trimmedLine.match(/^reminder::\s*(\d+)$/i);
+      const durationMatch = trimmedLine.match(/^duration::\s*(.+)$/i);
+      const timeLogsMatch = trimmedLine.match(/^time-logs::\s*(.+)$/i);
       const propMatch = trimmedLine.match(/^([^\s:][^:]*)::\s*(.*)$/);
 
       if (schedMatch) {
@@ -331,6 +345,26 @@ export function importMarkdownIntoRoot(
           reminderOffset: Number.parseInt(reminderMatch[1], 10),
           updatedAt: now,
         };
+      } else if (durationMatch) {
+        const parsedMs = parseDurationMarkdown(durationMatch[1]);
+        if (parsedMs !== null) {
+          nextNodes[prevId] = {
+            ...prevNode,
+            trackedMs: parsedMs,
+            updatedAt: now,
+          };
+        }
+      } else if (timeLogsMatch) {
+        const parsedLogs = parseTimeLogsMarkdown(timeLogsMatch[1]);
+        if (parsedLogs.length > 0) {
+          const sumMs = parsedLogs.reduce((acc, l) => acc + Math.max(0, l.end - l.start), 0);
+          nextNodes[prevId] = {
+            ...prevNode,
+            timeLogs: parsedLogs,
+            trackedMs: prevNode.trackedMs ?? sumMs,
+            updatedAt: now,
+          };
+        }
       } else if (propMatch) {
         const key = propMatch[1].trim();
         const rawVal = propMatch[2].trim();
@@ -550,6 +584,8 @@ export function parseMarkdownToSubtrees(text: string): SerializedNodeSubtree[] {
       const deadMatch = trimmed.match(/^DEADLINE:\s*<(\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2})?)>$/);
       const prioMatch = trimmed.match(/^priority::\s*(high|medium|low)$/i);
       const reminderMatch = trimmed.match(/^reminder::\s*(\d+)$/i);
+      const durationMatch = trimmed.match(/^duration::\s*(.+)$/i);
+      const timeLogsMatch = trimmed.match(/^time-logs::\s*(.+)$/i);
       const tagsMatch = trimmed.match(/^tags::\s*(.*)$/i);
       const viewQueryMatch = trimmed.match(/^view-query::\s*(.*)$/i);
       const idOrFavMatch = trimmed.match(/^(?:id|favorited)::\s*(.*)$/i);
@@ -562,6 +598,19 @@ export function parseMarkdownToSubtrees(text: string): SerializedNodeSubtree[] {
         prev.priority = prioMatch[1].toLowerCase() as 'high' | 'medium' | 'low';
       } else if (reminderMatch) {
         prev.reminderOffset = Number.parseInt(reminderMatch[1], 10);
+      } else if (durationMatch) {
+        const parsedMs = parseDurationMarkdown(durationMatch[1]);
+        if (parsedMs !== null) {
+          prev.trackedMs = parsedMs;
+        }
+      } else if (timeLogsMatch) {
+        const parsedLogs = parseTimeLogsMarkdown(timeLogsMatch[1]);
+        if (parsedLogs.length > 0) {
+          prev.timeLogs = parsedLogs;
+          if (prev.trackedMs === undefined) {
+            prev.trackedMs = parsedLogs.reduce((acc, l) => acc + Math.max(0, l.end - l.start), 0);
+          }
+        }
       } else if (tagsMatch) {
         const parsedTags = tagsMatch[1]
           .split(/[,，]/)

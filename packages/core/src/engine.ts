@@ -11,6 +11,7 @@ import type {
   SearchResult,
   SerializedNodeSubtree,
   TaskPriority,
+  TaskTimeLog,
   TodoStatus,
   TrashSummary,
   TrashedNodeItem,
@@ -136,6 +137,9 @@ export function computeReminderTimestamp(
   reminderOffset?: number | null,
 ): number | null {
   if (typeof reminderOffset !== 'number' || !Number.isFinite(reminderOffset) || reminderOffset < 0) {
+    return null;
+  }
+  if (!extractTimePart(scheduled)) {
     return null;
   }
   const baseMs = parseScheduleTimestamp(scheduled);
@@ -1207,6 +1211,7 @@ function cascadeTerminalStatusToActiveSubtasks(
         refs: mergeRefsWithTags(nextContent, childTags),
         nodeRefs: extractBlockRefs(nextContent),
         tags: childTags,
+        ...settleRunningTimer(child, now),
         completedAt: terminalStatus === 'DONE' ? now : null,
         updatedAt: now,
       };
@@ -1216,6 +1221,314 @@ function cascadeTerminalStatusToActiveSubtasks(
       cascadeTerminalStatusToActiveSubtasks(nodes, cid, terminalStatus, now, seen);
     }
   }
+}
+
+export function getNodeTrackedMs(
+  node: Pick<InwardNode, 'trackedMs' | 'timerStartedAt'> | undefined,
+  nowMs = Date.now(),
+): number {
+  if (!node) return 0;
+  const base = Math.max(0, node.trackedMs ?? 0);
+  if (typeof node.timerStartedAt === 'number' && node.timerStartedAt > 0) {
+    return base + Math.max(0, nowMs - node.timerStartedAt);
+  }
+  return base;
+}
+
+export function formatTrackedDuration(
+  ms: number,
+  options?: { showSeconds?: boolean },
+): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  if (options?.showSeconds) {
+    const h = Math.floor(totalSec / 3600);
+    const m = Math.floor((totalSec % 3600) / 60);
+    const s = totalSec % 60;
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+  }
+  if (totalSec === 0) return '0s';
+  if (totalSec < 60) return `${totalSec}s`;
+  const totalMin = Math.floor(totalSec / 60);
+  if (totalMin < 60) return `${totalMin}m`;
+  const h = Math.floor(totalMin / 60);
+  const remMin = totalMin % 60;
+  return remMin > 0 ? `${h}h ${remMin}m` : `${h}h`;
+}
+
+export function formatDurationMarkdown(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  if (totalSec === 0) return '';
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  const parts: string[] = [];
+  if (h > 0) parts.push(`${h}h`);
+  if (m > 0) parts.push(`${m}m`);
+  if (s > 0) parts.push(`${s}s`);
+  return parts.join(' ');
+}
+
+export function parseDurationMarkdown(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) {
+    const mins = Number.parseInt(trimmed, 10);
+    return mins > 0 ? mins * 60_000 : null;
+  }
+  let totalSec = 0;
+  let matched = false;
+  const regex = /(\d+)\s*(h|m|s)/gi;
+  let m: RegExpExecArray | null;
+  while ((m = regex.exec(trimmed)) !== null) {
+    matched = true;
+    const val = Number.parseInt(m[1], 10);
+    const unit = m[2].toLowerCase();
+    if (unit === 'h') totalSec += val * 3600;
+    else if (unit === 'm') totalSec += val * 60;
+    else if (unit === 's') totalSec += val;
+  }
+  if (!matched || totalSec <= 0) return null;
+  return totalSec * 1000;
+}
+
+function settleRunningTimer(
+  node: InwardNode,
+  now: number,
+): Partial<Pick<InwardNode, 'trackedMs' | 'timerStartedAt' | 'timeLogs'>> {
+  if (typeof node.timerStartedAt === 'number' && node.timerStartedAt > 0) {
+    const base = Math.max(0, node.trackedMs ?? 0);
+    const elapsed = Math.max(0, now - node.timerStartedAt);
+    if (elapsed >= 1000) {
+      const nextLogs = [...(node.timeLogs ?? []), { start: node.timerStartedAt, end: now }];
+      return { trackedMs: base + elapsed, timerStartedAt: null, timeLogs: nextLogs };
+    }
+    return { trackedMs: base + elapsed, timerStartedAt: null };
+  }
+  return {};
+}
+
+export function getNodeTimeBounds(
+  node: Pick<InwardNode, 'timeLogs' | 'timerStartedAt' | 'completedAt'> | undefined,
+): { startedAt: number | null; endedAt: number | null } {
+  if (!node) return { startedAt: null, endedAt: null };
+  let startedAt: number | null = null;
+  let endedAt: number | null = null;
+  for (const log of node.timeLogs ?? []) {
+    if (startedAt === null || log.start < startedAt) startedAt = log.start;
+    if (endedAt === null || log.end > endedAt) endedAt = log.end;
+  }
+  if (typeof node.timerStartedAt === 'number' && node.timerStartedAt > 0) {
+    if (startedAt === null || node.timerStartedAt < startedAt) {
+      startedAt = node.timerStartedAt;
+    }
+    // While actively running, there is no finalized end time yet
+    endedAt = null;
+  } else if (endedAt === null && typeof node.completedAt === 'number') {
+    endedAt = node.completedAt;
+  }
+  return { startedAt, endedAt };
+}
+
+export function formatDateTimeShort(
+  ts: number,
+  referenceYear = new Date().getFullYear(),
+  showSeconds = false,
+): string {
+  const dt = new Date(ts);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const y = dt.getFullYear();
+  const m = pad(dt.getMonth() + 1);
+  const d = pad(dt.getDate());
+  const hh = pad(dt.getHours());
+  const mm = pad(dt.getMinutes());
+  const timeStr = showSeconds ? `${hh}:${mm}:${pad(dt.getSeconds())}` : `${hh}:${mm}`;
+  return y === referenceYear ? `${m}/${d} ${timeStr}` : `${y}/${m}/${d} ${timeStr}`;
+}
+
+export function formatTimeLogsMarkdown(logs: TaskTimeLog[]): string {
+  const fmt = (ts: number) => {
+    const dt = new Date(ts);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`;
+  };
+  return logs.map((l) => `${fmt(l.start)}--${fmt(l.end)}`).join(', ');
+}
+
+export function parseTimeLogsMarkdown(raw: string): TaskTimeLog[] {
+  const logs: TaskTimeLog[] = [];
+  const parts = raw.split(',');
+  const re =
+    /^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2}):(\d{2})--(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2}):(\d{2})$/;
+  for (const part of parts) {
+    const m = part.trim().match(re);
+    if (!m) continue;
+    const start = new Date(
+      Number(m[1]),
+      Number(m[2]) - 1,
+      Number(m[3]),
+      Number(m[4]),
+      Number(m[5]),
+      Number(m[6]),
+    ).getTime();
+    const end = new Date(
+      Number(m[7]),
+      Number(m[8]) - 1,
+      Number(m[9]),
+      Number(m[10]),
+      Number(m[11]),
+      Number(m[12]),
+    ).getTime();
+    if (Number.isFinite(start) && Number.isFinite(end) && end >= start) {
+      logs.push({ start, end });
+    }
+  }
+  return logs;
+}
+
+export function startNodeTimer(
+  db: InwardDB,
+  nodeId: string,
+  now = Date.now(),
+): InwardDB {
+  const target = db.nodes[nodeId];
+  if (!target || target.deletedAt) return db;
+  if (typeof target.timerStartedAt === 'number' && target.timerStartedAt > 0) {
+    return db;
+  }
+
+  const nextNodes: Record<string, InwardNode> = { ...db.nodes };
+  // Single-focus: auto-pause any other currently running task timer
+  for (const [id, n] of Object.entries(db.nodes)) {
+    if (id !== nodeId && !n.deletedAt && typeof n.timerStartedAt === 'number' && n.timerStartedAt > 0) {
+      nextNodes[id] = {
+        ...n,
+        ...settleRunningTimer(n, now),
+        updatedAt: now,
+      };
+    }
+  }
+
+  const currentStatus = parseTodoPrefix(target.content).status;
+  const shouldPromoteToDoing =
+    currentStatus !== null &&
+    currentStatus !== 'DOING' &&
+    currentStatus !== 'DONE' &&
+    currentStatus !== 'CANCELED';
+  const nextContent = shouldPromoteToDoing
+    ? setTaskStatusInContent(target.content, 'DOING')
+    : target.content;
+  const nextTags = shouldPromoteToDoing
+    ? mergeStructuredTags(target.tags, target.content, nextContent)
+    : target.tags;
+
+  nextNodes[nodeId] = {
+    ...target,
+    ...(shouldPromoteToDoing
+      ? {
+          content: nextContent,
+          refs: mergeRefsWithTags(nextContent, nextTags),
+          nodeRefs: extractBlockRefs(nextContent),
+          tags: nextTags,
+        }
+      : {}),
+    trackedMs: Math.max(0, target.trackedMs ?? 0),
+    timerStartedAt: now,
+    updatedAt: now,
+  };
+  return { ...db, nodes: nextNodes };
+}
+
+export function pauseNodeTimer(
+  db: InwardDB,
+  nodeId: string,
+  now = Date.now(),
+): InwardDB {
+  const target = db.nodes[nodeId];
+  if (!target || target.deletedAt) return db;
+  if (typeof target.timerStartedAt !== 'number' || target.timerStartedAt <= 0) {
+    return db;
+  }
+  return {
+    ...db,
+    nodes: {
+      ...db.nodes,
+      [nodeId]: {
+        ...target,
+        ...settleRunningTimer(target, now),
+        updatedAt: now,
+      },
+    },
+  };
+}
+
+export function toggleNodeTimer(
+  db: InwardDB,
+  nodeId: string,
+  now = Date.now(),
+): InwardDB {
+  const target = db.nodes[nodeId];
+  if (!target || target.deletedAt) return db;
+  if (typeof target.timerStartedAt === 'number' && target.timerStartedAt > 0) {
+    return pauseNodeTimer(db, nodeId, now);
+  }
+  return startNodeTimer(db, nodeId, now);
+}
+
+export function resetNodeTimer(
+  db: InwardDB,
+  nodeId: string,
+  now = Date.now(),
+): InwardDB {
+  const target = db.nodes[nodeId];
+  if (!target || target.deletedAt) return db;
+  if (
+    (target.trackedMs ?? 0) === 0 &&
+    !target.timerStartedAt &&
+    !(target.timeLogs && target.timeLogs.length > 0)
+  ) {
+    return db;
+  }
+  return {
+    ...db,
+    nodes: {
+      ...db.nodes,
+      [nodeId]: {
+        ...target,
+        trackedMs: 0,
+        timerStartedAt: null,
+        timeLogs: [],
+        updatedAt: now,
+      },
+    },
+  };
+}
+
+export function deleteNodeTimeLog(
+  db: InwardDB,
+  nodeId: string,
+  logIndex: number,
+  now = Date.now(),
+): InwardDB {
+  const target = db.nodes[nodeId];
+  if (!target || target.deletedAt || !target.timeLogs) return db;
+  if (logIndex < 0 || logIndex >= target.timeLogs.length) return db;
+  const removed = target.timeLogs[logIndex];
+  const nextLogs = target.timeLogs.filter((_, i) => i !== logIndex);
+  const removedMs = Math.max(0, removed.end - removed.start);
+  const nextTrackedMs = Math.max(0, (target.trackedMs ?? 0) - removedMs);
+  return {
+    ...db,
+    nodes: {
+      ...db.nodes,
+      [nodeId]: {
+        ...target,
+        timeLogs: nextLogs,
+        trackedMs: nextTrackedMs,
+        updatedAt: now,
+      },
+    },
+  };
 }
 
 export function toggleNodeTodo(db: InwardDB, nodeId: string): InwardDB {
@@ -1233,6 +1546,7 @@ export function toggleNodeTodo(db: InwardDB, nodeId: string): InwardDB {
       refs: mergeRefsWithTags(nextContent, nextTags),
       nodeRefs: extractBlockRefs(nextContent),
       tags: nextTags,
+      ...(nextStatus === 'DONE' ? settleRunningTimer(node, now) : {}),
       completedAt: nextStatus === 'DONE' ? now : null,
       updatedAt: now,
     },
@@ -1258,6 +1572,9 @@ export function cycleNodeTaskStatus(db: InwardDB, nodeId: string): InwardDB {
       refs: mergeRefsWithTags(nextContent, nextTags),
       nodeRefs: extractBlockRefs(nextContent),
       tags: nextTags,
+      ...(nextStatus === 'DONE' || nextStatus === 'CANCELED' || nextStatus === null
+        ? settleRunningTimer(node, now)
+        : {}),
       completedAt: nextStatus === 'DONE' ? now : null,
       updatedAt: now,
     },
@@ -1286,6 +1603,9 @@ export function setNodeTaskStatus(
       refs: mergeRefsWithTags(nextContent, nextTags),
       nodeRefs: extractBlockRefs(nextContent),
       tags: nextTags,
+      ...(status === 'DONE' || status === 'CANCELED' || status === null
+        ? settleRunningTimer(node, now)
+        : {}),
       completedAt: status === 'DONE' ? now : null,
       updatedAt: now,
     },
@@ -1350,17 +1670,23 @@ export function updateNodeTaskMeta(
     nextContent = setTaskStatusInContent(node.content, 'TODO');
   }
 
-  const nextScheduled =
+  let nextScheduled =
     meta.scheduled !== undefined ? meta.scheduled : (node.scheduled ?? null);
   let nextReminderOffset: number | null;
   if (meta.reminderOffset !== undefined) {
     nextReminderOffset = meta.reminderOffset;
-  } else if (!nextScheduled) {
+    if (!nextScheduled) {
+      nextReminderOffset = null;
+    } else if (typeof nextReminderOffset === 'number' && !extractTimePart(nextScheduled)) {
+      // Explicitly materialize default 09:00 so the reminder time is always visible
+      nextScheduled = combineDateAndTime(nextScheduled, '09:00');
+    }
+  } else if (!nextScheduled || !extractTimePart(nextScheduled)) {
     nextReminderOffset = null;
   } else if (
     extractTimePart(nextScheduled) &&
-    node.reminderOffset === undefined &&
-    !extractTimePart(node.scheduled)
+    !extractTimePart(node.scheduled) &&
+    (node.reminderOffset === undefined || node.reminderOffset === null)
   ) {
     nextReminderOffset = 0;
   } else {
@@ -2440,6 +2766,11 @@ export function serializeNodesToPayload(
       ...(node.scheduled ? { scheduled: node.scheduled } : {}),
       ...(node.deadline ? { deadline: node.deadline } : {}),
       ...(node.priority ? { priority: node.priority } : {}),
+      ...(typeof node.reminderOffset === 'number' ? { reminderOffset: node.reminderOffset } : {}),
+      ...(getNodeTrackedMs(node) > 0 ? { trackedMs: getNodeTrackedMs(node) } : {}),
+      ...(node.timeLogs && node.timeLogs.length > 0
+        ? { timeLogs: node.timeLogs.map((l) => ({ ...l })) }
+        : {}),
       ...(Object.keys(props).length > 0 ? { properties: props } : {}),
       ...(node.viewConfig
         ? { viewConfig: JSON.parse(JSON.stringify(node.viewConfig)) }
@@ -2639,6 +2970,11 @@ export function insertNodeSubtrees(
       ...(sub.scheduled ? { scheduled: sub.scheduled } : {}),
       ...(sub.deadline ? { deadline: sub.deadline } : {}),
       ...(sub.priority ? { priority: sub.priority } : {}),
+      ...(typeof sub.reminderOffset === 'number' ? { reminderOffset: sub.reminderOffset } : {}),
+      ...(typeof sub.trackedMs === 'number' && sub.trackedMs > 0 ? { trackedMs: sub.trackedMs } : {}),
+      ...(sub.timeLogs && sub.timeLogs.length > 0
+        ? { timeLogs: sub.timeLogs.map((l) => ({ ...l })) }
+        : {}),
       ...(sub.viewConfig
         ? { viewConfig: JSON.parse(JSON.stringify(sub.viewConfig)) }
         : {}),

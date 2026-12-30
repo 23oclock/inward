@@ -1,12 +1,15 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Bell, Calendar, Clock, Flag, X } from 'lucide-react';
+import { Bell, Calendar, Clock, Flag, Pause, Play, RotateCcw, Timer, X } from 'lucide-react';
 import {
   type TaskPriority,
   type TodoStatus,
   combineDateAndTime,
   extractDatePart,
   extractTimePart,
+  formatDateTimeShort,
+  formatTrackedDuration,
+  getNodeTrackedMs,
   getTodayDateString,
   parseTodoPrefix,
 } from '@inward/core';
@@ -65,7 +68,23 @@ export const TaskMetaPopover: React.FC<TaskMetaPopoverProps> = ({
   const block = useInwardStore((s) => s.db.nodes[blockId]);
   const setTaskStatus = useInwardStore((s) => s.setTaskStatus);
   const updateTaskMeta = useInwardStore((s) => s.updateTaskMeta);
+  const toggleTaskTimer = useInwardStore((s) => s.toggleTaskTimer);
+  const resetTaskTimer = useInwardStore((s) => s.resetTaskTimer);
+  const deleteTaskTimeLog = useInwardStore((s) => s.deleteTaskTimeLog);
   const ref = useRef<HTMLDivElement | null>(null);
+  const isTimerRunning =
+    typeof block?.timerStartedAt === 'number' && block.timerStartedAt > 0;
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [showLogs, setShowLogs] = useState(false);
+
+  useEffect(() => {
+    if (!isTimerRunning) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [isTimerRunning, block?.timerStartedAt]);
 
   useEffect(() => {
     const onPointerDown = (e: PointerEvent) => {
@@ -100,13 +119,13 @@ export const TaskMetaPopover: React.FC<TaskMetaPopoverProps> = ({
     ? (() => {
         const rect = toZoomedRect(anchorRect);
         const vp = getZoomedViewportSize();
-        const estHeight = 258;
+        const estHeight = 292;
         const spaceBelow = vp.height - rect.bottom;
         const top =
           spaceBelow < estHeight && rect.top > estHeight
             ? Math.max(8, rect.top - estHeight)
             : rect.bottom + 4;
-        const left = Math.min(Math.max(8, rect.left), vp.width - 260);
+        const left = Math.min(Math.max(8, rect.left), vp.width - 292);
         return { top, left };
       })()
     : undefined;
@@ -124,7 +143,7 @@ export const TaskMetaPopover: React.FC<TaskMetaPopoverProps> = ({
           : `absolute z-40 ${
               placement === 'up' ? 'bottom-full mb-1.5' : 'top-full mt-1'
             } ${align === 'right' ? 'right-0' : 'left-0'}`
-      } w-[252px] rounded-lg border border-stone-200 bg-white p-2 text-[11px] shadow-lg`}
+      } w-[284px] rounded-lg border border-stone-200 bg-white p-2 text-[11px] shadow-lg`}
     >
       {/* Compact status pills */}
       <div className="flex flex-wrap gap-1 pb-2">
@@ -179,33 +198,38 @@ export const TaskMetaPopover: React.FC<TaskMetaPopoverProps> = ({
           </div>
         </div>
         <div className="flex items-center gap-1">
-          <input
-            type="date"
-            value={schedDate}
-            onChange={(e) => {
-              const nextDate = e.target.value;
-              updateTaskMeta(blockId, {
-                scheduled: nextDate ? combineDateAndTime(nextDate, schedTime) : null,
-              });
-            }}
-            className="min-w-0 flex-1 rounded border border-stone-200 px-1.5 py-0.5 text-[11px] text-stone-700 outline-none focus:border-amber-500"
-          />
-          <input
-            type="time"
-            value={schedTime}
-            title="设置具体时间（精确到分钟）"
-            onChange={(e) => {
-              const nextTime = e.target.value;
-              const baseDate = schedDate || today;
-              updateTaskMeta(blockId, {
-                scheduled: combineDateAndTime(baseDate, nextTime || null),
-              });
-              if (nextTime) {
-                void requestReminderPermission();
-              }
-            }}
-            className="w-[74px] shrink-0 rounded border border-stone-200 px-1 py-0.5 text-[11px] text-stone-700 outline-none focus:border-amber-500"
-          />
+          <div className="flex min-w-0 flex-1 items-center rounded border border-stone-200 bg-white transition-colors focus-within:border-amber-500">
+            <input
+              type="date"
+              value={schedDate}
+              onChange={(e) => {
+                const nextDate = e.target.value;
+                updateTaskMeta(blockId, {
+                  scheduled: nextDate ? combineDateAndTime(nextDate, schedTime) : null,
+                });
+              }}
+              className="min-w-0 flex-1 bg-transparent px-1.5 py-0.5 text-[11px] text-stone-700 outline-none"
+            />
+            <span className="h-3.5 w-px shrink-0 bg-stone-200" aria-hidden="true" />
+            <input
+              type="time"
+              value={schedTime}
+              title="设置具体时间（精确到分钟）"
+              onChange={(e) => {
+                const nextTime = e.target.value;
+                const baseDate = schedDate || today;
+                updateTaskMeta(blockId, {
+                  scheduled: combineDateAndTime(baseDate, nextTime || null),
+                });
+                if (nextTime) {
+                  void requestReminderPermission();
+                }
+              }}
+              className={`w-[86px] shrink-0 bg-transparent px-1.5 py-0.5 text-[11px] outline-none ${
+                schedTime ? 'text-stone-700' : 'text-stone-400'
+              }`}
+            />
+          </div>
           {block.scheduled && (
             <button
               type="button"
@@ -220,23 +244,24 @@ export const TaskMetaPopover: React.FC<TaskMetaPopoverProps> = ({
           )}
         </div>
         {schedDate && (
-          <div className="flex items-center gap-1 pt-0.5">
+          <div className="flex items-center gap-1.5 pt-0.5" title="未设时间时将默认设为 09:00">
             <Bell size={11} className="shrink-0 text-stone-400" />
             <span className="shrink-0 text-stone-400">提醒</span>
-            <div className="ml-auto flex gap-0.5">
+            <div className="flex flex-1 gap-1">
               {REMINDER_OPTIONS.map((opt) => {
                 const active = (block.reminderOffset ?? null) === opt.value;
                 return (
                   <button
                     key={String(opt.value)}
                     type="button"
+                    title={opt.value !== null && !schedTime ? '未设时间时将默认设为 09:00' : undefined}
                     onClick={() => {
                       updateTaskMeta(blockId, { reminderOffset: opt.value });
                       if (opt.value !== null) {
                         void requestReminderPermission();
                       }
                     }}
-                    className={`rounded px-1.5 py-0.5 transition-colors ${
+                    className={`flex-1 whitespace-nowrap rounded py-0.5 text-center transition-colors ${
                       active
                         ? 'bg-stone-900 font-medium text-white'
                         : 'bg-stone-100 text-stone-600 hover:bg-stone-200/80'
@@ -276,7 +301,7 @@ export const TaskMetaPopover: React.FC<TaskMetaPopoverProps> = ({
       </div>
 
       {/* Priority: single horizontal row */}
-      <div className="flex items-center gap-1.5 border-t border-stone-100 pt-1.5">
+      <div className="flex items-center gap-1.5 border-t border-stone-100 py-1.5">
         <Flag size={11} className="shrink-0 text-stone-400" />
         <span className="shrink-0 text-stone-400">优先</span>
         <div className="flex flex-1 gap-1">
@@ -299,6 +324,131 @@ export const TaskMetaPopover: React.FC<TaskMetaPopoverProps> = ({
           })}
         </div>
       </div>
+
+      {/* Task Timer + compact Done button + expandable session logs */}
+      {status !== null ? (() => {
+        const elapsedMs = getNodeTrackedMs(block, nowMs);
+        const canStartTimer = status !== 'DONE' && status !== 'CANCELED';
+        const logs = block.timeLogs ?? [];
+        const hasLogs = logs.length > 0;
+        return (
+          <div className="border-t border-stone-100 pt-1.5">
+            <div className="flex items-center gap-1.5">
+              <Timer size={11} className="shrink-0 text-stone-400" />
+              <span className="shrink-0 text-stone-400">计时</span>
+              <span className="font-mono text-[11px] tabular-nums text-stone-700">
+                {formatTrackedDuration(elapsedMs, { showSeconds: true })}
+              </span>
+              {hasLogs ? (
+                <button
+                  type="button"
+                  onClick={() => setShowLogs((v) => !v)}
+                  className="mr-auto rounded px-1 py-0.5 text-[10px] text-stone-400 transition-colors hover:bg-stone-100 hover:text-stone-700"
+                >
+                  {showLogs ? '收起' : `${logs.length}段`}
+                </button>
+              ) : (
+                <span className="flex-1" />
+              )}
+              {canStartTimer && (
+                <button
+                  type="button"
+                  onClick={() => toggleTaskTimer(blockId)}
+                  className={`inline-flex items-center gap-1 whitespace-nowrap rounded px-2 py-0.5 font-medium transition-colors ${
+                    isTimerRunning
+                      ? 'bg-amber-100 text-amber-800 hover:bg-amber-200/80'
+                      : 'bg-stone-100 text-stone-700 hover:bg-stone-200/80'
+                  }`}
+                >
+                  {isTimerRunning ? (
+                    <>
+                      <Pause size={10} className="fill-current" />
+                      <span>暂停</span>
+                    </>
+                  ) : (
+                    <>
+                      <Play size={10} className="fill-current" />
+                      <span>{elapsedMs >= 1000 ? '继续' : '开始'}</span>
+                    </>
+                  )}
+                </button>
+              )}
+              {(elapsedMs >= 1000 || isTimerRunning) && (
+                <button
+                  type="button"
+                  title="清零计时"
+                  onClick={() => resetTaskTimer(blockId)}
+                  className="rounded p-1 text-stone-400 transition-colors hover:bg-stone-100 hover:text-rose-600"
+                >
+                  <RotateCcw size={11} />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onClose}
+                className="ml-0.5 whitespace-nowrap rounded bg-stone-900 px-2 py-0.5 text-[11px] font-medium text-white transition-colors hover:bg-stone-700"
+              >
+                完成
+              </button>
+            </div>
+            {showLogs && (hasLogs || isTimerRunning) && (
+              <div className="mt-1.5 max-h-[112px] space-y-1 overflow-y-auto border-t border-stone-100 pt-1.5 text-[10.5px]">
+                {logs.map((log, idx) => {
+                  const startStr = formatDateTimeShort(log.start, undefined, true);
+                  const endStr = formatDateTimeShort(log.end, undefined, true);
+                  const sameDay = startStr.slice(0, 5) === endStr.slice(0, 5);
+                  const rangeLabel = sameDay
+                    ? `${startStr}–${endStr.slice(6)}`
+                    : `${startStr}–${endStr}`;
+                  return (
+                    <div
+                      key={`${log.start}-${idx}`}
+                      className="flex items-center gap-1.5 text-stone-500"
+                    >
+                      <span className="min-w-0 flex-1 truncate font-mono tabular-nums">
+                        {rangeLabel}
+                      </span>
+                      <span className="shrink-0 font-mono tabular-nums text-stone-700">
+                        {formatTrackedDuration(log.end - log.start)}
+                      </span>
+                      <button
+                        type="button"
+                        title="删除该段记录"
+                        onClick={() => deleteTaskTimeLog(blockId, idx)}
+                        className="rounded p-0.5 text-stone-400 hover:bg-stone-100 hover:text-rose-600"
+                      >
+                        <X size={10} />
+                      </button>
+                    </div>
+                  );
+                })}
+                {isTimerRunning && block.timerStartedAt && (
+                  <div className="flex items-center gap-1.5 text-amber-700">
+                    <span className="min-w-0 flex-1 truncate font-mono tabular-nums">
+                      {formatDateTimeShort(block.timerStartedAt, undefined, true)}–进行中
+                    </span>
+                    <span className="shrink-0 font-mono tabular-nums">
+                      {formatTrackedDuration(Math.max(0, nowMs - block.timerStartedAt), {
+                        showSeconds: true,
+                      })}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })() : (
+        <div className="flex items-center justify-end border-t border-stone-100 pt-1.5">
+          <button
+            type="button"
+            onClick={onClose}
+            className="whitespace-nowrap rounded bg-stone-900 px-2 py-0.5 text-[11px] font-medium text-white transition-colors hover:bg-stone-700"
+          >
+            完成
+          </button>
+        </div>
+      )}
     </div>
   );
 

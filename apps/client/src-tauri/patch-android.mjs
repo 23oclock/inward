@@ -115,61 +115,13 @@ class InwardAndroidBridge(
 
   @JavascriptInterface
   fun syncTaskReminders(remindersJson: String) {
-    try {
-      val alarmManager = activity.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-      val prefs = activity.getSharedPreferences("inward_reminders", Context.MODE_PRIVATE)
-      val prevCodes = prefs.getStringSet("active_codes", emptySet()) ?: emptySet()
-      for (codeStr in prevCodes) {
-        val code = codeStr.toIntOrNull() ?: continue
-        val cancelIntent = Intent(activity, TaskReminderReceiver::class.java)
-        val pi = PendingIntent.getBroadcast(
-          activity,
-          code,
-          cancelIntent,
-          PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
-        )
-        if (pi != null) {
-          alarmManager.cancel(pi)
-          pi.cancel()
-        }
-      }
+    TaskReminderReceiver.rescheduleAll(activity, remindersJson)
+  }
 
-      val arr = JSONArray(remindersJson)
-      val nextCodes = HashSet<String>()
-      val now = System.currentTimeMillis()
-      for (i in 0 until arr.length()) {
-        val item = arr.optJSONObject(i) ?: continue
-        val id = item.optString("id", "")
-        val title = item.optString("title", "任务提醒")
-        val body = item.optString("body", "")
-        val triggerAt = item.optLong("triggerAt", 0L)
-        if (id.isEmpty() || triggerAt <= now) continue
-
-        val reqCode = (id.hashCode() and 0x7fffffff)
-        nextCodes.add(reqCode.toString())
-        val intent = Intent(activity, TaskReminderReceiver::class.java).apply {
-          putExtra("id", id)
-          putExtra("title", title)
-          putExtra("body", body)
-          putExtra("code", reqCode)
-        }
-        val pi = PendingIntent.getBroadcast(
-          activity,
-          reqCode,
-          intent,
-          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarmManager.canScheduleExactAlarms()
-        if (canExact) {
-          alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
-        } else {
-          alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
-        }
-      }
-      prefs.edit().putStringSet("active_codes", nextCodes).apply()
-    } catch (_: Exception) {
-      // ignore alarm scheduling errors
-    }
+  @JavascriptInterface
+  fun showTaskNotification(id: String, title: String, body: String) {
+    val code = (id.hashCode() and 0x7fffffff)
+    TaskReminderReceiver.showNotification(activity, code, title, body)
   }
 
   @JavascriptInterface
@@ -600,6 +552,7 @@ writeFile(
   path.join(javaPkgDir, 'TaskReminderReceiver.kt'),
   `package app.inward.notes
 
+import android.app.AlarmManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -608,52 +561,130 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import androidx.core.app.NotificationCompat
+import org.json.JSONArray
 
 class TaskReminderReceiver : BroadcastReceiver() {
   override fun onReceive(context: Context, intent: Intent) {
+    if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
+      val prefs = context.getSharedPreferences("inward_reminders", Context.MODE_PRIVATE)
+      val saved = prefs.getString("reminders_json", null)
+      if (!saved.isNullOrEmpty()) {
+        rescheduleAll(context, saved)
+      }
+      return
+    }
     val title = intent.getStringExtra("title") ?: "任务提醒"
     val body = intent.getStringExtra("body") ?: ""
     val code = intent.getIntExtra("code", (System.currentTimeMillis() and 0x7fffffff).toInt())
+    showNotification(context, code, title, body)
+  }
 
-    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-    val channelId = "inward_task_reminders"
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      val ch = NotificationChannel(
-        channelId,
-        "任务提醒",
-        NotificationManager.IMPORTANCE_HIGH,
-      ).apply {
-        description = "Inward 任务计划时间到达提醒"
-        enableVibration(true)
+  companion object {
+    private const val CHANNEL_ID = "inward_task_reminders"
+
+    fun showNotification(context: Context, code: Int, title: String, body: String) {
+      val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val ch = NotificationChannel(
+          CHANNEL_ID,
+          "任务提醒",
+          NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+          description = "Inward 任务计划时间到达提醒"
+          enableVibration(true)
+          setShowBadge(true)
+        }
+        nm.createNotificationChannel(ch)
       }
-      nm.createNotificationChannel(ch)
+
+      val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)?.apply {
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+      }
+      val pending = if (launchIntent != null) {
+        PendingIntent.getActivity(
+          context,
+          code,
+          launchIntent,
+          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+      } else {
+        null
+      }
+
+      val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+        .setSmallIcon(R.mipmap.ic_launcher)
+        .setContentTitle("任务提醒 · $title")
+        .setContentText(body)
+        .setCategory(NotificationCompat.CATEGORY_REMINDER)
+        .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setDefaults(NotificationCompat.DEFAULT_ALL)
+        .setAutoCancel(true)
+        .apply { if (pending != null) setContentIntent(pending) }
+        .build()
+
+      nm.notify(code, notification)
     }
 
-    val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)?.apply {
-      flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-    }
-    val pending = if (launchIntent != null) {
-      PendingIntent.getActivity(
-        context,
-        code,
-        launchIntent,
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-      )
-    } else {
-      null
-    }
+    fun rescheduleAll(context: Context, remindersJson: String) {
+      try {
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+        val prefs = context.getSharedPreferences("inward_reminders", Context.MODE_PRIVATE)
+        val prevCodes = prefs.getStringSet("active_codes", emptySet()) ?: emptySet()
+        for (codeStr in prevCodes) {
+          val code = codeStr.toIntOrNull() ?: continue
+          val cancelIntent = Intent(context, TaskReminderReceiver::class.java)
+          val pi = PendingIntent.getBroadcast(
+            context,
+            code,
+            cancelIntent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
+          )
+          if (pi != null) {
+            alarmManager.cancel(pi)
+            pi.cancel()
+          }
+        }
 
-    val notification = NotificationCompat.Builder(context, channelId)
-      .setSmallIcon(R.mipmap.ic_launcher)
-      .setContentTitle("任务提醒 · $title")
-      .setContentText(body)
-      .setPriority(NotificationCompat.PRIORITY_HIGH)
-      .setDefaults(NotificationCompat.DEFAULT_ALL)
-      .setAutoCancel(true)
-      .apply { if (pending != null) setContentIntent(pending) }
-      .build()
+        val arr = JSONArray(remindersJson)
+        val nextCodes = HashSet<String>()
+        val now = System.currentTimeMillis()
+        for (i in 0 until arr.length()) {
+          val item = arr.optJSONObject(i) ?: continue
+          val id = item.optString("id", "")
+          val title = item.optString("title", "任务提醒")
+          val body = item.optString("body", "")
+          val triggerAt = item.optLong("triggerAt", 0L)
+          if (id.isEmpty() || triggerAt <= now) continue
 
-    nm.notify(code, notification)
+          val reqCode = (id.hashCode() and 0x7fffffff)
+          nextCodes.add(reqCode.toString())
+          val intent = Intent(context, TaskReminderReceiver::class.java).apply {
+            putExtra("id", id)
+            putExtra("title", title)
+            putExtra("body", body)
+            putExtra("code", reqCode)
+          }
+          val pi = PendingIntent.getBroadcast(
+            context,
+            reqCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+          )
+          val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarmManager.canScheduleExactAlarms()
+          if (canExact) {
+            alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
+          } else {
+            alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
+          }
+        }
+        prefs.edit()
+          .putStringSet("active_codes", nextCodes)
+          .putString("reminders_json", remindersJson)
+          .apply()
+      } catch (_: Exception) {
+        // ignore alarm scheduling errors
+      }
+    }
   }
 }
 `,
@@ -787,6 +818,24 @@ if (fs.existsSync(manifestPath)) {
       '<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
     );
   }
+  if (!manifest.includes('android.permission.SCHEDULE_EXACT_ALARM')) {
+    manifest = manifest.replace(
+      '<uses-permission android:name="android.permission.INTERNET" />',
+      '<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />',
+    );
+  }
+  if (!manifest.includes('android.permission.USE_EXACT_ALARM')) {
+    manifest = manifest.replace(
+      '<uses-permission android:name="android.permission.INTERNET" />',
+      '<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />',
+    );
+  }
+  if (!manifest.includes('android.permission.RECEIVE_BOOT_COMPLETED')) {
+    manifest = manifest.replace(
+      '<uses-permission android:name="android.permission.INTERNET" />',
+      '<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />',
+    );
+  }
   if (!manifest.includes('android:windowSoftInputMode')) {
     manifest = manifest.replace(
       'android:name=".MainActivity"',
@@ -825,7 +874,11 @@ if (fs.existsSync(manifestPath)) {
       '        <provider',
       `        <receiver
             android:name=".TaskReminderReceiver"
-            android:exported="false" />
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
 
         <provider`,
     );

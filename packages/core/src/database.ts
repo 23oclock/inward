@@ -24,6 +24,8 @@ import {
   createId,
   findRootNodeByTitle,
   getNodeDisplayTitle,
+  getNodeTimeBounds,
+  getNodeTrackedMs,
   getSubtaskProgress,
   getTodayDateString,
   isJournalNode,
@@ -65,6 +67,9 @@ export const SYSTEM_TAG_BUILTIN_FIELDS: Partial<
     { field: '$priority', label: '优先级' },
     { field: '$scheduled', label: '计划日期' },
     { field: '$deadline', label: '截止日期' },
+    { field: '$duration', label: '耗时' },
+    { field: '$startedAt', label: '开始时间' },
+    { field: '$endedAt', label: '结束时间' },
   ],
 };
 
@@ -155,6 +160,9 @@ export const BUILT_IN_FIELDS: Record<string, FieldDescriptor> = {
   $priority: { field: '$priority', label: '优先级', isBuiltIn: true, type: 'priority' },
   $scheduled: { field: '$scheduled', label: '计划日期', isBuiltIn: true, type: 'date' },
   $deadline: { field: '$deadline', label: '截止日期', isBuiltIn: true, type: 'date' },
+  $duration: { field: '$duration', label: '耗时', isBuiltIn: true, type: 'number' },
+  $startedAt: { field: '$startedAt', label: '开始时间', isBuiltIn: true, type: 'datetime' },
+  $endedAt: { field: '$endedAt', label: '结束时间', isBuiltIn: true, type: 'datetime' },
   $progress: { field: '$progress', label: '子任务', isBuiltIn: true, type: 'progress' },
   $backlinks: { field: '$backlinks', label: '反链', isBuiltIn: true, type: 'number' },
   $children: { field: '$children', label: '子节点', isBuiltIn: true, type: 'number' },
@@ -914,6 +922,9 @@ export const TASK_BUILT_IN_FIELDS = [
   '$priority',
   '$scheduled',
   '$deadline',
+  '$duration',
+  '$startedAt',
+  '$endedAt',
 ] as const;
 
 export function isTaskBuiltInField(field: string): boolean {
@@ -1135,6 +1146,9 @@ export function buildDefaultViewConfig(
           { field: '$status', visible: true },
           { field: '$priority', visible: true },
           { field: '$scheduled', visible: true },
+          { field: '$duration', visible: true },
+          { field: '$startedAt', visible: false },
+          { field: '$endedAt', visible: false },
           { field: '$deadline', visible: false },
           { field: '$tags', visible: false },
           { field: '$root', visible: true },
@@ -1914,6 +1928,12 @@ export function getRowFieldValue(
       return row.node.scheduled ?? null;
     case '$deadline':
       return row.node.deadline ?? null;
+    case '$duration':
+      return getNodeTrackedMs(row.node);
+    case '$startedAt':
+      return getNodeTimeBounds(row.node).startedAt;
+    case '$endedAt':
+      return getNodeTimeBounds(row.node).endedAt;
     case '$progress':
       return row.progress.total > 0 ? row.progress.done / row.progress.total : null;
     case '$backlinks':

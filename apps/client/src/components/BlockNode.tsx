@@ -27,6 +27,7 @@ import {
 import {
   type TodoStatus,
   DEFAULT_TASKS_VIEW_ID,
+  extractTimePart,
   formatImageMarkdown,
   getAllActiveRootNodes,
   getAncestors,
@@ -45,6 +46,7 @@ import {
   type LiveBlockEditorHandle,
 } from './LiveBlockEditor';
 import { TaskMetaPopover } from './TaskMetaPopover';
+import { TaskTimerBadge } from './TaskTimerBadge';
 import { RichInlineContent, renderRichInlineToHtml } from './RichInlineContent';
 import { InwardImage } from './InwardImage';
 import { isLikelyImageFile, saveImageAsset } from '../utils/assetStore';
@@ -336,6 +338,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
     const moveDown = useInwardStore((s) => s.moveDown);
     const toggleCollapseBlock = useInwardStore((s) => s.toggleCollapseBlock);
     const toggleTodo = useInwardStore((s) => s.toggleTodo);
+    const toggleTaskTimer = useInwardStore((s) => s.toggleTaskTimer);
     const cycleTaskStatus = useInwardStore((s) => s.cycleTaskStatus);
     const openPageById = useInwardStore((s) => s.openPageById);
     const openPageByTitle = useInwardStore((s) => s.openPageByTitle);
@@ -1980,80 +1983,92 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                 )}
 
                 {/* Single unified task schedule/meta trigger:
-                    - If scheduled/deadline exists: the inline date pill itself is the sole trigger
-                    - If no date yet: a subtle hover-only calendar icon appears inline */}
-                {todoStatus && !isZoomRoot && (
-                  <span className="inward-task-meta relative ml-1.5">
-                    {block.scheduled || block.deadline ? (
-                      <>
-                        {block.scheduled && (
-                          <span
-                            role="button"
-                            data-task-meta-trigger="true"
-                            title="点击修改计划日期、状态与优先级"
-                            onMouseDown={(e) => e.preventDefault()}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              const r =
-                                (e.currentTarget as HTMLElement).getBoundingClientRect();
-                              setTaskMetaAnchor({
-                                top: r.top,
-                                bottom: r.bottom,
-                                left: r.left,
-                                right: r.right,
-                              });
-                              setTaskMetaOpen((v) => !v);
-                            }}
-                            className={`inline-flex h-[18px] cursor-pointer items-center gap-0.5 rounded px-1 hover:bg-stone-200/60 ${
-                              todoStatus !== 'DONE' &&
-                              todoStatus !== 'CANCELED' &&
-                              todoStatus !== 'SOMEDAY' &&
-                              isScheduleOverdue(block.scheduled)
-                                ? 'text-rose-600'
-                                : 'text-stone-400'
-                            }`}
-                          >
-                            <Calendar size={11} />
-                            <span>{block.scheduled.slice(5)}</span>
-                            {typeof block.reminderOffset === 'number' && (
+                    - Always-visible pills (scheduled, deadline, active/elapsed timer) render first
+                    - Hover-only desktop action icons render last so visible badges never have leading gaps */}
+                {todoStatus && !isZoomRoot && (() => {
+                  const isTimerRunning =
+                    typeof block.timerStartedAt === 'number' && block.timerStartedAt > 0;
+                  const hasVisibleTimer =
+                    isTimerRunning || (block.trackedMs ?? 0) >= 1000;
+                  const canStartTimer =
+                    todoStatus !== 'DONE' && todoStatus !== 'CANCELED';
+                  return (
+                    <span className="inward-task-meta relative ml-1.5 inline-flex items-center gap-0.5">
+                      {block.scheduled && (
+                        <span
+                          role="button"
+                          data-task-meta-trigger="true"
+                          title="点击修改计划日期、状态与优先级"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const r =
+                              (e.currentTarget as HTMLElement).getBoundingClientRect();
+                            setTaskMetaAnchor({
+                              top: r.top,
+                              bottom: r.bottom,
+                              left: r.left,
+                              right: r.right,
+                            });
+                            setTaskMetaOpen((v) => !v);
+                          }}
+                          className={`inline-flex h-[18px] cursor-pointer items-center gap-0.5 whitespace-nowrap rounded px-1 hover:bg-stone-200/60 ${
+                            todoStatus !== 'DONE' &&
+                            todoStatus !== 'CANCELED' &&
+                            todoStatus !== 'SOMEDAY' &&
+                            isScheduleOverdue(block.scheduled)
+                              ? 'text-rose-600'
+                              : 'text-stone-400'
+                          }`}
+                        >
+                          <Calendar size={11} />
+                          <span>{block.scheduled.slice(5)}</span>
+                          {typeof block.reminderOffset === 'number' &&
+                            Boolean(extractTimePart(block.scheduled)) && (
                               <Bell size={10} className="ml-0.5 text-amber-600" />
                             )}
-                          </span>
-                        )}
-                        {block.deadline && (
-                          <span
-                            role="button"
-                            data-task-meta-trigger="true"
-                            title="点击修改截止日期、状态与优先级"
-                            onMouseDown={(e) => e.preventDefault()}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              const r =
-                                (e.currentTarget as HTMLElement).getBoundingClientRect();
-                              setTaskMetaAnchor({
-                                top: r.top,
-                                bottom: r.bottom,
-                                left: r.left,
-                                right: r.right,
-                              });
-                              setTaskMetaOpen((v) => !v);
-                            }}
-                            className={`inline-flex h-[18px] cursor-pointer items-center gap-0.5 rounded px-1 hover:bg-stone-200/60 ${
-                              todoStatus !== 'DONE' &&
-                              todoStatus !== 'CANCELED' &&
-                              todoStatus !== 'SOMEDAY' &&
-                              isScheduleOverdue(block.deadline)
-                                ? 'text-rose-600'
-                                : 'text-amber-700/80'
-                            }`}
-                          >
-                            <Clock size={11} />
-                            <span>{block.deadline.slice(5)}</span>
-                          </span>
-                        )}
-                      </>
-                    ) : (
-                      !isMobile && (
+                        </span>
+                      )}
+                      {block.deadline && (
+                        <span
+                          role="button"
+                          data-task-meta-trigger="true"
+                          title="点击修改截止日期、状态与优先级"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const r =
+                              (e.currentTarget as HTMLElement).getBoundingClientRect();
+                            setTaskMetaAnchor({
+                              top: r.top,
+                              bottom: r.bottom,
+                              left: r.left,
+                              right: r.right,
+                            });
+                            setTaskMetaOpen((v) => !v);
+                          }}
+                          className={`inline-flex h-[18px] cursor-pointer items-center gap-0.5 whitespace-nowrap rounded px-1 hover:bg-stone-200/60 ${
+                            todoStatus !== 'DONE' &&
+                            todoStatus !== 'CANCELED' &&
+                            todoStatus !== 'SOMEDAY' &&
+                            isScheduleOverdue(block.deadline)
+                              ? 'text-rose-600'
+                              : 'text-amber-700/80'
+                          }`}
+                        >
+                          <Clock size={11} />
+                          <span>{block.deadline.slice(5)}</span>
+                        </span>
+                      )}
+                      {hasVisibleTimer && (
+                        <TaskTimerBadge
+                          trackedMs={block.trackedMs}
+                          timerStartedAt={block.timerStartedAt}
+                          canStart={canStartTimer}
+                          onToggle={() => toggleTaskTimer(blockId)}
+                        />
+                      )}
+                      {!isMobile && !block.scheduled && !block.deadline && (
                         <button
                           type="button"
                           data-task-meta-trigger="true"
@@ -2077,19 +2092,28 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                         >
                           <Calendar size={12} />
                         </button>
-                      )
-                    )}
+                      )}
+                      {!isMobile && !hasVisibleTimer && canStartTimer && (
+                        <TaskTimerBadge
+                          trackedMs={0}
+                          timerStartedAt={null}
+                          canStart={true}
+                          showIdlePlay={true}
+                          onToggle={() => toggleTaskTimer(blockId)}
+                        />
+                      )}
 
-                    {taskMetaOpen && (
-                      <TaskMetaPopover
-                        blockId={blockId}
-                        align="left"
-                        anchorRect={taskMetaAnchor}
-                        onClose={() => setTaskMetaOpen(false)}
-                      />
-                    )}
-                  </span>
-                )}
+                      {taskMetaOpen && (
+                        <TaskMetaPopover
+                          blockId={blockId}
+                          align="left"
+                          anchorRect={taskMetaAnchor}
+                          onClose={() => setTaskMetaOpen(false)}
+                        />
+                      )}
+                    </span>
+                  );
+                })()}
               </div>
               );
 

@@ -61,10 +61,32 @@ export function markReminderFired(nodeId: string, triggerAt: number): void {
   saveFiredMap(map);
 }
 
+export function isTauriDesktop(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    '__TAURI_INTERNALS__' in window &&
+    !window.InwardAndroid
+  );
+}
+
 export async function requestReminderPermission(): Promise<void> {
   if (typeof window === 'undefined') return;
   if (window.InwardAndroid?.requestNotificationPermission) {
     window.InwardAndroid.requestNotificationPermission();
+    return;
+  }
+  if (isTauriDesktop()) {
+    try {
+      const { isPermissionGranted, requestPermission } = await import(
+        '@tauri-apps/plugin-notification'
+      );
+      const granted = await isPermissionGranted();
+      if (!granted) {
+        await requestPermission();
+      }
+    } catch {
+      // ignore desktop notification permission errors
+    }
     return;
   }
   if ('Notification' in window && Notification.permission === 'default') {
@@ -173,12 +195,48 @@ export function playReminderChime(): void {
   }
 }
 
-export function showDesktopNotification(
+export async function showSystemNotification(
   item: DueReminderItem,
   onClick?: () => void,
-): void {
-  if (typeof window === 'undefined' || !('Notification' in window)) return;
-  if (Notification.permission !== 'granted') return;
+): Promise<boolean> {
+  if (typeof window === 'undefined') return false;
+
+  if (window.InwardAndroid?.showTaskNotification) {
+    try {
+      window.InwardAndroid.showTaskNotification(
+        item.nodeId,
+        item.title,
+        `计划时间：${item.scheduled}`,
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  if (isTauriDesktop()) {
+    try {
+      const { isPermissionGranted, requestPermission, sendNotification } =
+        await import('@tauri-apps/plugin-notification');
+      let granted = await isPermissionGranted();
+      if (!granted) {
+        const res = await requestPermission();
+        granted = res === 'granted';
+      }
+      if (!granted) return false;
+      sendNotification({
+        title: `任务提醒 · ${item.title}`,
+        body: `计划时间：${item.scheduled}`,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  if (!('Notification' in window) || Notification.permission !== 'granted') {
+    return false;
+  }
   try {
     const n = new Notification(`任务提醒 · ${item.title}`, {
       body: `计划时间：${item.scheduled}`,
@@ -191,7 +249,10 @@ export function showDesktopNotification(
         n.close();
       };
     }
+    return true;
   } catch {
-    // ignore
+    return false;
   }
 }
+
+export const showDesktopNotification = showSystemNotification;

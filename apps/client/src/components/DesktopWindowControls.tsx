@@ -83,8 +83,8 @@ export const DesktopWindowControls: React.FC = () => {
       </button>
       <button
         type="button"
-        title="关闭"
-        aria-label="关闭"
+        title="最小化到系统托盘"
+        aria-label="最小化到系统托盘"
         onClick={handleClose}
         className="flex h-7 w-8 items-center justify-center rounded-md text-stone-500 transition-colors hover:bg-rose-500/90 hover:text-white"
       >

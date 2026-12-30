@@ -1,7 +1,7 @@
 import { isTauriRuntime } from './nativeStorage';
 
 export const GITHUB_REPO = '23oclock/inward';
-export const FALLBACK_APP_VERSION = '0.3.0';
+export const FALLBACK_APP_VERSION = '0.3.1';
 const MIRROR_PREFIX_STORAGE_KEY = 'inward_update_mirror_v1';
 const LAN_UPDATE_URL_STORAGE_KEY = 'inward_lan_update_url_v1';
 export const DEFAULT_LAN_UPDATE_URL = 'http://192.168.1.9:5173';
@@ -22,6 +22,7 @@ export interface InwardAndroidInterface {
   downloadAndInstallApk?: (apkUrl: string, versionName: string) => void;
   requestNotificationPermission?: () => void;
   syncTaskReminders?: (remindersJson: string) => void;
+  showTaskNotification?: (id: string, title: string, body: string) => void;
 }
 
 declare global {

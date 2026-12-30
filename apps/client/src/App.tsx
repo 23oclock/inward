@@ -51,7 +51,7 @@ import {
   collectUpcomingReminders,
   markReminderFired,
   playReminderChime,
-  showDesktopNotification,
+  showSystemNotification,
 } from './utils/taskReminders';
 import { hasAndroidNativeUpdater } from './utils/appUpdater';
 import {
@@ -225,15 +225,15 @@ export const App: React.FC = () => {
 
       for (const item of due) {
         markReminderFired(item.nodeId, item.triggerAt);
-        if (!hasAndroidNativeUpdater()) {
-          showDesktopNotification(item, () => {
-            const st = useInwardStore.getState();
-            st.openPageById(item.rootId);
-            st.selectBlock(item.nodeId);
-          });
-        }
+        void showSystemNotification(item, () => {
+          const st = useInwardStore.getState();
+          st.openPageById(item.rootId);
+          st.selectBlock(item.nodeId);
+        });
       }
-      playReminderChime();
+      if (!hasAndroidNativeUpdater() && document.visibilityState === 'visible') {
+        playReminderChime();
+      }
       setDueReminders((prev) => {
         const seen = new Set(prev.map((p) => `${p.nodeId}@${p.triggerAt}`));
         const additions = due.filter((d) => !seen.has(`${d.nodeId}@${d.triggerAt}`));
