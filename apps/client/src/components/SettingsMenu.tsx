@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpCircle,
+  Bell,
   Cloud,
   Command,
   Download,
@@ -24,6 +25,7 @@ import { useInwardStore } from '../store/useInwardStore';
 import { confirmAndDeletePage, isPageDeletable } from '../utils/confirmDeletePage';
 import { formatAssetBytes } from '../utils/assetStore';
 import { cleanupUnusedAssets, findUnusedLocalAssets } from '../utils/syncClient';
+import { hasAndroidNativeUpdater } from '../utils/appUpdater';
 import {
   DEFAULT_FONT_SIZE,
   DEFAULT_MOBILE_PADDING,
@@ -218,6 +220,26 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({ isMobile }) => {
             <ArrowUpCircle size={15} className="text-stone-400" />
             <span>检查更新</span>
           </button>
+
+          {hasAndroidNativeUpdater() && (
+            <button
+              type="button"
+              onClick={run(() => window.InwardAndroid?.requestBackgroundKeepAlive?.())}
+              className={itemClass}
+            >
+              <Bell size={15} className="text-stone-400" />
+              <span className="flex-1">后台提醒与保活</span>
+              <span
+                className={`text-[11px] ${
+                  window.InwardAndroid?.isIgnoringBatteryOptimizations?.()
+                    ? 'text-emerald-600'
+                    : 'text-amber-600'
+                }`}
+              >
+                {window.InwardAndroid?.isIgnoringBatteryOptimizations?.() ? '已允许' : '去开启'}
+              </span>
+            </button>
+          )}
 
           <div className="my-1 h-px bg-stone-100" />
 

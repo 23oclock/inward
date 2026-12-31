@@ -25,6 +25,7 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import android.view.View
 import android.webkit.JavascriptInterface
@@ -122,6 +123,74 @@ class InwardAndroidBridge(
   fun showTaskNotification(id: String, title: String, body: String) {
     val code = (id.hashCode() and 0x7fffffff)
     TaskReminderReceiver.showNotification(activity, code, title, body)
+  }
+
+  @JavascriptInterface
+  fun isIgnoringBatteryOptimizations(): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+    val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
+    return pm.isIgnoringBatteryOptimizations(activity.packageName)
+  }
+
+  @JavascriptInterface
+  fun requestBackgroundKeepAlive() {
+    requestNotificationPermission()
+    activity.runOnUiThread {
+      try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !isIgnoringBatteryOptimizations()) {
+          val intent = Intent(
+            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+            Uri.parse("package:\${activity.packageName}"),
+          ).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          }
+          try {
+            activity.startActivity(intent)
+            return@runOnUiThread
+          } catch (_: Exception) {
+            try {
+              activity.startActivity(
+                Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                  addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                },
+              )
+              return@runOnUiThread
+            } catch (_: Exception) {
+              // fall through to app details
+            }
+          }
+        }
+        val alarmManager = activity.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+          alarmManager != null &&
+          !alarmManager.canScheduleExactAlarms()
+        ) {
+          try {
+            activity.startActivity(
+              Intent(
+                Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                Uri.parse("package:\${activity.packageName}"),
+              ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+              },
+            )
+            return@runOnUiThread
+          } catch (_: Exception) {
+            // fall through to app details
+          }
+        }
+        activity.startActivity(
+          Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.parse("package:\${activity.packageName}"),
+          ).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          },
+        )
+      } catch (_: Exception) {
+        // ignore settings launch failure
+      }
+    }
   }
 
   @JavascriptInterface
@@ -559,6 +628,8 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
+import android.media.RingtoneManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import org.json.JSONArray
@@ -580,18 +651,27 @@ class TaskReminderReceiver : BroadcastReceiver() {
   }
 
   companion object {
-    private const val CHANNEL_ID = "inward_task_reminders"
+    private const val CHANNEL_ID = "inward_task_alarms_v2"
 
     fun showNotification(context: Context, code: Int, title: String, body: String) {
       val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+      val alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+        ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
         val ch = NotificationChannel(
           CHANNEL_ID,
-          "任务提醒",
+          "任务闹钟提醒",
           NotificationManager.IMPORTANCE_HIGH,
         ).apply {
-          description = "Inward 任务计划时间到达提醒"
+          description = "Inward 任务计划时间到达闹钟提醒"
+          val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_ALARM)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+          setSound(alarmUri, attrs)
           enableVibration(true)
+          vibrationPattern = longArrayOf(0, 400, 200, 400)
+          setBypassDnd(true)
           setShowBadge(true)
         }
         nm.createNotificationChannel(ch)
@@ -615,9 +695,11 @@ class TaskReminderReceiver : BroadcastReceiver() {
         .setSmallIcon(R.mipmap.ic_launcher)
         .setContentTitle("任务提醒 · $title")
         .setContentText(body)
-        .setCategory(NotificationCompat.CATEGORY_REMINDER)
-        .setPriority(NotificationCompat.PRIORITY_HIGH)
-        .setDefaults(NotificationCompat.DEFAULT_ALL)
+        .setCategory(NotificationCompat.CATEGORY_ALARM)
+        .setPriority(NotificationCompat.PRIORITY_MAX)
+        .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+        .setSound(alarmUri)
+        .setVibrate(longArrayOf(0, 400, 200, 400))
         .setAutoCancel(true)
         .apply { if (pending != null) setContentIntent(pending) }
         .build()
@@ -672,7 +754,20 @@ class TaskReminderReceiver : BroadcastReceiver() {
           )
           val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarmManager.canScheduleExactAlarms()
           if (canExact) {
-            alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
+            val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)?.apply {
+              flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val showIntent = if (launchIntent != null) {
+              PendingIntent.getActivity(
+                context,
+                reqCode,
+                launchIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+              )
+            } else {
+              pi
+            }
+            alarmManager.setAlarmClock(AlarmManager.AlarmClockInfo(triggerAt, showIntent), pi)
           } else {
             alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
           }
@@ -834,6 +929,12 @@ if (fs.existsSync(manifestPath)) {
     manifest = manifest.replace(
       '<uses-permission android:name="android.permission.INTERNET" />',
       '<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />',
+    );
+  }
+  if (!manifest.includes('android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS')) {
+    manifest = manifest.replace(
+      '<uses-permission android:name="android.permission.INTERNET" />',
+      '<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />',
     );
   }
   if (!manifest.includes('android:windowSoftInputMode')) {

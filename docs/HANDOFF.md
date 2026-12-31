@@ -1,6 +1,6 @@
 # Inward v2 架构全景、模块地图与原生打包/同步指南
 
-> 最后更新：2026-12-31（当前版本：`v0.3.1`）  
+> 最后更新：2026-12-31（当前版本：`v0.3.2`）  
 > 项目路径：`c:\Users\chuan\Desktop\inward`
 
 ## 1. 核心架构全景（v2）
@@ -64,3 +64,7 @@
 - **独立任务计时器与分段明细**：新增独立的 `▶ 开始 / ⏸ 暂停` 计时开关（不新增任务状态，开始计时自动将活跃任务推进至 `DOING`「下一步」并自动暂停上一个计时中的任务，完成/取消时自动停表累加）；悬停未设日期的任务保持 `📅` 在左、`▶` 在右且常驻胶囊无前导空白；记录分段 `timeLogs`（支持在弹窗展开 `N段` 明细与单段删除，及 Markdown `duration::` / `time-logs::` 双向同步）；多维表格支持 `$duration`（耗时）、`$startedAt`（开始时间，精确到秒）、`$endedAt`（结束时间，计时中显示「进行中」）三列筛选/排序/显示。
 - **系统级原生通知**：Windows 桌面端接入 `@tauri-apps/plugin-notification`（`tauri-plugin-notification` + `capabilities/desktop.json`）弹出原生 Windows Toast 通知；Android 端补充 `USE_EXACT_ALARM` / `SCHEDULE_EXACT_ALARM` / `RECEIVE_BOOT_COMPLETED`（重启自动恢复闹钟）与统一 `TaskReminderReceiver.showNotification` 高优先级系统通知。
 - **桌面端系统托盘**：启用 Tauri `tray-icon`，点击右上角 `×`（或 `Alt+F4`）隐藏窗口到系统托盘保持后台提醒运行，左键托盘恢复窗口，右键托盘菜单提供「打开 Inward / 退出」。
+
+### `v0.3.2`（Android 闹钟级提醒与一键电池白名单）
+- **闹钟级唤醒**：Android 提醒从 `setExactAndAllowWhileIdle` 升级为系统最高优先级的 `AlarmManager.setAlarmClock`，通知渠道升级为 `inward_task_alarms_v2`（`USAGE_ALARM` 闹钟铃声通道 + `CATEGORY_ALARM` + 震动 + 勿扰穿透）。
+- **一键后台保活**：申请 `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` 权限并在手机端 `•••` 菜单新增「后台提醒与保活」（实时显示 `已允许 / 去开启` 状态，点击直达电池优化白名单或应用详情页）。
