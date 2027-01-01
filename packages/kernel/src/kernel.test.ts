@@ -38,6 +38,62 @@ function makeNode(overrides: Partial<InwardNode> & { id: string }): InwardNode {
   };
 }
 
+class ControlledStorage extends MemoryStorageAdapter {
+  attempts: Array<{ resolve(): void; reject(error: Error): void; done: Promise<void> }> = [];
+  active = 0;
+  peak = 0;
+
+  override save(db: InwardDB) {
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    this.peak = Math.max(this.peak, ++this.active);
+    const done = promise.then(() => super.save(db)).finally(() => {
+      this.active--;
+    });
+    this.attempts.push({ resolve, reject, done });
+    return done;
+  }
+}
+
+// 01 characterization. Replace these failure expectations with queue guarantees in 02.
+test('01: a delayed timer save can overwrite a newer flushed snapshot', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1700000000000 });
+  const storage = new ControlledStorage();
+  const kernel = createInwardKernel();
+  await kernel.init({ storage, deviceId: 'race', initialDbFactory: () => createEmptyDB(), persistDebounceMs: 800 });
+  const { node } = kernel.nodes.ensureRoot('Inbox');
+  const id = node.children[0];
+  kernel.nodes.updateContent(id, 'v1');
+  t.mock.timers.tick(800);
+  assert.equal(storage.active, 1);
+  kernel.nodes.updateContent(id, 'v2');
+  kernel.nodes.updateContent(id, 'v3');
+  const flush = kernel.flushPersist();
+  assert.equal(storage.peak, 2);
+  storage.attempts[1].resolve();
+  await flush;
+  assert.equal((await storage.load())?.nodes[id].content, 'v3');
+  storage.attempts[0].resolve();
+  await storage.attempts[0].done;
+  await kernel.dispose();
+  assert.equal(storage.active, 0);
+  assert.equal((await storage.load())?.nodes[id].content, 'v1');
+});
+
+test('01: failed flush clears dirty state and retry skips the unsaved edit', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1700000000000 });
+  const storage = new ControlledStorage();
+  const kernel = createInwardKernel();
+  await kernel.init({ storage, deviceId: 'retry', initialDbFactory: () => createEmptyDB() });
+  kernel.nodes.ensureRoot('Unsaved');
+  const flush = kernel.flushPersist();
+  storage.attempts[0].reject(new Error('disk full'));
+  await assert.rejects(flush, /disk full/);
+  await kernel.flushPersist();
+  await kernel.dispose();
+  assert.equal(storage.attempts.length, 1);
+  assert.equal(await storage.load(), null);
+});
+
 test('lifecycle, persistence, and clean dispose', async () => {
   const storage = new MemoryStorageAdapter();
   const kernel = createInwardKernel();

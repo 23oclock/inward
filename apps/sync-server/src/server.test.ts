@@ -14,6 +14,48 @@ import {
 } from '@inward/core';
 import { createSyncServer } from './server.ts';
 
+test('01: legacy timestamp pull misses an offline edit uploaded after B advanced', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1700000000000 });
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'inward-late-'));
+  const srv = createSyncServer({ port: 0, host: '127.0.0.1', dataDir, token: '' });
+  const { port } = await srv.start();
+  t.after(async () => {
+    await srv.stop();
+    await fs.rm(dataDir, { recursive: true, force: true });
+  });
+  async function sync(cursor: number, delta?: SyncDelta) {
+    // Match the five-second overlap in executeSync.
+    const since = Math.max(0, cursor - 5000);
+    const response = await fetch(`http://127.0.0.1:${port}/api/sync`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ spaceId: 'late', since, delta }),
+    });
+    assert.equal(response.status, 200);
+    return await response.json() as { serverTime: number; delta: SyncDelta };
+  }
+
+  const { db, node } = ensureRootNode(createEmptyDB(), 'Shared');
+  const id = node.children[0];
+  const a = await sync(0, computeDeltaSince(db, 0));
+  const b = await sync(0);
+  let deviceB = applySyncDelta(createEmptyDB(), b.delta).db;
+  t.mock.timers.tick(1000);
+  const offline = updateNodeContent(db, id, 'offline');
+  t.mock.timers.tick(10000);
+  const advanced = await sync(b.serverTime);
+  deviceB = applySyncDelta(deviceB, advanced.delta).db;
+  assert.ok(offline.nodes[id].updatedAt < advanced.serverTime - 5000);
+  t.mock.timers.tick(1000);
+  await sync(a.serverTime, computeDeltaSince(offline, a.serverTime - 5000));
+  const incremental = await sync(advanced.serverTime);
+  // Preserve legacy evidence. The revision path in 05/07 must deliver this edit.
+  assert.equal(incremental.delta.nodes.some(n => n.id === id), false);
+  assert.equal(applySyncDelta(deviceB, incremental.delta).db.nodes[id].content, '');
+  const full = await sync(0);
+  assert.equal(applySyncDelta(deviceB, full.delta).db.nodes[id].content, 'offline');
+});
+
 test('sync-server merges concurrent changes between two devices over HTTP with token auth', async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'inward-sync-test-'));
   const token = 'test-secret-token';
