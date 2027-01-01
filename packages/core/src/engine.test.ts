@@ -1615,3 +1615,37 @@ test('task start/pause timer accumulates duration, enforces single-focus, auto-s
   assert.equal(db.nodes[taskA].timerStartedAt, null);
   assert.deepEqual(db.nodes[taskA].timeLogs, []);
 });
+
+test('05b: concurrent moveNodeToTarget at identical PureCtx.now converges symmetrically', () => {
+  let seq = 0;
+  const baseCtx = { now: 1000, today: '2026-06-01', nextId: () => `base_${++seq}` };
+  let base = createEmptyDB();
+  const left = ensureRootNode(base, 'Left', undefined, baseCtx);
+  base = left.db;
+  const right = ensureRootNode(base, 'Right', undefined, baseCtx);
+  base = right.db;
+  const other = ensureRootNode(base, 'Other', undefined, baseCtx);
+  base = other.db;
+  const movingId = left.node.children[0];
+
+  const devA = moveNodeToTarget(base, movingId, right.node.id, 'inside', {
+    now: 2000,
+    today: '2026-06-01',
+    nextId: () => 'ph_a',
+  }).db;
+  const devB = moveNodeToTarget(base, movingId, other.node.id, 'inside', {
+    now: 2000,
+    today: '2026-06-01',
+    nextId: () => 'ph_b',
+  }).db;
+
+  const ab = mergeInwardDB(devA, devB, { now: 3000 });
+  const ba = mergeInwardDB(devB, devA, { now: 3000 });
+
+  assert.equal(ab.db.nodes[movingId].parentId, ba.db.nodes[movingId].parentId);
+  assert.equal(ab.db.nodes[movingId].rootId, ba.db.nodes[movingId].rootId);
+  assert.deepEqual(ab.db.nodes[left.node.id].children, ba.db.nodes[left.node.id].children);
+  assert.deepEqual(ab.db.nodes[right.node.id].children, ba.db.nodes[right.node.id].children);
+  assert.deepEqual(ab.db.nodes[other.node.id].children, ba.db.nodes[other.node.id].children);
+  assert.ok(ab.db.nodes[left.node.id].children.length >= 1);
+});

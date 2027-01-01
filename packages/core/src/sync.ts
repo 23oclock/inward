@@ -76,6 +76,57 @@ function mergePropertyDefs(
   return { defs, changedLocal, changedRemote };
 }
 
+function compareStrings(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function compareStringArrays(a: readonly string[], b: readonly string[]): number {
+  const len = Math.min(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    const cmp = compareStrings(a[i], b[i]);
+    if (cmp !== 0) return cmp;
+  }
+  return a.length - b.length;
+}
+
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => (item === undefined ? 'null' : stableStringify(item))).join(',')}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj)
+    .filter((k) => obj[k] !== undefined)
+    .sort(compareStrings);
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k])}`).join(',')}}`;
+}
+
+function canonicalSyncNodeSignature(node: InwardNode): string {
+  const { collapsed: _collapsed, ...syncable } = node;
+  return stableStringify(syncable);
+}
+
+function compareNodeVersions(a: InwardNode, b: InwardNode): number {
+  if (a.updatedAt !== b.updatedAt) return a.updatedAt - b.updatedAt;
+  const aDel = Boolean(a.deletedAt);
+  const bDel = Boolean(b.deletedAt);
+  if (aDel !== bDel) return aDel ? 1 : -1;
+  if ((a.deletedAt ?? 0) !== (b.deletedAt ?? 0)) {
+    return (a.deletedAt ?? 0) - (b.deletedAt ?? 0);
+  }
+  const contentCmp = compareStrings(a.content, b.content);
+  if (contentCmp !== 0) return contentCmp;
+  const parentCmp = compareStrings(a.parentId ?? '', b.parentId ?? '');
+  if (parentCmp !== 0) return parentCmp;
+  const rootCmp = compareStrings(a.rootId, b.rootId);
+  if (rootCmp !== 0) return rootCmp;
+  const childrenCmp = compareStringArrays(a.children, b.children);
+  if (childrenCmp !== 0) return childrenCmp;
+  return compareStrings(canonicalSyncNodeSignature(a), canonicalSyncNodeSignature(b));
+}
+
 function getFieldTimestamp(node: InwardNode, key: string): number {
   if (node.fieldUpdatedAt) {
     const ts = node.fieldUpdatedAt[key];
@@ -118,7 +169,7 @@ function mergeNodeWithFieldLWW(
   }
 
   const mergedProperties: InwardNode['properties'] = {};
-  for (const propId of propKeys) {
+  for (const propId of [...propKeys].sort(compareStrings)) {
     const winner = pickWinner(`properties.${propId}`);
     if (winner.properties && propId in winner.properties) {
       mergedProperties[propId] = winner.properties[propId];
@@ -135,35 +186,7 @@ function mergeNodeWithFieldLWW(
         : v;
   }
 
-  const sameProps = (
-    a: InwardNode['properties'],
-    b: InwardNode['properties'],
-  ): boolean => {
-    const keysA = Object.keys(a ?? {});
-    const keysB = Object.keys(b ?? {});
-    if (keysA.length !== keysB.length) return false;
-    return keysA.every((k) => JSON.stringify(a[k]) === JSON.stringify(b[k]));
-  };
-
-  const differsFrom = (target: InwardNode): boolean =>
-    contentWinner.content !== target.content ||
-    (scheduledWinner.scheduled ?? null) !== (target.scheduled ?? null) ||
-    (deadlineWinner.deadline ?? null) !== (target.deadline ?? null) ||
-    (priorityWinner.priority ?? null) !== (target.priority ?? null) ||
-    (reminderWinner.reminderOffset ?? null) !== (target.reminderOffset ?? null) ||
-    !sameProps(mergedProperties, target.properties ?? {}) ||
-    baseWinner.parentId !== target.parentId ||
-    baseWinner.rootId !== target.rootId ||
-    Boolean(baseWinner.deletedAt) !== Boolean(target.deletedAt);
-
-  const changedLocal = differsFrom(l);
-  const changedRemote = differsFrom(r);
-
-  if (!changedLocal) {
-    return { node: l, changedLocal: false, changedRemote };
-  }
-
-  const node: InwardNode = {
+  const candidate: InwardNode = {
     ...baseWinner,
     collapsed: l.collapsed,
     content: contentWinner.content,
@@ -182,7 +205,15 @@ function mergeNodeWithFieldLWW(
     fieldUpdatedAt: mergedFieldUpdatedAt,
   };
 
-  return { node, changedLocal, changedRemote };
+  const candSig = canonicalSyncNodeSignature(candidate);
+  const changedLocal = candSig !== canonicalSyncNodeSignature(l);
+  const changedRemote = candSig !== canonicalSyncNodeSignature(r);
+
+  if (!changedLocal) {
+    return { node: l, changedLocal: false, changedRemote };
+  }
+
+  return { node: candidate, changedLocal: true, changedRemote };
 }
 
 /**
@@ -269,14 +300,7 @@ export function mergeInwardDB(
         !l.deletedAt &&
         !r.deletedAt
       ) {
-        const baseWinner =
-          r.updatedAt > l.updatedAt
-            ? r
-            : l.updatedAt > r.updatedAt
-              ? l
-              : r.content > l.content
-                ? r
-                : l;
+        const baseWinner = compareNodeVersions(r, l) > 0 ? r : l;
         const res = mergeNodeWithFieldLWW(l, r, baseWinner);
         nextNodes[id] = res.node;
         if (res.changedLocal) {
@@ -286,43 +310,58 @@ export function mergeInwardDB(
         if (res.changedRemote) {
           changedRemote = true;
         }
-      } else if (r.updatedAt > l.updatedAt) {
-        nextNodes[id] = r.collapsed === l.collapsed ? r : { ...r, collapsed: l.collapsed };
-        changedLocal = true;
-        mergedCount++;
-      } else if (l.updatedAt > r.updatedAt) {
-        nextNodes[id] = l;
-        changedRemote = true;
       } else {
-        // Deterministic tie-breaker if timestamps match exactly, always preserving local collapsed view state
-        const lDeleted = Boolean(l.deletedAt);
-        const rDeleted = Boolean(r.deletedAt);
-        if (rDeleted !== lDeleted) {
-          // Prefer tombstone on exact timestamp tie to prevent zombie resurrection
-          const winner = rDeleted ? r : l;
-          nextNodes[id] =
-            winner.collapsed === l.collapsed ? winner : { ...winner, collapsed: l.collapsed };
-          if (rDeleted) {
-            changedLocal = true;
-            mergedCount++;
-          } else {
-            changedRemote = true;
-          }
-        } else if (r.content !== l.content) {
-          const remoteWins = r.content > l.content;
-          const winner = remoteWins ? r : l;
-          nextNodes[id] =
-            winner.collapsed === l.collapsed ? winner : { ...winner, collapsed: l.collapsed };
-          if (remoteWins) {
-            changedLocal = true;
-            mergedCount++;
-          } else {
-            changedRemote = true;
-          }
+        const cmp = compareNodeVersions(r, l);
+        if (cmp > 0) {
+          nextNodes[id] = r.collapsed === l.collapsed ? r : { ...r, collapsed: l.collapsed };
+          changedLocal = true;
+          mergedCount++;
+        } else if (cmp < 0) {
+          nextNodes[id] = l;
+          changedRemote = true;
         } else {
           nextNodes[id] = l;
         }
       }
+    }
+  }
+
+  // Break any active parentId cycle caused by concurrent mutual moves before reconciling children.
+  const activeIds = Object.keys(nextNodes)
+    .filter((id) => !nextNodes[id]?.deletedAt)
+    .sort(compareStrings);
+  for (const startId of activeIds) {
+    const chain: string[] = [];
+    const indexById = new Map<string, number>();
+    let curId: string | null = startId;
+    while (curId) {
+      const cur: InwardNode | undefined = nextNodes[curId];
+      if (!cur || cur.deletedAt) break;
+      const seenAt = indexById.get(curId);
+      if (seenAt !== undefined) {
+        const cycleIds = chain.slice(seenAt);
+        const cycleSet = new Set(cycleIds);
+        const breakId = [...cycleIds].sort(compareStrings)[0];
+        const breakNode = nextNodes[breakId];
+        const fallbackRootId = breakNode.rootId;
+        const fallbackRoot = nextNodes[fallbackRootId];
+        if (
+          fallbackRoot &&
+          !fallbackRoot.deletedAt &&
+          fallbackRoot.parentId === null &&
+          !cycleSet.has(fallbackRootId)
+        ) {
+          nextNodes[breakId] = { ...breakNode, parentId: fallbackRootId };
+        } else {
+          nextNodes[breakId] = { ...breakNode, parentId: null, rootId: breakId };
+        }
+        changedLocal = true;
+        changedRemote = true;
+        break;
+      }
+      indexById.set(curId, chain.length);
+      chain.push(curId);
+      curId = cur.parentId;
     }
   }
 
@@ -352,10 +391,10 @@ export function mergeInwardDB(
         reconciled.push(cid);
       }
     }
-    // Append any active child nodes created/moved here on the other device, sorted by createdAt
+    // Append any active child nodes created/moved here on the other device, sorted deterministically
     const missing = Array.from(actualActiveKids)
       .filter((cid) => !seen.has(cid))
-      .sort((a, b) => (nextNodes[a]?.createdAt ?? 0) - (nextNodes[b]?.createdAt ?? 0));
+      .sort((a, b) => (nextNodes[a]?.createdAt ?? 0) - (nextNodes[b]?.createdAt ?? 0) || compareStrings(a, b));
     reconciled.push(...missing);
 
     if (
@@ -368,6 +407,33 @@ export function mergeInwardDB(
     }
   }
 
+  // Align rootId across all active descendants of each active root without bumping updatedAt.
+  for (const root of Object.values(nextNodes)) {
+    if (root.deletedAt || root.parentId !== null) continue;
+    if (root.rootId !== root.id) {
+      nextNodes[root.id] = { ...root, rootId: root.id };
+      changedLocal = true;
+      changedRemote = true;
+    }
+    const queue = [...(nextNodes[root.id]?.children ?? [])];
+    const visited = new Set<string>([root.id]);
+    while (queue.length > 0) {
+      const cid = queue.shift()!;
+      if (visited.has(cid)) continue;
+      visited.add(cid);
+      const child = nextNodes[cid];
+      if (!child || child.deletedAt) continue;
+      if (child.rootId !== root.id) {
+        nextNodes[cid] = { ...child, rootId: root.id };
+        changedLocal = true;
+        changedRemote = true;
+      }
+      for (const grandChildId of child.children) {
+        queue.push(grandChildId);
+      }
+    }
+  }
+
   // Deduplicate active journals sharing the same journalDate (e.g. legacy random IDs created offline)
   // and prune redundant untouched journal_init_* placeholders when real content exists
   const rewriteSubtreeRootId = (nodeId: string, newRootId: string, ts: number) => {
@@ -377,7 +443,7 @@ export function mergeInwardDB(
       const curId = stack.pop()!;
       if (visited.has(curId)) continue;
       visited.add(curId);
-      const cur = nextNodes[curId];
+      const cur: InwardNode | undefined = nextNodes[curId];
       if (!cur) continue;
       if (cur.rootId !== newRootId) {
         nextNodes[curId] = { ...cur, rootId: newRootId, updatedAt: Math.max(cur.updatedAt, ts) };

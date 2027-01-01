@@ -11,6 +11,7 @@ import {
   createPropertyDef,
   createEmptyDB,
   ensureRootNode,
+  moveNodeToTarget,
   updateNodeContent,
 } from '@inward/core';
 import { createSyncServer } from './server.ts';
@@ -410,4 +411,105 @@ test('05: revision protocol tracks records, legacy writes, restart, and v2 backu
   assert.equal((await staleGeneration.json() as { fullSync: boolean }).fullSync, true);
   const invalidCursor = await postV3({ cursor: { generation: full.cursor.generation, revision: -1 } });
   assert.equal(invalidCursor.status, 400);
+});
+
+test('05b: concurrent move of same node at identical timestamp converges over /api/sync/v3', async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'inward-05b-move-'));
+  const srv = createSyncServer({ port: 0, host: '127.0.0.1', dataDir, token: '' });
+  const { port } = await srv.start();
+  t.after(async () => {
+    await srv.stop();
+    await fs.rm(dataDir, { recursive: true, force: true });
+  });
+
+  const postV3 = async (body: object) => {
+    const res = await fetch(`http://127.0.0.1:${port}/api/sync/v3`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ spaceId: 'concurrent-move', ...body }),
+    });
+    assert.equal(res.status, 200);
+    return res.json() as Promise<{
+      cursor: { generation: string; revision: number };
+      fullSync: boolean;
+      delta: SyncDelta;
+    }>;
+  };
+
+  let base = createEmptyDB();
+  let seq = 0;
+  const ctx = { now: 1_700_000_000_000, today: '2026-06-01', nextId: () => `base_${++seq}` };
+  const left = ensureRootNode(base, 'Left', undefined, ctx);
+  base = left.db;
+  const right = ensureRootNode(base, 'Right', undefined, ctx);
+  base = right.db;
+  const other = ensureRootNode(base, 'Other', undefined, ctx);
+  base = other.db;
+  const id = left.node.children[0];
+  base = updateNodeContent(base, id, 'Movable block', { ...ctx, now: 1_700_000_000_100 });
+
+  const initRes = await postV3({ delta: computeDeltaSince(base, 0) });
+  let dbA = applySyncDelta(base, initRes.delta).db;
+  let cursorA = initRes.cursor;
+  let dbB = applySyncDelta(base, initRes.delta).db;
+  let cursorB = initRes.cursor;
+
+  // Both devices concurrently move `id` to different parents at the exact same timestamp
+  let seqA = 0;
+  let seqB = 0;
+  dbA = moveNodeToTarget(dbA, id, right.node.id, 'inside', {
+    now: 1_700_000_005_000,
+    today: '2026-06-01',
+    nextId: () => `phA_${++seqA}`,
+  }).db;
+  dbB = moveNodeToTarget(dbB, id, other.node.id, 'inside', {
+    now: 1_700_000_005_000,
+    today: '2026-06-01',
+    nextId: () => `phB_${++seqB}`,
+  }).db;
+
+  const syncDevice = async (
+    localDb: typeof base,
+    cursor: { generation: string; revision: number },
+    pushDelta?: SyncDelta,
+  ) => {
+    const res = await postV3({ cursor, delta: pushDelta });
+    const merged = applySyncDelta(localDb, res.delta);
+    return { db: merged.db, cursor: res.cursor, delta: res.delta };
+  };
+
+  // Sync in order B -> A -> B -> A
+  const rB1 = await syncDevice(dbB, cursorB, computeDeltaSince(dbB, 0));
+  dbB = rB1.db;
+  cursorB = rB1.cursor;
+
+  const rA1 = await syncDevice(dbA, cursorA, computeDeltaSince(dbA, 0));
+  dbA = rA1.db;
+  cursorA = rA1.cursor;
+
+  const rB2 = await syncDevice(dbB, cursorB, computeDeltaSince(dbB, 0));
+  dbB = rB2.db;
+  cursorB = rB2.cursor;
+
+  const rA2 = await syncDevice(dbA, cursorA, computeDeltaSince(dbA, 0));
+  dbA = rA2.db;
+  cursorA = rA2.cursor;
+
+  for (const pid of [left.node.id, right.node.id, other.node.id]) {
+    assert.deepEqual(dbA.nodes[pid].children, dbB.nodes[pid].children);
+  }
+  assert.equal(dbA.nodes[id].parentId, dbB.nodes[id].parentId);
+  assert.equal(dbA.nodes[id].rootId, dbB.nodes[id].rootId);
+  const owners = [left.node.id, right.node.id, other.node.id].filter((pid) =>
+    dbA.nodes[pid].children.includes(id),
+  );
+  assert.deepEqual(owners, [dbA.nodes[id].parentId]);
+
+  // Idempotent final round: no new delta and unchanged server revision
+  const finalA = await postV3({ cursor: cursorA, delta: computeDeltaSince(dbA, 0) });
+  const finalB = await postV3({ cursor: cursorB, delta: computeDeltaSince(dbB, 0) });
+  assert.equal(finalA.delta.nodes.length, 0);
+  assert.equal(finalB.delta.nodes.length, 0);
+  assert.equal(finalA.cursor.revision, cursorA.revision);
+  assert.equal(finalB.cursor.revision, cursorB.revision);
 });
