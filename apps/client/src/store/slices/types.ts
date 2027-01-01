@@ -298,6 +298,7 @@ export interface InwardState
     DocumentSliceActions {
   db: InwardDB;
   ready: boolean;
+  persistFailed: boolean;
   past: InwardDB[];
   future: InwardDB[];
   customShortcuts: CustomShortcutsMap;

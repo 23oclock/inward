@@ -39,9 +39,15 @@ function makeNode(overrides: Partial<InwardNode> & { id: string }): InwardNode {
 }
 
 class ControlledStorage extends MemoryStorageAdapter {
-  attempts: Array<{ resolve(): void; reject(error: Error): void; done: Promise<void> }> = [];
+  attempts: Array<{ resolve(): void; reject(error: Error): void; db: InwardDB }> = [];
+  private started = Promise.withResolvers<void>();
   active = 0;
   peak = 0;
+
+  async attempt(index: number) {
+    while (!this.attempts[index]) await this.started.promise;
+    return this.attempts[index];
+  }
 
   override save(db: InwardDB) {
     const { promise, resolve, reject } = Promise.withResolvers<void>();
@@ -49,13 +55,14 @@ class ControlledStorage extends MemoryStorageAdapter {
     const done = promise.then(() => super.save(db)).finally(() => {
       this.active--;
     });
-    this.attempts.push({ resolve, reject, done });
+    this.attempts.push({ resolve, reject, db });
+    this.started.resolve();
+    this.started = Promise.withResolvers<void>();
     return done;
   }
 }
 
-// 01 characterization. Replace these failure expectations with queue guarantees in 02.
-test('01: a delayed timer save can overwrite a newer flushed snapshot', async t => {
+test('02: timer and concurrent flushes serialize writes and wait for their target', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1700000000000 });
   const storage = new ControlledStorage();
   const kernel = createInwardKernel();
@@ -64,34 +71,103 @@ test('01: a delayed timer save can overwrite a newer flushed snapshot', async t 
   const id = node.children[0];
   kernel.nodes.updateContent(id, 'v1');
   t.mock.timers.tick(800);
-  assert.equal(storage.active, 1);
+  const first = await storage.attempt(0);
+  const early = kernel.flushPersist();
   kernel.nodes.updateContent(id, 'v2');
+  t.mock.timers.tick(800);
   kernel.nodes.updateContent(id, 'v3');
-  const flush = kernel.flushPersist();
-  assert.equal(storage.peak, 2);
-  storage.attempts[1].resolve();
-  await flush;
-  assert.equal((await storage.load())?.nodes[id].content, 'v3');
-  storage.attempts[0].resolve();
-  await storage.attempts[0].done;
-  await kernel.dispose();
-  assert.equal(storage.active, 0);
+  let finished = false;
+  const flush = kernel.flushPersist().then(() => { finished = true; });
+  first.resolve();
+  await early;
+  const second = await storage.attempt(1);
   assert.equal((await storage.load())?.nodes[id].content, 'v1');
+  assert.equal(second.db.nodes[id].content, 'v3');
+  assert.equal(finished, false);
+  second.resolve();
+  await flush;
+  await kernel.dispose();
+  assert.equal(storage.peak, 1);
+  assert.equal(storage.attempts.length, 2);
+  assert.equal(storage.active, 0);
+  assert.equal((await storage.load())?.nodes[id].content, 'v3');
 });
 
-test('01: failed flush clears dirty state and retry skips the unsaved edit', async t => {
+test('02: timer failure reports once, retry persists latest edit across restart', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1700000000000 });
   const storage = new ControlledStorage();
   const kernel = createInwardKernel();
   await kernel.init({ storage, deviceId: 'retry', initialDbFactory: () => createEmptyDB() });
-  kernel.nodes.ensureRoot('Unsaved');
+  const errors: unknown[] = [];
+  const saved: number[] = [];
+  kernel.events.on('persist:error', event => errors.push(event.error));
+  kernel.events.on('persist:saved', event => saved.push(event.version));
+  const { node } = kernel.nodes.ensureRoot('Unsaved');
+  const id = node.children[0];
+  t.mock.timers.tick(800);
+  const first = await storage.attempt(0);
+  kernel.nodes.updateContent(id, 'latest');
   const flush = kernel.flushPersist();
-  storage.attempts[0].reject(new Error('disk full'));
+  const failure = new Error('disk full');
+  first.reject(failure);
   await assert.rejects(flush, /disk full/);
-  await kernel.flushPersist();
-  await kernel.dispose();
-  assert.equal(storage.attempts.length, 1);
+  assert.deepEqual(errors, [failure]);
+  assert.deepEqual(saved, []);
   assert.equal(await storage.load(), null);
+  const retry = kernel.flushPersist();
+  (await storage.attempt(1)).resolve();
+  await retry;
+  assert.deepEqual(saved, [2]);
+  await kernel.dispose();
+  const restarted = createInwardKernel();
+  await restarted.init({ storage, deviceId: 'retry' });
+  assert.equal(restarted.getNode(id)?.content, 'latest');
+  await restarted.dispose();
+});
+
+test('02: a transaction listener can flush immediately and retry without another edit', async () => {
+  const storage = new MemoryStorageAdapter();
+  let fail = true;
+  const save = storage.save.bind(storage);
+  storage.save = db => {
+    if (fail) throw new Error('write denied');
+    return save(db);
+  };
+  const kernel = createInwardKernel();
+  await kernel.init({ storage, deviceId: 'listener', initialDbFactory: () => createEmptyDB() });
+  let flush: Promise<void> | undefined;
+  kernel.events.once('tx:applied', () => { flush = kernel.flushPersist(); });
+  const { node } = kernel.nodes.ensureRoot('Inbox');
+  assert.ok(flush);
+  await assert.rejects(flush, /write denied/);
+  fail = false;
+  await kernel.flushPersist();
+  assert.equal((await storage.load())?.nodes[node.id].content, 'Inbox');
+  await kernel.dispose();
+});
+
+test('02: close drains edits during an active write and can retry a failed close', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1700000000000 });
+  const storage = new ControlledStorage();
+  const kernel = createInwardKernel();
+  await kernel.init({ storage, deviceId: 'close', initialDbFactory: () => createEmptyDB() });
+  const { node } = kernel.nodes.ensureRoot('Inbox');
+  const id = node.children[0];
+  t.mock.timers.tick(800);
+  const first = await storage.attempt(0);
+  const close = kernel.dispose();
+  kernel.nodes.updateContent(id, 'pending');
+  first.resolve();
+  const second = await storage.attempt(1);
+  kernel.nodes.updateContent(id, 'during close');
+  second.resolve();
+  (await storage.attempt(2)).reject(new Error('disk full'));
+  await assert.rejects(close, /disk full/);
+  const retry = kernel.dispose();
+  (await storage.attempt(3)).resolve();
+  await retry;
+  assert.equal(storage.peak, 1);
+  assert.equal((await storage.load())?.nodes[id].content, 'during close');
 });
 
 test('lifecycle, persistence, and clean dispose', async () => {

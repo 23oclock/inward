@@ -54,12 +54,22 @@ export type {
 let autoSyncTimer: ReturnType<typeof setTimeout> | null = null;
 let kernelListenersBound = false;
 
+export async function flushLocalChanges() {
+  if (!isKernelInitialized()) return;
+  try {
+    await clientKernel.flushPersist();
+  } catch {
+    // persist:error keeps the retry action visible, including during startup.
+  }
+}
+
 export const useInwardStore = create<InwardState>((set, get) => ({
   db: ensureDefaultSystemViewsInDb(
     { version: 2, nodes: {}, propertyDefs: {} },
     Date.now(),
   ),
   ready: false,
+  persistFailed: false,
   past: [],
   future: [],
 
@@ -93,6 +103,14 @@ export const useInwardStore = create<InwardState>((set, get) => ({
 
       if (!kernelListenersBound) {
         kernelListenersBound = true;
+
+        clientKernel.events.on('persist:error', ({ error }) => {
+          console.error('[Inward save failed]', error);
+          set({ persistFailed: true });
+        });
+        clientKernel.events.on('persist:saved', () => {
+          if (get().persistFailed) set({ persistFailed: false });
+        });
 
         clientKernel.subscribe((db, tx) => {
           if (!tx) return;
@@ -196,7 +214,7 @@ export const useInwardStore = create<InwardState>((set, get) => ({
         (currentDb, ctx) => pruneEmptyPastJournalsInDb(currentDb, todayStr, ctx.now),
         { source: 'user', recordHistory: false, triggerSync: false },
       );
-      await clientKernel.flushPersist();
+      await flushLocalChanges();
 
       const db = clientKernel.getDB();
       const initialLoc: NavLocation = {

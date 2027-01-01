@@ -57,21 +57,23 @@ export class IndexedDBStorageAdapter implements StorageAdapter {
   }
 
   async save(data: InwardDB): Promise<void> {
+    let db: IDBDatabase;
     try {
-      const db = await this.openDB();
+      db = await this.openDB();
+    } catch {
+      // Restricted environments may have no IndexedDB. Propagate quota failures.
+      localStorage.setItem(LS_FALLBACK_KEY, JSON.stringify(data));
+      return;
+    }
+    try {
       await new Promise<void>((resolve, reject) => {
         const tx = db.transaction(IDB_STORE, 'readwrite');
-        const store = tx.objectStore(IDB_STORE);
-        const req = store.put(data, IDB_KEY);
-        req.onsuccess = () => resolve();
-        req.onerror = () => reject(req.error);
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
+        tx.objectStore(IDB_STORE).put(data, IDB_KEY);
       });
-    } catch {
-      try {
-        localStorage.setItem(LS_FALLBACK_KEY, JSON.stringify(data));
-      } catch {
-        // Ignore storage quota errors in restricted mode
-      }
+    } finally {
+      db.close();
     }
   }
 }

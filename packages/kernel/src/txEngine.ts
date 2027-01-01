@@ -154,7 +154,9 @@ export class TxEngine {
 
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
   private syncTimer: ReturnType<typeof setTimeout> | null = null;
-  private dirty = false;
+  private editVersion = 0;
+  private committedVersion = 0;
+  private writing: Promise<void> | null = null;
   private disposed = false;
   private txCounter = 0;
 
@@ -514,9 +516,27 @@ export class TxEngine {
       clearTimeout(this.persistTimer);
       this.persistTimer = null;
     }
-    if (!this.dirty) return;
-    this.dirty = false;
-    await this.storage.save(this.db);
+    // Wait for this caller's target. Later edits can share the next snapshot.
+    const target = this.editVersion;
+    while (this.committedVersion < target) {
+      this.writing ??= this.writeSnapshot(this.db, this.editVersion);
+      await this.writing;
+    }
+  }
+
+  private async writeSnapshot(snapshot: InwardDB, version: number): Promise<void> {
+    // Install the shared promise before invoking even a synchronous adapter.
+    await Promise.resolve();
+    try {
+      await this.storage.save(snapshot);
+    } catch (error) {
+      this.writing = null;
+      this.events.emit('persist:error', { error });
+      throw error;
+    }
+    this.committedVersion = version;
+    this.writing = null;
+    this.events.emit('persist:saved', { version });
   }
 
   async dispose(): Promise<void> {
@@ -525,7 +545,15 @@ export class TxEngine {
       clearTimeout(this.syncTimer);
       this.syncTimer = null;
     }
-    await this.flushPersist();
+    // Stop timers but include edits made while closing. A failed close remains retryable.
+    try {
+      do {
+        await this.flushPersist();
+      } while (this.committedVersion < this.editVersion);
+    } catch (error) {
+      this.disposed = false;
+      throw error;
+    }
     this.dbListeners.clear();
     this.nodeListeners.clear();
   }
@@ -582,6 +610,7 @@ export class TxEngine {
     emitApplied = true,
   ): void {
     this.indexes.applyPatches(tx.patches, this.db);
+    this.schedulePersist();
 
     for (const patch of tx.patches) {
       const listeners = this.nodeListeners.get(patch.nodeId);
@@ -599,23 +628,21 @@ export class TxEngine {
       this.events.emit('tx:applied', { tx });
     }
 
-    this.schedulePersist();
     if (triggerSync && this.onSyncTrigger) {
       this.scheduleSync();
     }
   }
 
   private schedulePersist(): void {
+    this.editVersion++;
     if (this.disposed) return;
-    this.dirty = true;
     if (this.persistTimer !== null) {
       clearTimeout(this.persistTimer);
     }
     this.persistTimer = setTimeout(() => {
       this.persistTimer = null;
-      if (this.disposed || !this.dirty) return;
-      this.dirty = false;
-      void this.storage.save(this.db);
+      // The shared writer reports failures once, even with multiple waiters.
+      void this.flushPersist().catch(() => {});
     }, this.persistDebounceMs);
   }
 

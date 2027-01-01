@@ -7,6 +7,7 @@ import {
   type InwardNode,
 } from '@inward/core';
 import { createInwardKernel, type KernelPlugin } from '@inward/kernel';
+import { IndexedDBStorageAdapter } from '../adapters/indexedDbStorage.ts';
 import type {} from '../plugins/slotTypes.ts';
 import { BUILTIN_PLUGINS } from '../plugins/builtin/index.ts';
 import { getActiveThemeTokens, resetThemeTokens } from '../theme/tokens.ts';
@@ -19,6 +20,36 @@ import {
   reconcileSelectionWithDB,
   restoreSelectionFromMeta,
 } from '../store/slices/selectionSlice.ts';
+
+test('02: IndexedDB put success is provisional until transaction completion', async () => {
+  const storage = new IndexedDBStorageAdapter();
+  const error = new Error('commit failed');
+  let closed = 0;
+  let abort = true;
+  const tx = {
+    error,
+    oncomplete: () => {},
+    onabort: () => {},
+    objectStore: () => ({
+      put() {
+        const request = { onsuccess: () => {} };
+        queueMicrotask(() => {
+          request.onsuccess();
+          if (abort) tx.onabort();
+          else tx.oncomplete();
+        });
+        return request;
+      },
+    }),
+  };
+  Object.assign(storage, {
+    openDB: async () => ({ transaction: () => tx, close: () => { closed++; } }),
+  });
+  await assert.rejects(storage.save(createEmptyDB()), error);
+  abort = false;
+  await storage.save(createEmptyDB());
+  assert.equal(closed, 2);
+});
 
 async function createTestKernel(nowMs = 1_700_000_000_000) {
   let clock = nowMs;

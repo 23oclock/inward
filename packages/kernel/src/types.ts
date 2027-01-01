@@ -86,6 +86,8 @@ export interface UndoResult {
 }
 
 export interface KernelEvents {
+  'persist:error': { error: unknown };
+  'persist:saved': { version: number };
   'tx:applied': { tx: TxRecord };
   'tx:undone': { tx: TxRecord; conflicts: string[] };
   'tx:redone': { tx: TxRecord; conflicts: string[] };

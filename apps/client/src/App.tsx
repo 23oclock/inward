@@ -18,7 +18,7 @@ import {
   getNonJournalRootNodes,
   getTodayDateString,
 } from '@inward/core';
-import { useInwardStore } from './store/useInwardStore';
+import { flushLocalChanges, useInwardStore } from './store/useInwardStore';
 import { clientKernel, isKernelInitialized } from './kernel/clientKernel';
 import { PageEditorView } from './components/PageEditorView';
 import { MobileChatComposer } from './components/MobileChatComposer';
@@ -94,6 +94,7 @@ export const App: React.FC = () => {
     (s) => s.navIndex >= 0 && s.navIndex < s.navHistory.length - 1,
   );
   const toastMessage = useInwardStore((s) => s.toastMessage);
+  const persistFailed = useInwardStore((s) => s.persistFailed);
   const toastAction = useInwardStore((s) => s.toastAction);
   const dismissToast = useInwardStore((s) => s.dismissToast);
   const syncConfig = useInwardStore((s) => s.syncConfig);
@@ -212,17 +213,21 @@ export const App: React.FC = () => {
     const onVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
         void drainAndSync();
+      } else {
+        void flushLocalChanges();
       }
     };
     void drainAndSync();
     const timer = setInterval(triggerIfEnabled, 30000);
     window.addEventListener('focus', drainAndSync);
     window.addEventListener('online', triggerIfEnabled);
+    window.addEventListener('pagehide', flushLocalChanges);
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       clearInterval(timer);
       window.removeEventListener('focus', drainAndSync);
       window.removeEventListener('online', triggerIfEnabled);
+      window.removeEventListener('pagehide', flushLocalChanges);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, [ready]);
@@ -1808,6 +1813,15 @@ export const App: React.FC = () => {
         }}
       />
 
+      {persistFailed && (
+        <div role="alert" className="fixed left-1/2 top-14 z-[100] flex -translate-x-1/2 items-center gap-3 whitespace-nowrap rounded-full bg-stone-900/95 px-4 py-1 text-xs text-white shadow-lg">
+          本地保存失败，请勿关闭
+          <button type="button" data-block-interactive="true" onClick={flushLocalChanges}
+            className="py-2 font-medium text-amber-300">
+            重试保存
+          </button>
+        </div>
+      )}
       {toastMessage &&
         (toastAction ? (
           <button
