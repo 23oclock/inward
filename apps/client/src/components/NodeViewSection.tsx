@@ -7,7 +7,9 @@ import {
   queryTableRows,
 } from '@inward/core';
 import { useInwardStore } from '../store/useInwardStore';
+import { useSlotContributions } from '../kernel/clientKernel';
 import { confirmAndDeletePage } from '../utils/confirmDeletePage';
+import { PluginErrorBoundary } from './PluginErrorBoundary';
 import { ViewToolbar } from './ViewToolbar';
 import { DataTableView } from './DataTableView';
 
@@ -59,6 +61,7 @@ export const NodeViewSection: React.FC<NodeViewSectionProps> = ({
 
   const [searchKeyword, setSearchKeyword] = useState('');
   const [quickDraft, setQuickDraft] = useState('');
+  const viewRenderers = useSlotContributions('view.renderer');
 
   const node = db.nodes[nodeId];
   const view = useMemo(() => nodeToDatabaseView(db, node), [db, node]);
@@ -170,6 +173,9 @@ export const NodeViewSection: React.FC<NodeViewSectionProps> = ({
     }
   };
 
+  const matchedViewRenderer = viewRenderers.find((r) => r.layout === view.layout);
+  const viewRows = groups.flatMap((g) => g.rows.map((r) => r.node));
+
   const body = (
     <>
       <ViewToolbar
@@ -184,28 +190,47 @@ export const NodeViewSection: React.FC<NodeViewSectionProps> = ({
         isMobile={isMobile}
       />
 
-      <DataTableView
-        view={view}
-        groups={groups}
-        isMobile={isMobile}
-        onToggleSort={handleToggleSort}
-        onResizeColumn={handleResizeColumn}
-        onClearFilters={hasClearableFilters ? handleClearFilters : undefined}
-        onDeleteRow={(row) => {
-          if (row.isRoot) {
-            confirmAndDeletePage(row.node.id);
-          } else {
-            removeBlock(row.node.id);
+      {matchedViewRenderer ? (
+        <PluginErrorBoundary
+          pluginId={matchedViewRenderer.id}
+          slotId="view.renderer"
+        >
+          {matchedViewRenderer.render({
+            viewNode: node,
+            config: node.viewConfig ?? {
+              layout: view.layout,
+              filters: view.filters,
+              sorts: view.sorts,
+              groupBy: view.groupBy,
+              columns: view.columns,
+            },
+            rows: viewRows,
+          })}
+        </PluginErrorBoundary>
+      ) : (
+        <DataTableView
+          view={view}
+          groups={groups}
+          isMobile={isMobile}
+          onToggleSort={handleToggleSort}
+          onResizeColumn={handleResizeColumn}
+          onClearFilters={hasClearableFilters ? handleClearFilters : undefined}
+          onDeleteRow={(row) => {
+            if (row.isRoot) {
+              confirmAndDeletePage(row.node.id);
+            } else {
+              removeBlock(row.node.id);
+            }
+          }}
+          emptyMessage={
+            searchKeyword || view.filters.length > 0
+              ? '当前筛选条件下暂无匹配节点'
+              : isTaskTarget
+                ? '暂无任务，在下方输入快速收集或在大纲中输入 /todo'
+                : '暂无匹配节点'
           }
-        }}
-        emptyMessage={
-          searchKeyword || view.filters.length > 0
-            ? '当前筛选条件下暂无匹配节点'
-            : isTaskTarget
-              ? '暂无任务，在下方输入快速收集或在大纲中输入 /todo'
-              : '暂无匹配节点'
-        }
-      />
+        />
+      )}
 
       {!isMobile && (
         <form

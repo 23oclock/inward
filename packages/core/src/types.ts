@@ -109,6 +109,8 @@ export interface InwardNode {
 
   createdAt: number;
   updatedAt: number;
+  /** Per-field LWW timestamps (e.g. 'content', 'scheduled', 'properties.<propId>') */
+  fieldUpdatedAt?: Record<string, number>;
   deletedAt?: number | null;
   /** Marks auto-pruned empty placeholders/journals so Trash stays clean */
   autoPruned?: boolean;

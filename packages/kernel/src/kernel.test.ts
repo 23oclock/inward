@@ -1,0 +1,635 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  MemoryStorageAdapter,
+  createChildNode,
+  createEmptyDB,
+  createSeedDB,
+  ensureRootNode,
+  toggleNodeTodo,
+  updateNodeContent,
+  type InwardDB,
+  type InwardNode,
+} from '@inward/core';
+import {
+  HybridLogicalClock,
+  compareHlc,
+  createInwardKernel,
+  runMigrations,
+  type KernelPlugin,
+  type Migration,
+} from './index.ts';
+
+function makeNode(overrides: Partial<InwardNode> & { id: string }): InwardNode {
+  return {
+    parentId: null,
+    rootId: overrides.id,
+    children: [],
+    content: '',
+    collapsed: false,
+    refs: [],
+    nodeRefs: [],
+    tags: [],
+    properties: {},
+    createdAt: 1000,
+    updatedAt: 1000,
+    deletedAt: null,
+    ...overrides,
+  };
+}
+
+test('lifecycle, persistence, and clean dispose', async () => {
+  const storage = new MemoryStorageAdapter();
+  const kernel = createInwardKernel();
+  let readyFired = false;
+  kernel.events.on('app:ready', () => {
+    readyFired = true;
+  });
+
+  await kernel.init({
+    storage,
+    deviceId: 'dev-a',
+    persistDebounceMs: 20,
+    initialDbFactory: () => createEmptyDB(),
+  });
+
+  try {
+    assert.equal(readyFired, true);
+    const { node } = kernel.nodes.ensureRoot('Inbox');
+    assert.equal(kernel.getNode(node.id)?.content, 'Inbox');
+
+    // dispose() flushes dirty state and clears timers
+    await kernel.dispose();
+    const saved = await storage.load();
+    assert.ok(saved);
+    assert.equal(saved.nodes[node.id]?.content, 'Inbox');
+  } finally {
+    await kernel.dispose();
+  }
+});
+
+test('P-05: Undo x Sync interleave preserves non-overlapping remote edits and advances HLC', async () => {
+  const storage = new MemoryStorageAdapter();
+  let wallClock = Date.now() + 10_000;
+  const kernel = createInwardKernel();
+
+  await kernel.init({
+    storage,
+    deviceId: 'dev-local',
+    clock: () => wallClock,
+    persistDebounceMs: 5000,
+    initialDbFactory: () => createEmptyDB(),
+  });
+
+  try {
+    const { node: pageA } = kernel.nodes.ensureRoot('Page A');
+    const childAId = pageA.children[0];
+    kernel.nodes.updateContent(childAId, 'local v1');
+    wallClock += 2000; // avoid 1s typing coalesce
+    kernel.nodes.updateContent(childAId, 'local v2');
+
+    // Remote device edits a different node (Page B) and syncs it in
+    const remoteNodeB = makeNode({
+      id: 'remote_page_b',
+      content: 'Remote Page B',
+      normalizedTitle: 'remote page b',
+      updatedAt: 15_000,
+    });
+    const mergeRes = kernel.sync.applyRemoteDelta({
+      since: 0,
+      serverTime: 15_000,
+      nodes: [remoteNodeB],
+      propertyDefs: [],
+    });
+    assert.equal(mergeRes.mergedCount, 1);
+    assert.equal(kernel.getNode('remote_page_b')?.content, 'Remote Page B');
+
+    // Sync transaction must NOT enter undo stack; undo() should revert childAId to 'local v1'
+    const undoRes = kernel.undo();
+    assert.equal(undoRes.applied, true);
+    assert.deepEqual(undoRes.conflicts, []);
+    // Remote edit on Page B is preserved!
+    assert.equal(kernel.getNode('remote_page_b')?.content, 'Remote Page B');
+    // Local node reverted to 'local v1' with fresh HLC > remote serverTime (15_000)
+    const reverted = kernel.getNode(childAId)!;
+    assert.equal(reverted.content, 'local v1');
+    assert.ok(reverted.updatedAt > 15_000, `Expected ${reverted.updatedAt} > 15000`);
+
+    // Redo restores 'local v2' with even newer HLC
+    const redoRes = kernel.redo();
+    assert.equal(redoRes.applied, true);
+    assert.equal(kernel.getNode(childAId)?.content, 'local v2');
+    assert.ok((kernel.getNode(childAId)?.updatedAt ?? 0) > reverted.updatedAt);
+  } finally {
+    await kernel.dispose();
+  }
+});
+
+test('P-05: Undo reports conflict when same node was modified by remote sync', async () => {
+  const storage = new MemoryStorageAdapter();
+  let wallClock = Date.now() + 10_000;
+  const kernel = createInwardKernel();
+
+  await kernel.init({
+    storage,
+    deviceId: 'dev-local',
+    clock: () => wallClock,
+    persistDebounceMs: 5000,
+    initialDbFactory: () => createEmptyDB(),
+  });
+
+  try {
+    const { node: pageA } = kernel.nodes.ensureRoot('Page A');
+    const childAId = pageA.children[0];
+    kernel.nodes.updateContent(childAId, 'local edit');
+
+    // Remote device overwrites the exact same node with newer timestamp
+    const currentChild = kernel.getNode(childAId)!;
+    const remoteTs = Math.max(wallClock, currentChild.updatedAt) + 20_000;
+    kernel.sync.applyRemoteDelta({
+      since: 0,
+      serverTime: remoteTs,
+      nodes: [
+        {
+          ...currentChild,
+          content: 'remote overwrite',
+          updatedAt: remoteTs,
+        },
+      ],
+      propertyDefs: [],
+    });
+
+    const events: Array<{ conflicts: string[] }> = [];
+    kernel.events.on('tx:undone', (e) => events.push({ conflicts: e.conflicts }));
+
+    const undoRes = kernel.undo();
+    assert.equal(undoRes.applied, false);
+    assert.deepEqual(undoRes.conflicts, [childAId]);
+    assert.equal(kernel.getNode(childAId)?.content, 'remote overwrite');
+    assert.equal(events.length, 0);
+  } finally {
+    await kernel.dispose();
+  }
+});
+
+test('P-06: HLC handles 5-minute lagging physical clock', async () => {
+  const fiveMinMs = 5 * 60 * 1000;
+  let laggingClock = 1_000_000;
+  const hlc = new HybridLogicalClock('dev-lag', () => laggingClock);
+
+  const remoteTs = laggingClock + fiveMinMs;
+  hlc.receive(remoteTs);
+  const localAfterReceive = hlc.tick();
+  assert.ok(localAfterReceive > remoteTs);
+  assert.ok(hlc.tick() > localAfterReceive);
+  assert.ok(compareHlc(100, 'a', 100, 'b') < 0);
+
+  // Full kernel integration with lagging clock
+  const storage = new MemoryStorageAdapter();
+  const kernel = createInwardKernel();
+  await kernel.init({
+    storage,
+    deviceId: 'dev-lag',
+    clock: () => laggingClock,
+    persistDebounceMs: 5000,
+    initialDbFactory: () => createEmptyDB(),
+  });
+
+  try {
+    const remoteNode = makeNode({
+      id: 'shared_node',
+      content: 'from fast device',
+      updatedAt: laggingClock + fiveMinMs,
+    });
+    kernel.sync.applyRemoteDelta({
+      since: 0,
+      serverTime: laggingClock + fiveMinMs,
+      nodes: [remoteNode],
+      propertyDefs: [],
+    });
+
+    kernel.nodes.updateContent('shared_node', 'edited on lagging device');
+    const updated = kernel.getNode('shared_node')!;
+    assert.equal(updated.content, 'edited on lagging device');
+    assert.ok(updated.updatedAt > remoteNode.updatedAt);
+  } finally {
+    await kernel.dispose();
+  }
+});
+
+test('P-15: subscribeNode notifies only listeners of modified nodes', async () => {
+  const storage = new MemoryStorageAdapter();
+  const kernel = createInwardKernel();
+  await kernel.init({
+    storage,
+    deviceId: 'dev-a',
+    persistDebounceMs: 5000,
+    initialDbFactory: () => createEmptyDB(),
+  });
+
+  try {
+    const { node: p1 } = kernel.nodes.ensureRoot('Page 1');
+    const { node: p2 } = kernel.nodes.ensureRoot('Page 2');
+    const c1 = p1.children[0];
+    const c2 = p2.children[0];
+
+    const calls1: Array<string | undefined> = [];
+    const calls2: Array<string | undefined> = [];
+
+    const unsub1 = kernel.subscribeNode(c1, (n) => calls1.push(n?.content));
+    const unsub2 = kernel.subscribeNode(c2, (n) => calls2.push(n?.content));
+
+    kernel.nodes.updateContent(c1, 'changed 1');
+    assert.deepEqual(calls1, ['changed 1']);
+    assert.deepEqual(calls2, []);
+
+    unsub1();
+    unsub2();
+    kernel.nodes.updateContent(c1, 'changed again');
+    assert.deepEqual(calls1, ['changed 1']);
+  } finally {
+    await kernel.dispose();
+  }
+});
+
+test('DerivedIndexes maintain backlinks, tags, journals, and search tokens incrementally', async () => {
+  const storage = new MemoryStorageAdapter();
+  const kernel = createInwardKernel();
+  await kernel.init({
+    storage,
+    deviceId: 'dev-a',
+    persistDebounceMs: 5000,
+    initialDbFactory: () => createEmptyDB(),
+  });
+
+  try {
+    const { node: journal } = kernel.nodes.ensureJournal('2026-12-31');
+    assert.equal(kernel.query.getJournalByDate('2026-12-31')?.id, journal.id);
+
+    const { nodeId: blockId } = kernel.nodes.createChild(
+      journal.id,
+      null,
+      'Reading [[Clean Architecture]] #reading',
+    );
+    assert.ok(blockId);
+
+    assert.equal(kernel.query.getBacklinks('Clean Architecture').length, 1);
+    assert.equal(kernel.query.getNodesByTag('reading').length, 1);
+    assert.equal(kernel.query.searchTokens('clean architecture').length, 1);
+
+    // Updating content removes old index entries and adds new ones
+    kernel.nodes.updateContent(blockId, 'Studying [[Kernel Design]] #systems');
+    assert.equal(kernel.query.getBacklinks('Clean Architecture').length, 0);
+    assert.equal(kernel.query.getBacklinks('Kernel Design').length, 1);
+    assert.equal(kernel.query.getNodesByTag('reading').length, 0);
+    assert.equal(kernel.query.getNodesByTag('systems').length, 1);
+    assert.equal(kernel.query.searchTokens('clean').length, 0);
+    assert.equal(kernel.query.searchTokens('kernel').length, 1);
+  } finally {
+    await kernel.dispose();
+  }
+});
+
+test('CommandRegistry enforces `when` and `argsSchema`', async () => {
+  const storage = new MemoryStorageAdapter();
+  const kernel = createInwardKernel();
+  await kernel.init({
+    storage,
+    deviceId: 'dev-a',
+    persistDebounceMs: 5000,
+    initialDbFactory: () => createEmptyDB(),
+  });
+
+  try {
+    let executedWith: unknown = null;
+    const disp = kernel.commands.register<{ text: string }>({
+      id: 'test.echo',
+      title: 'Echo',
+      argsSchema: {
+        type: 'object',
+        required: ['text'],
+        properties: { text: { type: 'string' } },
+      },
+      when: (ctx) => Boolean(ctx.ui.canEcho),
+      run: (_ctx, args) => {
+        executedWith = args.text;
+      },
+    });
+
+    assert.equal(kernel.commands.list({ kernel, ui: { canEcho: false } }).length, 0);
+    assert.equal(kernel.commands.list({ kernel, ui: { canEcho: true } }).length, 1);
+
+    await assert.rejects(
+      () => kernel.commands.execute('test.echo', { text: 'hi' }, { canEcho: false }),
+      /disabled/,
+    );
+    await assert.rejects(
+      () => kernel.commands.execute('test.echo', {}, { canEcho: true }),
+      /Missing required argument/,
+    );
+
+    await kernel.commands.execute('test.echo', { text: 'hello' }, { canEcho: true });
+    assert.equal(executedWith, 'hello');
+
+    disp.dispose();
+    assert.equal(kernel.commands.get('test.echo'), undefined);
+  } finally {
+    await kernel.dispose();
+  }
+});
+
+test('PluginManager: Disposable cleanup, error isolation, safeMode, migrateData, and batchId', async () => {
+  const storage = new MemoryStorageAdapter();
+  const kernel = createInwardKernel();
+
+  let customDisposed = false;
+  let migratedFrom: number | null = null;
+  let nonBuiltinActivated = false;
+
+  const builtinPlugin: KernelPlugin = {
+    manifest: {
+      id: 'inward.builtin-test',
+      name: 'Builtin Test',
+      version: '1.0.0',
+      engine: '^3.0.0',
+      builtin: true,
+      dataVersion: 2,
+    },
+    migrateData(fromVersion, ctx) {
+      migratedFrom = fromVersion;
+      ctx.storage.set('migrated', true);
+    },
+    activate(ctx) {
+      ctx.registerCommand({
+        id: 'plugin.batchCreate',
+        title: 'Batch Create',
+        run: () => {
+          const { node } = ctx.kernel.nodes.ensureRoot('BatchPage', {
+            source: 'plugin',
+            pluginId: 'inward.builtin-test',
+            batchId: 'batch-1',
+          });
+          ctx.kernel.nodes.createChild(node.id, null, 'Child 1', {
+            source: 'plugin',
+            pluginId: 'inward.builtin-test',
+            batchId: 'batch-1',
+          });
+        },
+      });
+      ctx.track(() => {
+        customDisposed = true;
+      });
+    },
+  };
+
+  const brokenPlugin: KernelPlugin = {
+    manifest: {
+      id: 'inward.broken',
+      name: 'Broken',
+      version: '1.0.0',
+      engine: '^3.0.0',
+      builtin: true,
+    },
+    activate() {
+      throw new Error('boom');
+    },
+  };
+
+  const thirdPartyPlugin: KernelPlugin = {
+    manifest: {
+      id: 'community.extra',
+      name: 'Third Party',
+      version: '1.0.0',
+      engine: '^3.0.0',
+      builtin: false,
+    },
+    activate() {
+      nonBuiltinActivated = true;
+    },
+  };
+
+  await kernel.init({
+    storage,
+    deviceId: 'dev-a',
+    persistDebounceMs: 5000,
+    safeMode: true,
+    plugins: [brokenPlugin, builtinPlugin, thirdPartyPlugin],
+    initialDbFactory: () => createEmptyDB(),
+  });
+
+  try {
+    // Error isolation: brokenPlugin failed, builtinPlugin still activated
+    assert.equal(kernel.plugins.isActive('inward.broken'), false);
+    assert.equal(kernel.plugins.isActive('inward.builtin-test'), true);
+    assert.equal(kernel.plugins.getErrors().length, 1);
+    assert.equal(kernel.plugins.getErrors()[0].pluginId, 'inward.broken');
+
+    // safeMode skipped non-builtin plugin
+    assert.equal(nonBuiltinActivated, false);
+    assert.equal(kernel.plugins.isActive('community.extra'), false);
+
+    // migrateData ran
+    assert.equal(migratedFrom, 0);
+    assert.equal(kernel.plugins.getStorage('inward.builtin-test').get('migrated'), true);
+
+    // batchId coalesces multiple tx() calls into 1 undo step
+    await kernel.commands.execute('plugin.batchCreate');
+    assert.ok(kernel.nodes.findByTitle('BatchPage'));
+    const undoRes = kernel.undo();
+    assert.equal(undoRes.applied, true);
+    assert.equal(kernel.nodes.findByTitle('BatchPage'), undefined);
+
+    // Deactivation cleans up commands and tracked disposables
+    await kernel.plugins.deactivate('inward.builtin-test');
+    assert.equal(customDisposed, true);
+    assert.equal(kernel.commands.get('plugin.batchCreate'), undefined);
+  } finally {
+    await kernel.dispose();
+  }
+});
+
+test('Migrations run sequentially on kernel.init()', async () => {
+  const storage = new MemoryStorageAdapter();
+  const legacySnapshot = {
+    version: 1,
+    nodes: {
+      n1: makeNode({ id: 'n1', content: 'Legacy Page', normalizedTitle: 'legacy page' }),
+    },
+    propertyDefs: {},
+  } as unknown as InwardDB;
+  await storage.save(legacySnapshot);
+
+  const migrations: Migration[] = [
+    {
+      from: 1,
+      to: 2,
+      migrate: (raw, ctx) => {
+        const obj = raw as { version: number; nodes: Record<string, InwardNode>; propertyDefs: Record<string, never> };
+        return {
+          ...obj,
+          version: 2,
+          nodes: {
+            ...obj.nodes,
+            n1: {
+              ...obj.nodes.n1,
+              updatedAt: ctx.now,
+            },
+          },
+        };
+      },
+    },
+  ];
+
+  const kernel = createInwardKernel();
+  await kernel.init({
+    storage,
+    deviceId: 'dev-a',
+    clock: () => 42_000,
+    migrations,
+    persistDebounceMs: 5000,
+  });
+
+  try {
+    assert.equal(kernel.getDB().version, 2);
+    assert.equal(kernel.getNode('n1')?.updatedAt, 42_000);
+    // Direct runMigrations check
+    const direct = runMigrations(
+      { version: 1, nodes: { n1: makeNode({ id: 'n1' }) }, propertyDefs: {} },
+      migrations,
+      { now: 99, today: '2026-12-31', nextId: () => 'x' },
+    ) as InwardDB;
+    assert.equal(direct.nodes.n1.updatedAt, 99);
+  } finally {
+    await kernel.dispose();
+  }
+});
+
+test('Core-vs-Kernel equivalence for node & task operations', async () => {
+  // 1. Direct @inward/core pipeline
+  let coreDb = createSeedDB();
+  const coreRootRes = ensureRootNode(coreDb, 'Equiv Test');
+  coreDb = coreRootRes.db;
+  const coreChildRes = createChildNode(coreDb, coreRootRes.node.id, 'Buy milk #errands');
+  coreDb = coreChildRes.db;
+  coreDb = toggleNodeTodo(coreDb, coreChildRes.focusNodeId!);
+  coreDb = updateNodeContent(coreDb, coreChildRes.focusNodeId!, 'TODO Buy oat milk #errands');
+
+  // 2. @inward/kernel service pipeline
+  const storage = new MemoryStorageAdapter();
+  const kernel = createInwardKernel();
+  await kernel.init({
+    storage,
+    deviceId: 'dev-equiv',
+    persistDebounceMs: 5000,
+    initialDbFactory: () => createSeedDB(),
+  });
+
+  try {
+    const { node: kRoot } = kernel.nodes.ensureRoot('Equiv Test');
+    const { nodeId: kChildId } = kernel.nodes.createChild(kRoot.id, null, 'Buy milk #errands');
+    assert.ok(kChildId);
+    kernel.nodes.toggleTodo(kChildId);
+    kernel.nodes.updateContent(kChildId, 'TODO Buy oat milk #errands');
+
+    const coreChild = coreDb.nodes[coreChildRes.focusNodeId!]!;
+    const kernelChild = kernel.getNode(kChildId)!;
+
+    assert.equal(kernelChild.content, coreChild.content);
+    assert.deepEqual(kernelChild.tags, coreChild.tags);
+    assert.deepEqual(kernelChild.refs, coreChild.refs);
+  } finally {
+    await kernel.dispose();
+  }
+});
+
+
+test('ExtensionRegistry.getSlot returns reference-stable frozen arrays for useSyncExternalStore', () => {
+  const kernel = createInwardKernel();
+  const empty1 = kernel.extensions.getSlot('block.trailing' as never);
+  const empty2 = kernel.extensions.getSlot('block.trailing' as never);
+  assert.strictEqual(empty1, empty2);
+  assert.equal(Object.isFrozen(empty1), true);
+
+  const disp = kernel.extensions.register('block.trailing' as never, { id: 'w1' } as never);
+  const filled1 = kernel.extensions.getSlot('block.trailing' as never);
+  const filled2 = kernel.extensions.getSlot('block.trailing' as never);
+  assert.strictEqual(filled1, filled2);
+  assert.equal(filled1.length, 1);
+  assert.equal(Object.isFrozen(filled1), true);
+
+  disp.dispose();
+  const afterDispose = kernel.extensions.getSlot('block.trailing' as never);
+  assert.strictEqual(afterDispose, empty1);
+});
+
+test('kernel.subscribe and subscribeNode work when registered before init()', async () => {
+  const kernel = createInwardKernel();
+  const storage = new MemoryStorageAdapter();
+  const seed = createSeedDB();
+  const firstNodeId = Object.keys(seed.nodes)[0];
+  assert.ok(firstNodeId);
+
+  let globalHits = 0;
+  let nodeHits = 0;
+  let lastSeenContent: string | undefined;
+
+  kernel.subscribe(() => {
+    globalHits += 1;
+  });
+  kernel.subscribeNode(firstNodeId, (node) => {
+    nodeHits += 1;
+    lastSeenContent = node?.content;
+  });
+
+  await kernel.init({
+    storage,
+    deviceId: 'dev-early-sub',
+    persistDebounceMs: 5000,
+    initialDbFactory: () => seed,
+  });
+
+  try {
+    assert.equal(globalHits, 1);
+    assert.equal(nodeHits, 1);
+    assert.equal(lastSeenContent, seed.nodes[firstNodeId].content);
+
+    kernel.nodes.updateContent(firstNodeId, 'Updated after init');
+    assert.equal(globalHits, 2);
+    assert.equal(nodeHits, 2);
+    assert.equal(lastSeenContent, 'Updated after init');
+  } finally {
+    await kernel.dispose();
+  }
+});
+
+test('syncDebounceMs < 0 disables automatic TxEngine sync timer', async () => {
+  const kernel = createInwardKernel();
+  const storage = new MemoryStorageAdapter();
+  let syncCalls = 0;
+
+  await kernel.init({
+    storage,
+    deviceId: 'dev-no-autosync',
+    persistDebounceMs: 5000,
+    syncDebounceMs: -1,
+    syncTransport: {
+      async pull(since) {
+        syncCalls += 1;
+        return { since, nodes: [], propertyDefs: [], serverTime: since };
+      },
+      async push() {
+        syncCalls += 1;
+        return { serverTime: 1, accepted: true };
+      },
+    },
+    initialDbFactory: () => createEmptyDB(),
+  });
+
+  try {
+    kernel.nodes.ensureRoot('NoAutoSync');
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(syncCalls, 0);
+  } finally {
+    await kernel.dispose();
+  }
+});

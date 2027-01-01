@@ -1,4 +1,5 @@
 import type { InwardClipboardPayload } from '@inward/core';
+import { isTouchMobileViewport } from './uiPrefs';
 
 export const INWARD_CLIPBOARD_MIME = 'application/x-inward-nodes';
 
@@ -82,8 +83,7 @@ export function writeBlocksToClipboard(
     }
   }
 
-  const isMobileViewport =
-    typeof window !== 'undefined' && window.innerWidth < 768;
+  const isMobileViewport = isTouchMobileViewport();
 
   let copiedViaExecCommand = false;
   if (typeof document !== 'undefined' && !isMobileViewport) {

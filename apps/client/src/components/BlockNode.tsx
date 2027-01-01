@@ -1,14 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
-  Bell,
-  Calendar,
   Check,
   CheckSquare,
   ChevronDown,
   ChevronRight,
   CircleDot,
-  Clock,
   Copy,
   FilePlus2,
   FileText,
@@ -27,13 +24,11 @@ import {
 import {
   type TodoStatus,
   DEFAULT_TASKS_VIEW_ID,
-  extractTimePart,
   formatImageMarkdown,
   getAllActiveRootNodes,
   getAncestors,
   getNodeDisplayTitle,
   getTodayDateString,
-  isScheduleOverdue,
   parseHeadingPrefix,
   parseTodoPrefix,
   searchNodesForRef,
@@ -42,11 +37,16 @@ import {
 } from '@inward/core';
 import { trackCursorOffset, useInwardStore } from '../store/useInwardStore';
 import {
+  clientKernel,
+  useKernelNode,
+  useKernelPropertyDefs,
+  useSlotContributions,
+} from '../kernel/clientKernel';
+import {
   LiveBlockEditor,
   type LiveBlockEditorHandle,
 } from './LiveBlockEditor';
-import { TaskMetaPopover } from './TaskMetaPopover';
-import { TaskTimerBadge } from './TaskTimerBadge';
+import { PluginErrorBoundary } from './PluginErrorBoundary';
 import { RichInlineContent, renderRichInlineToHtml } from './RichInlineContent';
 import { InwardImage } from './InwardImage';
 import { isLikelyImageFile, saveImageAsset } from '../utils/assetStore';
@@ -231,7 +231,7 @@ const BlockRefPill: React.FC<{
   alias?: string;
   contentStart: number;
 }> = React.memo(({ targetBlockId, alias, contentStart }) => {
-  const target = useInwardStore((s) => s.db.nodes[targetBlockId]);
+  const target = useKernelNode(targetBlockId);
   const zoomToBlock = useInwardStore((s) => s.zoomToBlock);
   const openInRightSidebar = useInwardStore((s) => s.openInRightSidebar);
 
@@ -280,7 +280,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
     isZoomRoot = false,
     threadRole = null,
   }) => {
-    const block = useInwardStore((s) => s.db.nodes[blockId]);
+    const block = useKernelNode(blockId);
     const isSelected = useInwardStore((s) => s.activeBlockId === blockId);
     const isBlockSelected = useInwardStore((s) =>
       s.selectedBlockIdSet.has(blockId),
@@ -338,7 +338,6 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
     const moveDown = useInwardStore((s) => s.moveDown);
     const toggleCollapseBlock = useInwardStore((s) => s.toggleCollapseBlock);
     const toggleTodo = useInwardStore((s) => s.toggleTodo);
-    const toggleTaskTimer = useInwardStore((s) => s.toggleTaskTimer);
     const cycleTaskStatus = useInwardStore((s) => s.cycleTaskStatus);
     const openPageById = useInwardStore((s) => s.openPageById);
     const openPageByTitle = useInwardStore((s) => s.openPageByTitle);
@@ -356,7 +355,10 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
     const removeNodeProp = useInwardStore((s) => s.removeNodeProp);
     const addTagToNode = useInwardStore((s) => s.addTagToNode);
     const removeTagFromNode = useInwardStore((s) => s.removeTagFromNode);
-    const propertyDefs = useInwardStore((s) => s.db.propertyDefs);
+    const propertyDefs = useKernelPropertyDefs();
+    const blockLeadingContributions = useSlotContributions('block.leading');
+    const blockTrailingContributions = useSlotContributions('block.trailing');
+    const blockBelowContributions = useSlotContributions('block.below');
     const showToast = useInwardStore((s) => s.showToast);
     const vimMode = useInwardStore((s) => s.vimMode);
     const setDraggedBlockId = useInwardStore((s) => s.setDraggedBlockId);
@@ -375,13 +377,6 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
 
     // Drag-and-drop visual indicator
     const [dropPos, setDropPos] = useState<DropPosition>(null);
-    const [taskMetaOpen, setTaskMetaOpen] = useState(false);
-    const [taskMetaAnchor, setTaskMetaAnchor] = useState<{
-      top: number;
-      bottom: number;
-      left: number;
-      right: number;
-    } | null>(null);
     const [bulletMenuOpen, setBulletMenuOpen] = useState(false);
     const [bulletMenuPos, setBulletMenuPos] = useState<{ left: number; top: number } | null>(
       null,
@@ -488,7 +483,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
           flatSuggestions: [] as SuggestionItem[],
         };
       }
-      const db = useInwardStore.getState().db;
+      const db = clientKernel.getDB();
       const q = linkQuery.query.trim().toLowerCase();
       const pages: SuggestionItem[] = getAllActiveRootNodes(db)
         .filter((p) => !p.isJournal && (!q || (p.normalizedTitle ?? '').includes(q)))
@@ -753,7 +748,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
     };
 
     const resolveBlockPreview = (refId: string) => {
-      const db = useInwardStore.getState().db;
+      const db = clientKernel.getDB();
       const target = db.nodes[refId];
       if (!target || target.deletedAt) {
         return { html: '（已删除的节点）', text: '（已删除的节点）' };
@@ -782,7 +777,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
         const prevId = visibleOrder[idx - 1];
         setActiveBlock(
           prevId,
-          Math.min(cursor, store.db.nodes[prevId]?.content.length ?? 0),
+          Math.min(cursor, clientKernel.getNode(prevId)?.content.length ?? 0),
         );
       }
     };
@@ -795,7 +790,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
         const nextId = visibleOrder[idx + 1];
         setActiveBlock(
           nextId,
-          Math.min(cursor, store.db.nodes[nextId]?.content.length ?? 0),
+          Math.min(cursor, clientKernel.getNode(nextId)?.content.length ?? 0),
         );
       }
     };
@@ -908,7 +903,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
       if (markdowns.length === 0) return;
 
       const insertText = markdowns.join(' ');
-      const curNode = useInwardStore.getState().db.nodes[blockId];
+      const curNode = clientKernel.getNode(blockId);
       const curText = curNode?.content ?? '';
       const rawPos = pendingImagePosRef.current ?? curText.length;
       const safePos = Math.max(0, Math.min(rawPos, curText.length));
@@ -982,7 +977,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
             }
           }
           if (markdowns.length === 0) return;
-          const cur = useInwardStore.getState().db.nodes[blockId]?.content ?? '';
+          const cur = clientKernel.getNode(blockId)?.content ?? '';
           const sep = cur && !/\s$/.test(cur) ? ' ' : '';
           updateBlock(blockId, `${cur}${sep}${markdowns.join(' ')}`);
         })();
@@ -1288,7 +1283,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
               </button>
 
               {bulletMenuOpen && bulletMenuPos && createPortal((() => {
-                const allBlocks = useInwardStore.getState().db.nodes;
+                const allBlocks = clientKernel.getDB().nodes;
                 let descCount = 0;
                 const stack = [...block.children];
                 const seen = new Set<string>();
@@ -1459,7 +1454,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
 
               const suggestedBlockTags = blockTagOpen
                 ? (() => {
-                    const curDb = useInwardStore.getState().db;
+                    const curDb = clientKernel.getDB();
                     const q = blockTagDraft.trim().toLowerCase();
                     return getAllActiveRootNodes(curDb)
                       .filter(
@@ -1493,6 +1488,8 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                     onChange={handlePickImageFiles}
                   />
                   <LiveBlockEditor
+                  nodeId={blockId}
+                  isMobile={isMobile}
                   value={block.content}
                   cursorOffset={cursorRequest?.offset}
                   cursorSeq={cursorRequest?.seq}
@@ -1725,6 +1722,18 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                       : ''
                   }`}
                 >
+                {blockLeadingContributions
+                  .filter((c) => !c.when || c.when(block))
+                  .sort((a, b) => (a.order ?? 100) - (b.order ?? 100))
+                  .map((c) => (
+                    <PluginErrorBoundary
+                      key={c.id}
+                      pluginId={c.id}
+                      slotId="block.leading"
+                    >
+                      {c.render({ node: block, isEditing: false, isMobile })}
+                    </PluginErrorBoundary>
+                  ))}
                 {block.viewConfig && !isZoomRoot && (
                   <span className="mr-1.5 inline-flex items-center gap-1 rounded bg-stone-100 px-1.5 py-0.5 align-middle text-[11px] font-medium text-stone-500">
                     <Table2 size={11} className="text-stone-400" />
@@ -1815,7 +1824,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                             onNotify={(msg) => showToast(msg)}
                             onResize={(nextWidth) => {
                               const cur =
-                                useInwardStore.getState().db.nodes[blockId]?.content ??
+                                clientKernel.getNode(blockId)?.content ??
                                 block.content;
                               const replacement = formatImageMarkdown(
                                 tok.alt,
@@ -1830,7 +1839,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                             }}
                             onDelete={() => {
                               const cur =
-                                useInwardStore.getState().db.nodes[blockId]?.content ??
+                                clientKernel.getNode(blockId)?.content ??
                                 block.content;
                               const before = cur.slice(0, tok.rawStart);
                               const after = cur.slice(tok.rawEnd);
@@ -1982,138 +1991,19 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                   })
                 )}
 
-                {/* Single unified task schedule/meta trigger:
-                    - Always-visible pills (scheduled, deadline, active/elapsed timer) render first
-                    - Hover-only desktop action icons render last so visible badges never have leading gaps */}
-                {todoStatus && !isZoomRoot && (() => {
-                  const isTimerRunning =
-                    typeof block.timerStartedAt === 'number' && block.timerStartedAt > 0;
-                  const hasVisibleTimer =
-                    isTimerRunning || (block.trackedMs ?? 0) >= 1000;
-                  const canStartTimer =
-                    todoStatus !== 'DONE' && todoStatus !== 'CANCELED';
-                  return (
-                    <span className="inward-task-meta relative ml-1.5 inline-flex items-center gap-0.5">
-                      {block.scheduled && (
-                        <span
-                          role="button"
-                          data-task-meta-trigger="true"
-                          title="点击修改计划日期、状态与优先级"
-                          onMouseDown={(e) => e.preventDefault()}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            const r =
-                              (e.currentTarget as HTMLElement).getBoundingClientRect();
-                            setTaskMetaAnchor({
-                              top: r.top,
-                              bottom: r.bottom,
-                              left: r.left,
-                              right: r.right,
-                            });
-                            setTaskMetaOpen((v) => !v);
-                          }}
-                          className={`inline-flex h-[18px] cursor-pointer items-center gap-0.5 whitespace-nowrap rounded px-1 hover:bg-stone-200/60 ${
-                            todoStatus !== 'DONE' &&
-                            todoStatus !== 'CANCELED' &&
-                            todoStatus !== 'SOMEDAY' &&
-                            isScheduleOverdue(block.scheduled)
-                              ? 'text-rose-600'
-                              : 'text-stone-400'
-                          }`}
-                        >
-                          <Calendar size={11} />
-                          <span>{block.scheduled.slice(5)}</span>
-                          {typeof block.reminderOffset === 'number' &&
-                            Boolean(extractTimePart(block.scheduled)) && (
-                              <Bell size={10} className="ml-0.5 text-amber-600" />
-                            )}
-                        </span>
-                      )}
-                      {block.deadline && (
-                        <span
-                          role="button"
-                          data-task-meta-trigger="true"
-                          title="点击修改截止日期、状态与优先级"
-                          onMouseDown={(e) => e.preventDefault()}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            const r =
-                              (e.currentTarget as HTMLElement).getBoundingClientRect();
-                            setTaskMetaAnchor({
-                              top: r.top,
-                              bottom: r.bottom,
-                              left: r.left,
-                              right: r.right,
-                            });
-                            setTaskMetaOpen((v) => !v);
-                          }}
-                          className={`inline-flex h-[18px] cursor-pointer items-center gap-0.5 whitespace-nowrap rounded px-1 hover:bg-stone-200/60 ${
-                            todoStatus !== 'DONE' &&
-                            todoStatus !== 'CANCELED' &&
-                            todoStatus !== 'SOMEDAY' &&
-                            isScheduleOverdue(block.deadline)
-                              ? 'text-rose-600'
-                              : 'text-amber-700/80'
-                          }`}
-                        >
-                          <Clock size={11} />
-                          <span>{block.deadline.slice(5)}</span>
-                        </span>
-                      )}
-                      {hasVisibleTimer && (
-                        <TaskTimerBadge
-                          trackedMs={block.trackedMs}
-                          timerStartedAt={block.timerStartedAt}
-                          canStart={canStartTimer}
-                          onToggle={() => toggleTaskTimer(blockId)}
-                        />
-                      )}
-                      {!isMobile && !block.scheduled && !block.deadline && (
-                        <button
-                          type="button"
-                          data-task-meta-trigger="true"
-                          title="设置任务状态、日期与优先级"
-                          onMouseDown={(e) => e.preventDefault()}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            const r =
-                              (e.currentTarget as HTMLElement).getBoundingClientRect();
-                            setTaskMetaAnchor({
-                              top: r.top,
-                              bottom: r.bottom,
-                              left: r.left,
-                              right: r.right,
-                            });
-                            setTaskMetaOpen((v) => !v);
-                          }}
-                          className={`inline-flex h-[18px] w-[18px] items-center justify-center rounded text-stone-400 transition-opacity hover:bg-stone-200/60 hover:text-stone-700 ${
-                            taskMetaOpen ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
-                          }`}
-                        >
-                          <Calendar size={12} />
-                        </button>
-                      )}
-                      {!isMobile && !hasVisibleTimer && canStartTimer && (
-                        <TaskTimerBadge
-                          trackedMs={0}
-                          timerStartedAt={null}
-                          canStart={true}
-                          showIdlePlay={true}
-                          onToggle={() => toggleTaskTimer(blockId)}
-                        />
-                      )}
-
-                      {taskMetaOpen && (
-                        <TaskMetaPopover
-                          blockId={blockId}
-                          align="left"
-                          anchorRect={taskMetaAnchor}
-                          onClose={() => setTaskMetaOpen(false)}
-                        />
-                      )}
-                    </span>
-                  );
-                })()}
+                {!isZoomRoot &&
+                  blockTrailingContributions
+                    .filter((c) => !c.when || c.when(block))
+                    .sort((a, b) => (a.order ?? 100) - (b.order ?? 100))
+                    .map((c) => (
+                      <PluginErrorBoundary
+                        key={c.id}
+                        pluginId={c.id}
+                        slotId="block.trailing"
+                      >
+                        {c.render({ node: block, isEditing: false, isMobile })}
+                      </PluginErrorBoundary>
+                    ))}
               </div>
               );
 
@@ -2419,6 +2309,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                         <PropertyCell
                           def={def}
                           value={block.properties[propId] ?? null}
+                          node={block}
                           compact={true}
                           onChange={(nextVal) => setNodeProp(blockId, propId, nextVal)}
                         />
@@ -2453,6 +2344,18 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                   </div>
                 </div>
               )}
+            {blockBelowContributions
+              .filter((c) => !c.when || c.when(block))
+              .sort((a, b) => (a.order ?? 100) - (b.order ?? 100))
+              .map((c) => (
+                <PluginErrorBoundary
+                  key={c.id}
+                  pluginId={c.id}
+                  slotId="block.below"
+                >
+                  {c.render({ node: block, isEditing, isMobile })}
+                </PluginErrorBoundary>
+              ))}
             {/* Inline embedded live multi-dimensional view when this child node carries viewConfig */}
             {!isZoomRoot && block.viewConfig && !block.collapsed && (
               <div
@@ -2468,7 +2371,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                     new Set<string>([
                       blockId,
                       block.rootId,
-                      ...getAncestors(useInwardStore.getState().db, blockId).map((a) => a.id),
+                      ...getAncestors(clientKernel.getDB(), blockId).map((a) => a.id),
                     ])
                   }
                 />

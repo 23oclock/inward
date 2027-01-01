@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  Compartment,
   EditorSelection,
   EditorState,
   Prec,
@@ -28,6 +29,7 @@ import {
 import { renderMathToHtml } from '../utils/katexRender';
 import { saveImageAsset } from '../utils/assetStore';
 import { getCurrentUiZoom } from '../utils/uiPrefs';
+import { useSlotContributions } from '../kernel/clientKernel';
 import { renderPlainInlineToHtml } from './RichInlineContent';
 import {
   type LatexSnippet,
@@ -629,6 +631,8 @@ interface LiveBlockEditorProps {
   onAutocompleteKey: (key: 'ArrowDown' | 'ArrowUp' | 'Enter' | 'Tab' | 'Escape') => void;
   onImageError?: (message: string) => void;
   vimMode?: boolean;
+  isMobile?: boolean;
+  nodeId?: string;
   onVimExitInsert?: () => void;
   onBlur?: () => void;
   editorHandleRef?: React.MutableRefObject<LiveBlockEditorHandle | null>;
@@ -740,6 +744,8 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
   onAutocompleteKey,
   onImageError,
   vimMode = false,
+  isMobile = false,
+  nodeId = '',
   onVimExitInsert,
   onBlur,
   editorHandleRef,
@@ -747,6 +753,29 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
   const lastAppliedSeqRef = useRef<number | undefined>(undefined);
+  const pluginExtensionsCompartmentRef = useRef(new Compartment());
+
+  const editorExtensionContributions = useSlotContributions('editor.extensions');
+  const isLatexSuiteActive = useMemo(
+    () =>
+      editorExtensionContributions.some(
+        (c) => c.id === 'inward.latex-suite.cm',
+      ),
+    [editorExtensionContributions],
+  );
+
+  const buildPluginExtensions = () =>
+    [...editorExtensionContributions]
+      .sort((a, b) => (a.order ?? 100) - (b.order ?? 100))
+      .flatMap((c) => {
+        try {
+          const res = c.create({ nodeId, isMobile });
+          return Array.isArray(res) ? res : [res];
+        } catch (err) {
+          console.warn(`[editor.extensions:${c.id}]`, err);
+          return [];
+        }
+      });
 
   const [activeMath, setActiveMath] = useState<{
     formula: string;
@@ -786,6 +815,7 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
   // Ref for latest callbacks & LaTeX autocomplete state inside CM6 keymap
   const cbRef = useRef({
     hasAutocomplete,
+    isLatexSuiteActive,
     latexQuery,
     latexSuggestions,
     latexIdx,
@@ -817,6 +847,7 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
   });
   cbRef.current = {
     hasAutocomplete,
+    isLatexSuiteActive,
     latexQuery,
     latexSuggestions,
     latexIdx,
@@ -881,7 +912,7 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
     // LaTeX Suite auto-pairing for $, {, (, [ and smart overtype inside math
     const mathInputHandler = EditorView.inputHandler.of(
       (view, from, to, text) => {
-        if (view.composing || text.length !== 1) return false;
+        if (!cbRef.current.isLatexSuiteActive || view.composing || text.length !== 1) return false;
         const doc = view.state.doc.toString();
 
         // Smart `$` pairing: `$` -> `$|$`, second `$` inside `$|$` -> `$$|$$`, overtype before closing `$`
@@ -1014,8 +1045,13 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
           key: 'Tab',
           run: (view) => {
             if (view.composing) return false;
-            const { latexQuery: lq, latexSuggestions: ls, latexIdx: li } = cbRef.current;
-            if (lq && ls.length > 0) {
+            const {
+              isLatexSuiteActive: latexOn,
+              latexQuery: lq,
+              latexSuggestions: ls,
+              latexIdx: li,
+            } = cbRef.current;
+            if (latexOn && lq && ls.length > 0) {
               cbRef.current.applyLatexSnippet(ls[li] ?? ls[0], lq);
               return true;
             }
@@ -1027,24 +1063,26 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
             // LaTeX Suite Tab inside math: 1) expand short snippet, 2) smart Tab-out
             const doc = view.state.doc.toString();
             const sel = view.state.selection.main;
-            const mathRange = findMathRangeAt(doc, sel.from, sel.to);
-            if (mathRange && sel.from === sel.to) {
-              const snippetHit = tryMatchTabSnippet(doc, sel.head, mathRange);
-              if (snippetHit) {
-                view.dispatch({
-                  changes: {
-                    from: snippetHit.from,
-                    to: snippetHit.to,
-                    insert: snippetHit.insert,
-                  },
-                  selection: EditorSelection.cursor(snippetHit.cursorOffset),
-                });
-                return true;
-              }
-              const nextPos = computeMathTabOutPosition(doc, sel.head, mathRange);
-              if (nextPos !== null && nextPos !== sel.head) {
-                view.dispatch({ selection: EditorSelection.cursor(nextPos) });
-                return true;
+            if (latexOn) {
+              const mathRange = findMathRangeAt(doc, sel.from, sel.to);
+              if (mathRange && sel.from === sel.to) {
+                const snippetHit = tryMatchTabSnippet(doc, sel.head, mathRange);
+                if (snippetHit) {
+                  view.dispatch({
+                    changes: {
+                      from: snippetHit.from,
+                      to: snippetHit.to,
+                      insert: snippetHit.insert,
+                    },
+                    selection: EditorSelection.cursor(snippetHit.cursorOffset),
+                  });
+                  return true;
+                }
+                const nextPos = computeMathTabOutPosition(doc, sel.head, mathRange);
+                if (nextPos !== null && nextPos !== sel.head) {
+                  view.dispatch({ selection: EditorSelection.cursor(nextPos) });
+                  return true;
+                }
               }
             }
 
@@ -1058,12 +1096,14 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
             if (view.composing) return false;
             const doc = view.state.doc.toString();
             const sel = view.state.selection.main;
-            const mathRange = findMathRangeAt(doc, sel.from, sel.to);
-            if (mathRange && sel.from === sel.to) {
-              const prevPos = computeMathShiftTabPosition(doc, sel.head, mathRange);
-              if (prevPos !== null && prevPos !== sel.head) {
-                view.dispatch({ selection: EditorSelection.cursor(prevPos) });
-                return true;
+            if (cbRef.current.isLatexSuiteActive) {
+              const mathRange = findMathRangeAt(doc, sel.from, sel.to);
+              if (mathRange && sel.from === sel.to) {
+                const prevPos = computeMathShiftTabPosition(doc, sel.head, mathRange);
+                if (prevPos !== null && prevPos !== sel.head) {
+                  view.dispatch({ selection: EditorSelection.cursor(prevPos) });
+                  return true;
+                }
               }
             }
             cbRef.current.onOutdent(sel.head);
@@ -1079,6 +1119,32 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
           },
         },
         {
+          key: 'Delete',
+          run: (view) => {
+            if (view.composing) return false;
+            const sel = view.state.selection.main;
+            if (!sel.empty) {
+              view.dispatch({
+                changes: { from: sel.from, to: sel.to, insert: '' },
+                selection: EditorSelection.cursor(sel.from),
+              });
+              return true;
+            }
+            const docLen = view.state.doc.length;
+            if (sel.head >= docLen) return true;
+            const nextChar = view.state.sliceDoc(sel.head, sel.head + 1);
+            const to =
+              nextChar === '\n'
+                ? sel.head + 1
+                : Math.min(docLen, Math.max(sel.head + 1, view.moveByChar(sel, true).head));
+            view.dispatch({
+              changes: { from: sel.head, to, insert: '' },
+              selection: EditorSelection.cursor(sel.head),
+            });
+            return true;
+          },
+        },
+        {
           key: 'Backspace',
           run: (view) => {
             if (view.composing) return false;
@@ -1087,8 +1153,15 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
               cbRef.current.onMergeWithPrev();
               return true;
             }
+            if (!sel.empty) {
+              view.dispatch({
+                changes: { from: sel.from, to: sel.to, insert: '' },
+                selection: EditorSelection.cursor(sel.from),
+              });
+              return true;
+            }
             // Pair-delete empty `\{|\}`, `{|}`, `(|)`, `[|]`, `$|$`
-            if (sel.from === sel.to && sel.from > 0) {
+            if (cbRef.current.isLatexSuiteActive && sel.from === sel.to && sel.from > 0) {
               const doc = view.state.doc.toString();
               const prev = doc[sel.from - 1];
               const next = doc[sel.from];
@@ -1118,6 +1191,18 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
                 });
                 return true;
               }
+            }
+            if (sel.head > 0) {
+              const prevChar = view.state.sliceDoc(sel.head - 1, sel.head);
+              const from =
+                prevChar === '\n'
+                  ? sel.head - 1
+                  : Math.max(0, Math.min(sel.head - 1, view.moveByChar(sel, false).head));
+              view.dispatch({
+                changes: { from, to: sel.head, insert: '' },
+                selection: EditorSelection.cursor(from),
+              });
+              return true;
             }
             return false;
           },
@@ -1293,6 +1378,11 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
     const mathMeasureKey = {};
 
     const syncMathUi = (editorView: EditorView, text: string, from: number, to: number) => {
+      if (!cbRef.current.isLatexSuiteActive) {
+        setActiveMath((prev) => (prev === null ? null : null));
+        setLatexQuery(null);
+        return;
+      }
       const range = findMathRangeAt(text, Math.min(from, to), Math.max(from, to));
       const hasPreview = Boolean(range && range.formula.trim());
       const cmdQuery =
@@ -1399,7 +1489,7 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
     const isYen = (ch: string | undefined) => ch === '￥' || ch === '¥';
 
     const tryConvertYenToMath = (view: EditorView): boolean => {
-      if (view.composing) return false;
+      if (!cbRef.current.isLatexSuiteActive || view.composing) return false;
       const text = view.state.doc.toString();
       const sel = view.state.selection.main;
       if (sel.from !== sel.to) return false;
@@ -1659,6 +1749,7 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
         outlinerKeymap,
         updateListener,
         blurHandler,
+        pluginExtensionsCompartmentRef.current.of(buildPluginExtensions()),
       ],
     });
 
@@ -1732,14 +1823,34 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
     }
   }, [cursorSeq, cursorOffset]);
 
-  const showLatexMenu = Boolean(latexQuery && latexSuggestions.length > 0);
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: pluginExtensionsCompartmentRef.current.reconfigure(
+        buildPluginExtensions(),
+      ),
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editorExtensionContributions, nodeId, isMobile]);
+
+  useEffect(() => {
+    if (!isLatexSuiteActive) {
+      setLatexQuery(null);
+      setActiveMath(null);
+    }
+  }, [isLatexSuiteActive]);
+
+  const showLatexMenu = Boolean(
+    isLatexSuiteActive && latexQuery && latexSuggestions.length > 0,
+  );
 
   return (
     <div className="relative w-full">
       <div ref={containerRef} className="w-full" />
 
       {/* Clean floating KaTeX live preview anchored directly above the active formula / editing line */}
-      {activeMath && (
+      {isLatexSuiteActive && activeMath && (
         <div
           style={{
             left: `${activeMath.left}px`,

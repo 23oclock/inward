@@ -1,4 +1,5 @@
 export * from './types.ts';
+export * from './fp.ts';
 export * from './parser.ts';
 export * from './markdown.ts';
 export * from './engine.ts';

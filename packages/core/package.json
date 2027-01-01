@@ -13,6 +13,6 @@
   },
   "scripts": {
     "build": "tsc --noEmit",
-    "test": "node --test ./src/engine.test.ts"
+    "test": "node --test ./src/engine.test.ts ./src/testUtils.test.ts ./src/fp.test.ts ./src/sync.test.ts"
   }
 }

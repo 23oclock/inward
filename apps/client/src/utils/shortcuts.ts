@@ -4,6 +4,7 @@ export type ShortcutMode = 'combo' | 'vim-seq';
 export type ShortcutId =
   // Global
   | 'search'
+  | 'openSettings'
   | 'undo'
   | 'redo'
   | 'zoomIn'
@@ -83,6 +84,7 @@ export const SHORTCUT_CATEGORY_LABELS: Record<ShortcutCategory, string> = {
 export const SHORTCUT_DEFS: ShortcutDef[] = [
   // 全局与导航
   { id: 'search', category: 'global', label: '全局搜索 / 快速跳转', defaultKey: 'Ctrl+K', editable: true, mode: 'combo' },
+  { id: 'openSettings', category: 'global', label: '打开设置', defaultKey: 'Ctrl+,', editable: true, mode: 'combo' },
   { id: 'undo', category: 'global', label: '撤销', defaultKey: 'Ctrl+Z', editable: true, mode: 'combo' },
   { id: 'redo', category: 'global', label: '重做', defaultKey: 'Ctrl+Shift+Z', editable: true, mode: 'combo', hint: 'Ctrl+Y 亦可用作备用重做' },
   { id: 'zoomIn', category: 'global', label: '放大正文字号', defaultKey: 'Ctrl+=', editable: true, mode: 'combo' },
@@ -222,6 +224,19 @@ export function eventToVimToken(e: KeyboardEvent): string | null {
     return eventToComboString(e);
   }
   if (e.key === ' ') return 'Space';
+  if (e.key === '／') return '/';
+  if (e.key === '《') return '<';
+  if (e.key === '》') return '>';
+  if (e.key === 'Process' || e.key === 'Unidentified') {
+    const code = e.code;
+    if (/^Key[A-Z]$/.test(code)) {
+      const ch = code.slice(3);
+      return e.shiftKey ? ch : ch.toLowerCase();
+    }
+    if (code === 'Slash' && !e.shiftKey) return '/';
+    if (code === 'Comma' && e.shiftKey) return '<';
+    if (code === 'Period' && e.shiftKey) return '>';
+  }
   return e.key;
 }
 

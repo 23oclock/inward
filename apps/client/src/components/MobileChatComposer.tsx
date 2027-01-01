@@ -34,6 +34,7 @@ import {
   setTaskStatusInContent,
 } from '@inward/core';
 import { useInwardStore } from '../store/useInwardStore';
+import { clientKernel } from '../kernel/clientKernel';
 import {
   getAssetObjectUrl,
   getCachedAssetObjectUrl,
@@ -219,7 +220,7 @@ export const MobileChatComposer: React.FC = () => {
     setCustomTagInput('');
 
     if (mode.kind === 'edit') {
-      const n = useInwardStore.getState().db.nodes[mode.nodeId];
+      const n = clientKernel.getNode(mode.nodeId);
       if (!n || n.deletedAt) {
         setMobileComposerMode({ kind: 'create' });
         return;
@@ -229,7 +230,7 @@ export const MobileChatComposer: React.FC = () => {
       setAsTask(Boolean(parsed.status));
       setPendingTags([]);
     } else if (mode.kind === 'insertAfter') {
-      const n = useInwardStore.getState().db.nodes[mode.afterNodeId];
+      const n = clientKernel.getNode(mode.afterNodeId);
       if (!n || n.deletedAt) {
         setMobileComposerMode({ kind: 'create' });
         return;
@@ -238,7 +239,7 @@ export const MobileChatComposer: React.FC = () => {
       setAsTask(false);
       setPendingTags([]);
     } else if (mode.kind === 'reply') {
-      const n = useInwardStore.getState().db.nodes[mode.parentId];
+      const n = clientKernel.getNode(mode.parentId);
       if (!n || n.deletedAt) {
         setMobileComposerMode({ kind: 'create' });
         return;
@@ -247,7 +248,7 @@ export const MobileChatComposer: React.FC = () => {
       setAsTask(false);
       setPendingTags([]);
     } else if (mode.kind === 'menu') {
-      const n = useInwardStore.getState().db.nodes[mode.nodeId];
+      const n = clientKernel.getNode(mode.nodeId);
       if (!n || n.deletedAt) {
         setMobileComposerMode({ kind: 'create' });
       }

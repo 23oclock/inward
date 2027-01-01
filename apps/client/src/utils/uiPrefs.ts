@@ -212,3 +212,66 @@ export function applyMobilePadding(px: number): number {
   }
   return clamped;
 }
+
+
+const TABLE_COLLAPSED_GROUPS_KEY = 'inward_table_collapsed_groups_v1';
+const MAX_COLLAPSED_GROUP_SCOPES = 200;
+
+export function buildTableGroupScopeKey(viewId: string, groupBy: string | null): string {
+  return `${viewId}::${groupBy ?? ''}`;
+}
+
+export function loadCollapsedTableGroups(scopeKey: string): Set<string> {
+  try {
+    const raw = localStorage.getItem(TABLE_COLLAPSED_GROUPS_KEY);
+    if (!raw) return new Set();
+    const map = JSON.parse(raw) as Record<string, unknown>;
+    const list = map?.[scopeKey];
+    if (!Array.isArray(list)) return new Set();
+    return new Set(list.filter((item): item is string => typeof item === 'string'));
+  } catch {
+    return new Set();
+  }
+}
+
+export function saveCollapsedTableGroups(scopeKey: string, keys: Set<string>): void {
+  try {
+    const raw = localStorage.getItem(TABLE_COLLAPSED_GROUPS_KEY);
+    const parsed = raw ? (JSON.parse(raw) as Record<string, string[]>) : {};
+    const nextMap: Record<string, string[]> =
+      parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? { ...parsed } : {};
+
+    if (keys.size === 0) {
+      delete nextMap[scopeKey];
+    } else {
+      nextMap[scopeKey] = Array.from(keys).slice(0, 200);
+    }
+
+    const scopeKeys = Object.keys(nextMap);
+    if (scopeKeys.length > MAX_COLLAPSED_GROUP_SCOPES) {
+      for (const oldKey of scopeKeys.slice(0, scopeKeys.length - MAX_COLLAPSED_GROUP_SCOPES)) {
+        delete nextMap[oldKey];
+      }
+    }
+
+    localStorage.setItem(TABLE_COLLAPSED_GROUPS_KEY, JSON.stringify(nextMap));
+  } catch {
+    // ignore
+  }
+}
+
+
+export function detectTouchMobile(hasNativeAndroid = false): boolean {
+  if (typeof window === 'undefined') return false;
+  if (hasNativeAndroid) return true;
+  const coarseNoHover =
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(pointer: coarse) and (hover: none)').matches;
+  const mobileUa = /Android|iPhone|iPod|Mobile/i.test(navigator.userAgent ?? '');
+  return coarseNoHover || mobileUa;
+}
+
+export function isTouchMobileViewport(hasNativeAndroid = false): boolean {
+  if (typeof window === 'undefined') return false;
+  return detectTouchMobile(hasNativeAndroid) && window.innerWidth < 1024;
+}

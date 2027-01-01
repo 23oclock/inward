@@ -7,6 +7,7 @@ import {
   tokenizeInline,
 } from '@inward/core';
 import { useInwardStore } from '../store/useInwardStore';
+import { clientKernel } from '../kernel/clientKernel';
 import { renderMathToHtml } from '../utils/katexRender';
 import { InwardImage } from './InwardImage';
 
@@ -220,7 +221,7 @@ export const RichInlineContent: React.FC<RichInlineContentProps> = React.memo(
               );
             }
             case 'block-ref': {
-              const target = useInwardStore.getState().db.nodes[tok.blockId];
+              const target = clientKernel.getNode(tok.blockId);
               return (
                 <span
                   key={idx}

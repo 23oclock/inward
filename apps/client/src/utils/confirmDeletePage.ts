@@ -5,6 +5,7 @@ import {
   getTodayDateString,
 } from '@inward/core';
 import { useInwardStore } from '../store/useInwardStore';
+import { isTouchMobileViewport } from './uiPrefs';
 
 export function isPageDeletable(node: InwardNode | null | undefined): boolean {
   if (!node || node.deletedAt || node.parentId !== null) return false;
@@ -29,7 +30,7 @@ export function confirmAndDeletePage(rootId: string): boolean {
   const label = root.isJournal ? '历史日记' : '页面';
   const refHint =
     refCount > 0 ? `\n注意：当前有 ${refCount} 处反向链接引用了此${label}。` : '';
-  const isMobile = typeof window !== 'undefined' && window.innerWidth < 768;
+  const isMobile = isTouchMobileViewport();
   const ok = window.confirm(
     `确定将${label}「${displayTitle}」移至回收站吗？${refHint}\n${
       isMobile ? '可随时在回收站中恢复。' : '可随时在回收站中恢复或按 Ctrl+Z 撤销。'

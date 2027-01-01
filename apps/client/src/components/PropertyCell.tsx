@@ -2,6 +2,7 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 're
 import { createPortal } from 'react-dom';
 import { Calendar, Check, Link2, Plus, X } from 'lucide-react';
 import {
+  type InwardNode,
   type PropertyColor,
   type PropertyDef,
   type PropertyValue,
@@ -11,6 +12,8 @@ import {
   normalizeTitle,
 } from '@inward/core';
 import { useInwardStore } from '../store/useInwardStore';
+import { useSlotContributions } from '../kernel/clientKernel';
+import { PluginErrorBoundary } from './PluginErrorBoundary';
 import { getZoomedViewportSize, toZoomedRect } from '../utils/uiPrefs';
 
 export const SELECT_PILL_CLASSES: Record<PropertyColor, string> = {
@@ -39,6 +42,8 @@ interface PropertyCellProps {
   def: PropertyDef;
   value: PropertyValue;
   onChange: (nextValue: PropertyValue) => void;
+  node?: InwardNode;
+  readOnly?: boolean;
   compact?: boolean;
   placeholder?: string;
 }
@@ -47,11 +52,14 @@ export const PropertyCell: React.FC<PropertyCellProps> = ({
   def,
   value,
   onChange,
+  node,
+  readOnly = false,
   compact = false,
   placeholder = '—',
 }) => {
   const db = useInwardStore((s) => s.db);
   const openPageById = useInwardStore((s) => s.openPageById);
+  const propertyRenderers = useSlotContributions('property.renderer');
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
   const [filterText, setFilterText] = useState('');
@@ -134,6 +142,42 @@ export const PropertyCell: React.FC<PropertyCellProps> = ({
   }, [db, def.type, editing, filterText]);
 
   const textSize = compact ? 'text-[12px]' : 'text-[13px]';
+
+  const matchedPropertyRenderer = propertyRenderers.find(
+    (r) => r.propertyType === def.type,
+  );
+  if (matchedPropertyRenderer) {
+    const fallbackNode: InwardNode =
+      node ??
+      ({
+        id: '',
+        content: '',
+        parentId: null,
+        rootId: '',
+        children: [],
+        properties: {},
+        collapsed: false,
+        refs: [],
+        nodeRefs: [],
+        tags: [],
+        createdAt: 0,
+        updatedAt: 0,
+      } as InwardNode);
+    return (
+      <PluginErrorBoundary
+        pluginId={matchedPropertyRenderer.id}
+        slotId="property.renderer"
+      >
+        {matchedPropertyRenderer.renderCell({
+          node: fallbackNode,
+          propertyDef: def,
+          value,
+          onChange,
+          readOnly,
+        })}
+      </PluginErrorBoundary>
+    );
+  }
 
   // 1. Checkbox
   if (def.type === 'checkbox') {

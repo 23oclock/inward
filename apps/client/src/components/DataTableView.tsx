@@ -34,8 +34,15 @@ import {
   isScheduleOverdue,
 } from '@inward/core';
 import { useInwardStore } from '../store/useInwardStore';
-import { getCurrentUiZoom } from '../utils/uiPrefs';
+import { clientKernel, useSlotContributions } from '../kernel/clientKernel';
+import {
+  buildTableGroupScopeKey,
+  getCurrentUiZoom,
+  loadCollapsedTableGroups,
+  saveCollapsedTableGroups,
+} from '../utils/uiPrefs';
 import { BlockNode } from './BlockNode';
+import { PluginErrorBoundary } from './PluginErrorBoundary';
 import { PropertyCell } from './PropertyCell';
 import { RichInlineContent } from './RichInlineContent';
 import { TaskMetaPopover } from './TaskMetaPopover';
@@ -136,11 +143,19 @@ export const DataTableView: React.FC<DataTableViewProps> = ({
   const batchAddTagToNodes = useInwardStore((s) => s.batchAddTagToNodes);
   const batchDeleteNodes = useInwardStore((s) => s.batchDeleteNodes);
 
-  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set());
+  const groupCollapseScopeKey = buildTableGroupScopeKey(view.id, view.groupBy ?? null);
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() =>
+    loadCollapsedTableGroups(groupCollapseScopeKey),
+  );
+
+  useEffect(() => {
+    setCollapsedGroups(loadCollapsedTableGroups(groupCollapseScopeKey));
+  }, [groupCollapseScopeKey]);
   const [expandedRowIds, setExpandedRowIds] = useState<Set<string>>(() => new Set());
   const [resizingWidths, setResizingWidths] = useState<Record<string, number>>({});
   const [selectedRowIds, setSelectedRowIds] = useState<Set<string>>(() => new Set());
   const [lastCheckedRowId, setLastCheckedRowId] = useState<string | null>(null);
+  const viewRenderers = useSlotContributions('view.renderer');
   const [mobileSelectMode, setMobileSelectMode] = useState(false);
   const [batchTagOpen, setBatchTagOpen] = useState(false);
   const [batchTagDraft, setBatchTagDraft] = useState('');
@@ -393,6 +408,7 @@ export const DataTableView: React.FC<DataTableViewProps> = ({
       const next = new Set(prev);
       if (next.has(key)) next.delete(key);
       else next.add(key);
+      saveCollapsedTableGroups(groupCollapseScopeKey, next);
       return next;
     });
   };
@@ -853,6 +869,7 @@ export const DataTableView: React.FC<DataTableViewProps> = ({
         <PropertyCell
           def={def}
           value={row.node.properties?.[field] ?? null}
+          node={row.node}
           compact={true}
           onChange={(nextVal) => setNodeProp(row.node.id, field, nextVal)}
         />
@@ -861,6 +878,31 @@ export const DataTableView: React.FC<DataTableViewProps> = ({
 
     return <span className="text-xs text-stone-300">—</span>;
   };
+
+  const matchedViewRenderer = viewRenderers.find((r) => r.layout === view.layout);
+  if (matchedViewRenderer) {
+    const viewNode = clientKernel.getNode(view.id) ?? db.nodes[view.id];
+    if (viewNode) {
+      return (
+        <PluginErrorBoundary
+          pluginId={matchedViewRenderer.id}
+          slotId="view.renderer"
+        >
+          {matchedViewRenderer.render({
+            viewNode,
+            config: viewNode.viewConfig ?? {
+              layout: view.layout,
+              filters: view.filters,
+              sorts: view.sorts,
+              groupBy: view.groupBy,
+              columns: view.columns,
+            },
+            rows: groups.flatMap((g) => g.rows.map((r) => r.node)),
+          })}
+        </PluginErrorBoundary>
+      );
+    }
+  }
 
   // Mobile / Compact List rendering
   if (useCompactList) {

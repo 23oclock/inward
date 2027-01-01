@@ -4,11 +4,11 @@ import {
   type InwardNode,
   type PropertyDef,
   type StorageAdapter,
-  IndexedDBStorageAdapter,
   collectReferencedAssetIds,
   exportAllToMarkdownBundle,
   normalizeInwardDB,
 } from '@inward/core';
+import { IndexedDBStorageAdapter } from '../adapters/indexedDbStorage';
 import { getAssetBlob } from './assetStore';
 
 export function isTauriRuntime(): boolean {

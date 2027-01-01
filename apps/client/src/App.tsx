@@ -19,6 +19,7 @@ import {
   getTodayDateString,
 } from '@inward/core';
 import { useInwardStore } from './store/useInwardStore';
+import { clientKernel, isKernelInitialized } from './kernel/clientKernel';
 import { PageEditorView } from './components/PageEditorView';
 import { MobileChatComposer } from './components/MobileChatComposer';
 import { DesktopWindowControls } from './components/DesktopWindowControls';
@@ -27,6 +28,7 @@ import { ExportModal } from './components/ExportModal';
 import { TrashModal } from './components/TrashModal';
 import { SyncModal } from './components/SyncModal';
 import { ShortcutsModal } from './components/ShortcutsModal';
+import { SettingsModal } from './components/SettingsModal';
 import { UpdateModal } from './components/UpdateModal';
 import { ReminderBanner } from './components/ReminderBanner';
 import { RightSidebar } from './components/RightSidebar';
@@ -59,7 +61,9 @@ import {
   applyMobilePadding,
   applyUiFontSize,
   applyUiZoom,
+  detectTouchMobile,
   getCurrentUiZoom,
+  isTouchMobileViewport,
   loadFontSize,
   loadMobilePadding,
   loadUiFontSize,
@@ -99,7 +103,15 @@ export const App: React.FC = () => {
   const vimMode = useInwardStore((s) => s.vimMode);
   const vimSubMode = useInwardStore((s) => s.vimSubMode);
 
-  const [leftSidebarOpen, setLeftSidebarOpen] = useState(true);
+  const [leftSidebarOpen, setLeftSidebarOpen] = useState(() =>
+    typeof window === 'undefined' ? true : window.innerWidth >= 768,
+  );
+  const [isTouchMobile, setIsTouchMobile] = useState<boolean>(() =>
+    detectTouchMobile(hasAndroidNativeUpdater()),
+  );
+  const prevWidthRef = useRef<number>(
+    typeof window !== 'undefined' ? window.innerWidth : 1200,
+  );
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const mobileMainRef = useRef<HTMLElement | null>(null);
   const pullStartRef = useRef<{ x: number; y: number } | null>(null);
@@ -219,7 +231,9 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!ready) return;
     const checkReminders = () => {
-      const latestDb = useInwardStore.getState().db;
+      const latestDb = isKernelInitialized()
+        ? clientKernel.getDB()
+        : useInwardStore.getState().db;
       const due = collectDueReminders(latestDb);
       if (due.length === 0) return;
 
@@ -266,9 +280,25 @@ export const App: React.FC = () => {
   }, [ready, db.nodes]);
 
   useEffect(() => {
-    const onResize = () => setWindowWidth(window.innerWidth);
+    const onResize = () => {
+      const nextW = window.innerWidth;
+      setWindowWidth(nextW);
+      if (prevWidthRef.current >= 768 && nextW < 768) {
+        setLeftSidebarOpen(false);
+      }
+      prevWidthRef.current = nextW;
+    };
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(pointer: coarse) and (hover: none)');
+    const update = () => setIsTouchMobile(detectTouchMobile(hasAndroidNativeUpdater()));
+    update();
+    mq.addEventListener('change', update);
+    return () => mq.removeEventListener('change', update);
   }, []);
 
   // Auto-hide mouse cursor during keyboard operation in desktop Vim mode
@@ -343,7 +373,13 @@ export const App: React.FC = () => {
     };
 
     const hasOpenModal = (s: ReturnType<typeof useInwardStore.getState>) =>
-      s.searchOpen || s.exportOpen || s.trashOpen || s.syncOpen || s.shortcutsOpen;
+      s.searchOpen ||
+      s.exportOpen ||
+      s.trashOpen ||
+      s.syncOpen ||
+      s.shortcutsOpen ||
+      s.updateOpen ||
+      s.settingsOpen;
 
     // Two-key sequence buffer for outline-level Vim motions/operators (gg, dd, yy, >>, <<, za/zc/zo)
     let vimPendingKey = '';
@@ -400,6 +436,14 @@ export const App: React.FC = () => {
       }
 
       const hasModOrAlt = e.ctrlKey || e.metaKey || e.altKey;
+      if ((!modalOpen || state.settingsOpen) && (hasModOrAlt || !inEditable)) {
+        if (matchId('openSettings')) {
+          e.preventDefault();
+          state.setSettingsOpen(!state.settingsOpen);
+          return;
+        }
+      }
+
       if (!modalOpen && (hasModOrAlt || !inEditable)) {
         if (matchId('search')) {
           e.preventDefault();
@@ -427,7 +471,7 @@ export const App: React.FC = () => {
         !modalOpen &&
         !inEditable &&
         state.vimMode &&
-        window.innerWidth >= 768 &&
+        !isTouchMobileViewport(hasAndroidNativeUpdater()) &&
         matchId('vimRedo')
       ) {
         e.preventDefault();
@@ -448,7 +492,7 @@ export const App: React.FC = () => {
             return;
           }
         }
-        if (state.orgCycleMode && window.innerWidth >= 768) {
+        if (state.orgCycleMode && !isTouchMobileViewport(hasAndroidNativeUpdater())) {
           if (matchId('orgCycleGlobal')) {
             e.preventDefault();
             state.orgCycleGlobalView();
@@ -520,7 +564,7 @@ export const App: React.FC = () => {
         }
 
         // Desktop Logseq-style unified block-level Vim Normal / Visual commands
-        if (state.vimMode && window.innerWidth >= 768) {
+        if (state.vimMode && !isTouchMobileViewport(hasAndroidNativeUpdater())) {
           const visible = state.getCurrentVisibleOrder();
           const currentId =
             state.activeBlockId && visible.includes(state.activeBlockId)
@@ -564,7 +608,10 @@ export const App: React.FC = () => {
             }
             if (seq === vimBinding('vimChangeLine') && currentId) {
               e.preventDefault();
-              state.vimChangeBlock(currentId);
+              e.stopPropagation();
+              window.setTimeout(() => {
+                useInwardStore.getState().vimChangeBlock(currentId);
+              }, 0);
               return;
             }
             if (
@@ -662,7 +709,10 @@ export const App: React.FC = () => {
           if (token === vimBinding('vimInsert') || token === vimBinding('vimInsertStart')) {
             if (currentId) {
               e.preventDefault();
-              state.startEditingBlock(currentId, 0);
+              e.stopPropagation();
+              window.setTimeout(() => {
+                useInwardStore.getState().startEditingBlock(currentId, 0);
+              }, 0);
             }
             return;
           }
@@ -673,18 +723,27 @@ export const App: React.FC = () => {
           ) {
             if (currentId) {
               e.preventDefault();
-              state.startEditingBlock(currentId, 99999);
+              e.stopPropagation();
+              window.setTimeout(() => {
+                useInwardStore.getState().startEditingBlock(currentId, 99999);
+              }, 0);
             }
             return;
           }
           if (token === vimBinding('vimNewBelow') && currentId) {
             e.preventDefault();
-            state.insertEmptySiblingAndEdit(currentId, 'after');
+            e.stopPropagation();
+            window.setTimeout(() => {
+              useInwardStore.getState().insertEmptySiblingAndEdit(currentId, 'after');
+            }, 0);
             return;
           }
           if (token === vimBinding('vimNewAbove') && currentId) {
             e.preventDefault();
-            state.insertEmptySiblingAndEdit(currentId, 'before');
+            e.stopPropagation();
+            window.setTimeout(() => {
+              useInwardStore.getState().insertEmptySiblingAndEdit(currentId, 'before');
+            }, 0);
             return;
           }
           if (token === vimBinding('vimPasteBelow')) {
@@ -789,7 +848,7 @@ export const App: React.FC = () => {
         document.activeElement?.tagName === 'INPUT';
 
       // Desktop font/UI zoom shortcuts
-      if (window.innerWidth >= 768 && !e.altKey) {
+      if (!isTouchMobileViewport(hasAndroidNativeUpdater()) && !e.altKey) {
         if (
           matchId('zoomIn') ||
           ((e.ctrlKey || e.metaKey) && e.code === 'NumpadAdd')
@@ -964,13 +1023,14 @@ export const App: React.FC = () => {
             (latest.selectedBlockIds.length > 0
               ? latest.selectedBlockIds[latest.selectedBlockIds.length - 1]
               : null);
-          if (targetBlockId && latest.db.nodes[targetBlockId] && !latest.db.nodes[targetBlockId].deletedAt) {
-            const cur = latest.db.nodes[targetBlockId].content;
+          const targetNode = targetBlockId ? clientKernel.getNode(targetBlockId) : undefined;
+          if (targetBlockId && targetNode && !targetNode.deletedAt) {
+            const cur = targetNode.content;
             const sep = cur && !/\s$/.test(cur) ? ' ' : '';
             latest.updateBlock(targetBlockId, `${cur}${sep}${insertText}`);
-          } else if (latest.zoomedBlockId && latest.db.nodes[latest.zoomedBlockId]) {
+          } else if (latest.zoomedBlockId && clientKernel.getNode(latest.zoomedBlockId)) {
             latest.createChildUnderParentWithFields(latest.zoomedBlockId, insertText);
-          } else if (latest.viewMode === 'page' && latest.activePageId && latest.db.nodes[latest.activePageId]) {
+          } else if (latest.viewMode === 'page' && latest.activePageId && clientKernel.getNode(latest.activePageId)) {
             latest.createChildUnderParentWithFields(latest.activePageId, insertText);
           } else {
             latest.createChildInTodayWithFields(insertText);
@@ -1072,7 +1132,7 @@ export const App: React.FC = () => {
     window.addEventListener('mouseup', onUp);
   };
 
-  const isMobile = windowWidth < 768;
+  const isMobile = isTouchMobile && windowWidth < 1024;
 
   const pages = useMemo(() => getNonJournalRootNodes(db), [db]);
   const favoritedNodes = useMemo(() => getFavoritedNodes(db), [db]);
@@ -1702,6 +1762,7 @@ export const App: React.FC = () => {
       <TrashModal />
       <SyncModal />
       <ShortcutsModal />
+      <SettingsModal isMobile={isMobile} />
       <UpdateModal />
       <ReminderBanner
         items={dueReminders}
@@ -1721,7 +1782,7 @@ export const App: React.FC = () => {
               (r) => !(r.nodeId === item.nodeId && r.triggerAt === item.triggerAt),
             ),
           );
-          useInwardStore.getState().setTaskStatus(item.nodeId, 'DONE');
+          clientKernel.nodes.setTaskStatus(item.nodeId, 'DONE');
         }}
         onSnooze10m={(item) => {
           setDueReminders((prev) =>
@@ -1733,7 +1794,7 @@ export const App: React.FC = () => {
           const dateStr = getTodayDateString(nextDt);
           const hh = String(nextDt.getHours()).padStart(2, '0');
           const mm = String(nextDt.getMinutes()).padStart(2, '0');
-          useInwardStore.getState().updateTaskMeta(item.nodeId, {
+          clientKernel.nodes.updateTaskMeta(item.nodeId, {
             scheduled: `${dateStr} ${hh}:${mm}`,
             reminderOffset: 0,
           });

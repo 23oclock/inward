@@ -13,6 +13,7 @@ import {
   isTagNode,
 } from '@inward/core';
 import { useInwardStore } from '../store/useInwardStore';
+import { clientKernel } from '../kernel/clientKernel';
 import { BlockNode } from './BlockNode';
 import { LinkedReferences } from './LinkedReferences';
 import { NodePropertiesBar } from './NodePropertiesBar';
@@ -844,11 +845,11 @@ export const PageEditorView: React.FC<PageEditorViewProps> = ({ isMobile }) => {
               if (st.activeBlockId) return;
               const targetParent = zoomedBlock ?? page;
               const kids = targetParent.children.filter((cid) => {
-                const c = st.db.nodes[cid];
+                const c = clientKernel.getNode(cid);
                 return Boolean(c && !c.deletedAt);
               });
               const lastId = kids[kids.length - 1];
-              const lastNode = lastId ? st.db.nodes[lastId] : null;
+              const lastNode = lastId ? clientKernel.getNode(lastId) : null;
               if (
                 lastNode &&
                 lastNode.content.trim() === '' &&

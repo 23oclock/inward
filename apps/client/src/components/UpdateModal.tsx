@@ -167,7 +167,7 @@ export const UpdateModal: React.FC = () => {
           <div className="flex items-center justify-between rounded-lg border border-stone-200/70 bg-white px-3 py-2">
             <span className="text-stone-500">当前版本</span>
             <span className="font-mono text-[13px] font-medium text-stone-800">
-              v{result?.currentVersion || currentVersion || '0.3.2'}
+              v{result?.currentVersion || currentVersion || '0.4.0'}
             </span>
           </div>
 

@@ -5,6 +5,7 @@ import type {
   SelectOption,
 } from './types.ts';
 import { normalizeTitle } from './parser.ts';
+import { resolveCtx, type PureCtx } from './fp.ts';
 
 export interface SyncDelta {
   since: number;
@@ -75,12 +76,126 @@ function mergePropertyDefs(
   return { defs, changedLocal, changedRemote };
 }
 
+function getFieldTimestamp(node: InwardNode, key: string): number {
+  if (node.fieldUpdatedAt) {
+    const ts = node.fieldUpdatedAt[key];
+    return typeof ts === 'number' ? ts : node.createdAt;
+  }
+  return node.updatedAt;
+}
+
+function mergeNodeWithFieldLWW(
+  l: InwardNode,
+  r: InwardNode,
+  baseWinner: InwardNode,
+): { node: InwardNode; changedLocal: boolean; changedRemote: boolean } {
+  const pickWinner = (key: string): InwardNode => {
+    const lTs = getFieldTimestamp(l, key);
+    const rTs = getFieldTimestamp(r, key);
+    if (rTs > lTs) return r;
+    if (lTs > rTs) return l;
+    return baseWinner;
+  };
+
+  const contentWinner = pickWinner('content');
+  const scheduledWinner = pickWinner('scheduled');
+  const deadlineWinner = pickWinner('deadline');
+  const priorityWinner = pickWinner('priority');
+  const reminderWinner = pickWinner('reminderOffset');
+
+  // Merge custom properties key-by-key
+  const propKeys = new Set<string>([
+    ...Object.keys(l.properties ?? {}),
+    ...Object.keys(r.properties ?? {}),
+  ]);
+  for (const fk of [
+    ...Object.keys(l.fieldUpdatedAt ?? {}),
+    ...Object.keys(r.fieldUpdatedAt ?? {}),
+  ]) {
+    if (fk.startsWith('properties.')) {
+      propKeys.add(fk.slice('properties.'.length));
+    }
+  }
+
+  const mergedProperties: InwardNode['properties'] = {};
+  for (const propId of propKeys) {
+    const winner = pickWinner(`properties.${propId}`);
+    if (winner.properties && propId in winner.properties) {
+      mergedProperties[propId] = winner.properties[propId];
+    }
+  }
+
+  const mergedFieldUpdatedAt: Record<string, number> = {
+    ...(l.fieldUpdatedAt ?? {}),
+  };
+  for (const [k, v] of Object.entries(r.fieldUpdatedAt ?? {})) {
+    mergedFieldUpdatedAt[k] =
+      typeof mergedFieldUpdatedAt[k] === 'number'
+        ? Math.max(mergedFieldUpdatedAt[k], v)
+        : v;
+  }
+
+  const sameProps = (
+    a: InwardNode['properties'],
+    b: InwardNode['properties'],
+  ): boolean => {
+    const keysA = Object.keys(a ?? {});
+    const keysB = Object.keys(b ?? {});
+    if (keysA.length !== keysB.length) return false;
+    return keysA.every((k) => JSON.stringify(a[k]) === JSON.stringify(b[k]));
+  };
+
+  const differsFrom = (target: InwardNode): boolean =>
+    contentWinner.content !== target.content ||
+    (scheduledWinner.scheduled ?? null) !== (target.scheduled ?? null) ||
+    (deadlineWinner.deadline ?? null) !== (target.deadline ?? null) ||
+    (priorityWinner.priority ?? null) !== (target.priority ?? null) ||
+    (reminderWinner.reminderOffset ?? null) !== (target.reminderOffset ?? null) ||
+    !sameProps(mergedProperties, target.properties ?? {}) ||
+    baseWinner.parentId !== target.parentId ||
+    baseWinner.rootId !== target.rootId ||
+    Boolean(baseWinner.deletedAt) !== Boolean(target.deletedAt);
+
+  const changedLocal = differsFrom(l);
+  const changedRemote = differsFrom(r);
+
+  if (!changedLocal) {
+    return { node: l, changedLocal: false, changedRemote };
+  }
+
+  const node: InwardNode = {
+    ...baseWinner,
+    collapsed: l.collapsed,
+    content: contentWinner.content,
+    ...(contentWinner.normalizedTitle !== undefined
+      ? { normalizedTitle: contentWinner.normalizedTitle }
+      : {}),
+    refs: contentWinner.refs,
+    nodeRefs: contentWinner.nodeRefs,
+    tags: contentWinner.tags,
+    scheduled: scheduledWinner.scheduled,
+    deadline: deadlineWinner.deadline,
+    priority: priorityWinner.priority,
+    reminderOffset: reminderWinner.reminderOffset,
+    properties: mergedProperties,
+    updatedAt: Math.max(l.updatedAt, r.updatedAt),
+    fieldUpdatedAt: mergedFieldUpdatedAt,
+  };
+
+  return { node, changedLocal, changedRemote };
+}
+
 /**
- * Deterministic LWW (Last-Write-Wins) per-record merge with tree child-list reconciliation.
+ * Deterministic LWW (Last-Write-Wins) per-record merge with field-level LWW support
+ * and tree child-list reconciliation.
  * Handles offline concurrent edits, concurrent sibling additions, view config/favorite updates,
  * and soft-delete tombstones uniformly across all nodes.
  */
-export function mergeInwardDB(local: InwardDB, remote: InwardDB): MergeResult {
+export function mergeInwardDB(
+  local: InwardDB,
+  remote: InwardDB,
+  ctx?: Partial<PureCtx>,
+): MergeResult {
   const nextNodes: Record<string, InwardNode> = {};
   let changedLocal = false;
   let changedRemote = false;
@@ -149,6 +264,28 @@ export function mergeInwardDB(local: InwardDB, remote: InwardDB): MergeResult {
       } else if (rInit && !lInit) {
         nextNodes[id] = l;
         changedRemote = true;
+      } else if (
+        (l.fieldUpdatedAt || r.fieldUpdatedAt) &&
+        !l.deletedAt &&
+        !r.deletedAt
+      ) {
+        const baseWinner =
+          r.updatedAt > l.updatedAt
+            ? r
+            : l.updatedAt > r.updatedAt
+              ? l
+              : r.content > l.content
+                ? r
+                : l;
+        const res = mergeNodeWithFieldLWW(l, r, baseWinner);
+        nextNodes[id] = res.node;
+        if (res.changedLocal) {
+          changedLocal = true;
+          mergedCount++;
+        }
+        if (res.changedRemote) {
+          changedRemote = true;
+        }
       } else if (r.updatedAt > l.updatedAt) {
         nextNodes[id] = r.collapsed === l.collapsed ? r : { ...r, collapsed: l.collapsed };
         changedLocal = true;
@@ -258,8 +395,8 @@ export function mergeInwardDB(local: InwardDB, remote: InwardDB): MergeResult {
     }
   }
 
+  const { now } = resolveCtx(ctx);
   for (const [dateStr, group] of journalsByDate.entries()) {
-    const now = Date.now();
     if (group.length === 1) {
       const survivor = group[0];
       const activeKids = survivor.children.filter((cid) => nextNodes[cid] && !nextNodes[cid].deletedAt);
@@ -376,8 +513,10 @@ export function mergeInwardDB(local: InwardDB, remote: InwardDB): MergeResult {
 export function computeDeltaSince(
   db: InwardDB,
   since: number,
-  serverTime = Date.now(),
+  serverTime?: number,
+  ctx?: Partial<PureCtx>,
 ): SyncDelta {
+  const resolvedServerTime = serverTime ?? resolveCtx(ctx).now;
   const nodes = Object.values(db.nodes).filter(
     (n) => since <= 0 || n.updatedAt > since || (n.deletedAt ?? 0) > since,
   );
@@ -386,7 +525,7 @@ export function computeDeltaSince(
   );
   return {
     since,
-    serverTime,
+    serverTime: resolvedServerTime,
     nodes,
     propertyDefs,
   };
@@ -395,11 +534,15 @@ export function computeDeltaSince(
 /**
  * Apply an incoming SyncDelta onto a local InwardDB using LWW merge semantics.
  */
-export function applySyncDelta(local: InwardDB, delta: SyncDelta): MergeResult {
+export function applySyncDelta(
+  local: InwardDB,
+  delta: SyncDelta,
+  ctx?: Partial<PureCtx>,
+): MergeResult {
   const partialRemote: InwardDB = {
     version: 2,
     nodes: Object.fromEntries((delta.nodes ?? []).map((n) => [n.id, n])),
     propertyDefs: Object.fromEntries((delta.propertyDefs ?? []).map((p) => [p.id, p])),
   };
-  return mergeInwardDB(local, partialRemote);
+  return mergeInwardDB(local, partialRemote, ctx);
 }

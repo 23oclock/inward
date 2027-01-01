@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Bell, Calendar, Clock, Flag, Pause, Play, RotateCcw, Timer, X } from 'lucide-react';
 import {
@@ -76,6 +76,50 @@ export const TaskMetaPopover: React.FC<TaskMetaPopoverProps> = ({
     typeof block?.timerStartedAt === 'number' && block.timerStartedAt > 0;
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [showLogs, setShowLogs] = useState(false);
+  const [portalPos, setPortalPos] = useState<{
+    top: number;
+    left: number;
+    maxHeight: number;
+  } | null>(null);
+  const leaveTimerRef = useRef<number | null>(null);
+  const isHoveringRef = useRef(false);
+  const anchorRectRef = useRef(anchorRect);
+  anchorRectRef.current = anchorRect;
+
+  const clearLeaveTimer = () => {
+    if (leaveTimerRef.current !== null) {
+      window.clearTimeout(leaveTimerRef.current);
+      leaveTimerRef.current = null;
+    }
+  };
+
+  const isInputFocusedInside = () => {
+    const active = document.activeElement;
+    return Boolean(
+      active instanceof HTMLInputElement &&
+        ref.current &&
+        ref.current.contains(active),
+    );
+  };
+
+  const scheduleAutoClose = (delayMs = 350) => {
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(pointer: coarse) and (hover: none)').matches
+    ) {
+      return;
+    }
+    clearLeaveTimer();
+    leaveTimerRef.current = window.setTimeout(() => {
+      leaveTimerRef.current = null;
+      if (!isHoveringRef.current && !isInputFocusedInside()) {
+        onClose();
+      }
+    }, delayMs);
+  };
+
+  useEffect(() => () => clearLeaveTimer(), []);
 
   useEffect(() => {
     if (!isTimerRunning) return;
@@ -90,7 +134,9 @@ export const TaskMetaPopover: React.FC<TaskMetaPopoverProps> = ({
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as HTMLElement | null;
       if (!target) return;
-      if (target.closest('[data-task-meta-trigger="true"]')) return;
+      const trigger = target.closest('[data-task-meta-trigger]');
+      const triggerId = trigger?.getAttribute('data-task-meta-trigger');
+      if (triggerId === blockId || triggerId === 'true') return;
       if (ref.current && !ref.current.contains(target)) {
         onClose();
       }
@@ -98,13 +144,143 @@ export const TaskMetaPopover: React.FC<TaskMetaPopoverProps> = ({
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
+    const onScroll = (e: Event) => {
+      const target = e.target as Node | null;
+      if (target && ref.current && ref.current.contains(target)) return;
+      clearLeaveTimer();
+      onClose();
+    };
+
+    const isCoarseTouch =
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(pointer: coarse) and (hover: none)').matches;
+
+    const isPointInRect = (
+      x: number,
+      y: number,
+      r: { left: number; right: number; top: number; bottom: number },
+      pad = 0,
+    ) =>
+      x >= r.left - pad &&
+      x <= r.right + pad &&
+      y >= r.top - pad &&
+      y <= r.bottom + pad;
+
+    const isPointInSafeZone = (x: number, y: number): boolean => {
+      const popRect = ref.current?.getBoundingClientRect();
+      if (popRect && isPointInRect(x, y, popRect, 10)) return true;
+
+      const aRect = anchorRectRef.current;
+      if (aRect && isPointInRect(x, y, aRect, 8)) return true;
+
+      if (popRect && aRect) {
+        const bridge = {
+          left: Math.min(aRect.left, popRect.left),
+          right: Math.max(aRect.right, popRect.right),
+          top: Math.min(aRect.bottom, popRect.bottom),
+          bottom: Math.max(aRect.top, popRect.top),
+        };
+        if (
+          x >= bridge.left - 8 &&
+          x <= bridge.right + 8 &&
+          y >= bridge.top - 4 &&
+          y <= bridge.bottom + 4
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      if (e.pointerType && e.pointerType !== 'mouse' && e.pointerType !== 'pen') return;
+      if (isPointInSafeZone(e.clientX, e.clientY)) {
+        isHoveringRef.current = true;
+        clearLeaveTimer();
+      } else {
+        isHoveringRef.current = false;
+        if (leaveTimerRef.current === null) {
+          scheduleAutoClose(350);
+        }
+      }
+    };
+
+    const onDocumentMouseLeave = () => {
+      isHoveringRef.current = false;
+      if (leaveTimerRef.current === null) {
+        scheduleAutoClose(350);
+      }
+    };
+
     window.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('keydown', onKey);
+    window.addEventListener('scroll', onScroll, true);
+    if (!isCoarseTouch) {
+      window.addEventListener('pointermove', onPointerMove, { passive: true });
+      document.addEventListener('mouseleave', onDocumentMouseLeave);
+    }
     return () => {
       window.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('keydown', onKey);
+      window.removeEventListener('scroll', onScroll, true);
+      if (!isCoarseTouch) {
+        window.removeEventListener('pointermove', onPointerMove);
+        document.removeEventListener('mouseleave', onDocumentMouseLeave);
+      }
     };
-  }, [onClose]);
+  }, [onClose, blockId]);
+
+  const schedDate = extractDatePart(block?.scheduled);
+  const schedTime = extractTimePart(block?.scheduled);
+
+  useLayoutEffect(() => {
+    if (!anchorRect) {
+      setPortalPos(null);
+      return;
+    }
+
+    const computePosition = () => {
+      const el = ref.current;
+      const rect = toZoomedRect(anchorRect);
+      const vp = getZoomedViewportSize();
+      const w = el?.offsetWidth || 284;
+      const h = el?.offsetHeight || 220;
+      const gap = 4;
+      const pad = 8;
+
+      const spaceBelow = vp.height - rect.bottom - pad;
+      const spaceAbove = rect.top - pad;
+      const placeUp =
+        placement === 'up'
+          ? spaceAbove >= h + gap || spaceAbove > spaceBelow
+          : spaceBelow < h + gap && spaceAbove > spaceBelow;
+
+      const top = placeUp
+        ? Math.max(pad, rect.top - h - gap)
+        : Math.min(rect.bottom + gap, Math.max(pad, vp.height - h - pad));
+
+      const rawLeft = align === 'right' ? rect.right - w : rect.left;
+      const left = Math.max(pad, Math.min(rawLeft, vp.width - w - pad));
+      const maxHeight = Math.max(160, vp.height - pad * 2);
+
+      setPortalPos({ top, left, maxHeight });
+    };
+
+    computePosition();
+
+    const el = ref.current;
+    const ro =
+      typeof ResizeObserver !== 'undefined' && el
+        ? new ResizeObserver(() => computePosition())
+        : null;
+    if (ro && el) ro.observe(el);
+
+    window.addEventListener('resize', computePosition);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', computePosition);
+    };
+  }, [anchorRect, align, placement, showLogs, schedDate, schedTime, block?.id]);
 
   if (!block || block.deletedAt) return null;
 
@@ -112,21 +288,25 @@ export const TaskMetaPopover: React.FC<TaskMetaPopoverProps> = ({
   const today = addDays(0);
   const tomorrow = addDays(1);
   const nextWeek = addDays(7);
-  const schedDate = extractDatePart(block.scheduled);
-  const schedTime = extractTimePart(block.scheduled);
 
   const popoverStyle: React.CSSProperties | undefined = anchorRect
-    ? (() => {
+    ? portalPos ??
+      (() => {
         const rect = toZoomedRect(anchorRect);
         const vp = getZoomedViewportSize();
-        const estHeight = 292;
-        const spaceBelow = vp.height - rect.bottom;
-        const top =
-          spaceBelow < estHeight && rect.top > estHeight
-            ? Math.max(8, rect.top - estHeight)
-            : rect.bottom + 4;
-        const left = Math.min(Math.max(8, rect.left), vp.width - 292);
-        return { top, left };
+        const estHeight = 220;
+        const spaceBelow = vp.height - rect.bottom - 8;
+        const spaceAbove = rect.top - 8;
+        const placeUp =
+          placement === 'up'
+            ? spaceAbove >= estHeight + 4 || spaceAbove > spaceBelow
+            : spaceBelow < estHeight + 4 && spaceAbove > spaceBelow;
+        const top = placeUp
+          ? Math.max(8, rect.top - estHeight - 4)
+          : Math.min(rect.bottom + 4, Math.max(8, vp.height - estHeight - 8));
+        const rawLeft = align === 'right' ? rect.right - 284 : rect.left;
+        const left = Math.max(8, Math.min(rawLeft, vp.width - 284 - 8));
+        return { top, left, maxHeight: Math.max(160, vp.height - 16) };
       })()
     : undefined;
 
@@ -136,10 +316,27 @@ export const TaskMetaPopover: React.FC<TaskMetaPopoverProps> = ({
       data-block-interactive="true"
       onMouseDown={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
+      onMouseEnter={() => {
+        isHoveringRef.current = true;
+        clearLeaveTimer();
+      }}
+      onMouseLeave={() => {
+        isHoveringRef.current = false;
+        scheduleAutoClose(350);
+      }}
+      onBlurCapture={(e) => {
+        if (e.target instanceof HTMLInputElement) {
+          window.setTimeout(() => {
+            if (!isHoveringRef.current && !isInputFocusedInside()) {
+              scheduleAutoClose(350);
+            }
+          }, 0);
+        }
+      }}
       style={popoverStyle}
       className={`${
         anchorRect
-          ? 'fixed z-[100]'
+          ? 'fixed z-[100] overflow-y-auto'
           : `absolute z-40 ${
               placement === 'up' ? 'bottom-full mb-1.5' : 'top-full mt-1'
             } ${align === 'right' ? 'right-0' : 'left-0'}`
@@ -153,7 +350,12 @@ export const TaskMetaPopover: React.FC<TaskMetaPopoverProps> = ({
             <button
               key={String(opt.value)}
               type="button"
-              onClick={() => setTaskStatus(blockId, opt.value)}
+              onClick={() => {
+                setTaskStatus(blockId, opt.value);
+                if (opt.value === null) {
+                  onClose();
+                }
+              }}
               className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 leading-4 transition-colors ${
                 active
                   ? 'bg-stone-900 text-white'
