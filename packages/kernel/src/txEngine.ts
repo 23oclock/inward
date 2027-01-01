@@ -40,6 +40,7 @@ export interface TxEngineOptions {
   syncDebounceMs?: number;
   onSyncTrigger?: () => Promise<void>;
   clock?: () => number;
+  verifyDiff?: boolean;
 }
 
 function isCollapseOnlyPatch(
@@ -82,6 +83,45 @@ function diffNodes(
   }
 
   return patches;
+}
+
+function diffNodesSubset(
+  prevNodes: Record<string, InwardNode>,
+  nextNodes: Record<string, InwardNode>,
+  candidateIds: readonly string[],
+): NodePatch[] {
+  if (prevNodes === nextNodes) return [];
+  const patches: NodePatch[] = [];
+  const seen = new Set<string>();
+  for (const id of candidateIds) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const before = prevNodes[id];
+    const after = nextNodes[id];
+    if (before !== after) {
+      patches.push({ nodeId: id, before, after });
+    }
+  }
+  return patches;
+}
+
+function assertDiffMatchesFull(
+  subset: NodePatch[],
+  full: NodePatch[],
+  label: string,
+): void {
+  if (subset.length !== full.length) {
+    throw new Error(
+      `Diff scope mismatch in "${label}": subset=${subset.length}, full=${full.length}`,
+    );
+  }
+  const byId = new Map(subset.map((p) => [p.nodeId, p]));
+  for (const fp of full) {
+    const sp = byId.get(fp.nodeId);
+    if (!sp || sp.before !== fp.before || sp.after !== fp.after) {
+      throw new Error(`Diff scope mismatch in "${label}" for node ${fp.nodeId}`);
+    }
+  }
 }
 
 function diffPropertyDefs(
@@ -166,6 +206,7 @@ export class TxEngine {
   private readonly syncDebounceMs: number;
   private readonly onSyncTrigger?: () => Promise<void>;
   private readonly clock: () => number;
+  private readonly verifyDiff: boolean;
 
   private readonly past: TxRecord[] = [];
   private readonly future: TxRecord[] = [];
@@ -194,6 +235,7 @@ export class TxEngine {
     this.syncDebounceMs = options.syncDebounceMs ?? 3000;
     this.onSyncTrigger = options.onSyncTrigger;
     this.clock = options.clock ?? (() => Date.now());
+    this.verifyDiff = Boolean(options.verifyDiff);
     const initSync = options.syncState;
     this.syncState = initSync
       ? {
@@ -270,7 +312,16 @@ export class TxEngine {
       return { ok: true, db: this.db };
     }
 
-    const patches = diffNodes(this.db.nodes, nextDb.nodes);
+    const candidateIds =
+      typeof options?.affectedNodeIds === 'function'
+        ? options.affectedNodeIds(this.db, nextDb)
+        : options?.affectedNodeIds;
+    const patches = candidateIds
+      ? diffNodesSubset(this.db.nodes, nextDb.nodes, candidateIds)
+      : diffNodes(this.db.nodes, nextDb.nodes);
+    if (candidateIds && this.verifyDiff) {
+      assertDiffMatchesFull(patches, diffNodes(this.db.nodes, nextDb.nodes), label);
+    }
     const propertyDefPatches = diffPropertyDefs(
       this.db.propertyDefs,
       nextDb.propertyDefs,

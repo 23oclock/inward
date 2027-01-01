@@ -1407,3 +1407,72 @@ test('10: moveToTarget, pasteSubtrees, batchDelete, and restoreNode each produce
     await kernel.dispose();
   }
 });
+
+test('11: candidate-scoped diff matches full diff across edits, moves, rename, delete, undo/redo, and sync', async () => {
+  const storage = new MemoryStorageAdapter();
+  const kernel = createInwardKernel();
+  await kernel.init({
+    storage,
+    deviceId: 'dev-diff',
+    initialDbFactory: () => createEmptyDB(),
+    syncDebounceMs: -1,
+    verifyDiff: true,
+  });
+
+  try {
+    const left = kernel.nodes.ensureRoot('Left').node;
+    const right = kernel.nodes.ensureRoot('Right').node;
+    const soleChildId = left.children[0];
+    const { nodeId: grandChildId } = kernel.nodes.createChild(soleChildId, null, 'grand');
+    assert.ok(grandChildId);
+
+    // Content edit, metadata, collapse, favorite, fullWidth, properties
+    assert.equal(kernel.nodes.updateContent(soleChildId, 'Updated [[Left]]').ok, true);
+    assert.equal(kernel.nodes.toggleFavorite(soleChildId).ok, true);
+    assert.equal(kernel.nodes.toggleFullWidth(soleChildId).ok, true);
+    assert.equal(kernel.nodes.updateTaskMeta(soleChildId, { priority: 'high' }).ok, true);
+    assert.equal(kernel.tree.toggleCollapse(soleChildId).ok, true);
+    const prop = kernel.schema.createPropertyDef({ name: 'Tag', type: 'text' });
+    assert.equal(kernel.schema.setNodeProperty(soleChildId, prop.id, 'v1').ok, true);
+    assert.equal(kernel.schema.removeNodeProperty(soleChildId, prop.id).ok, true);
+
+    // Cross-root subtree move with placeholder creation on emptied Left
+    const moveRes = kernel.tree.moveToTarget(soleChildId, right.id, 'inside');
+    assert.equal(moveRes.ok, true);
+    assert.equal(kernel.getNode(soleChildId)?.rootId, right.id);
+    assert.equal(kernel.getNode(grandChildId)?.rootId, right.id);
+    assert.equal(kernel.getNode(left.id)?.children.length, 1);
+
+    // Rename, delete, undo, redo, and sync all remain consistent
+    assert.equal(kernel.nodes.renameRoot(left.id, 'LeftRenamed').ok, true);
+    assert.equal(kernel.undo().applied, true);
+    assert.equal(kernel.redo().applied, true);
+    kernel.trash.deleteNode(grandChildId);
+    assert.equal(kernel.undo().applied, true);
+
+    const remoteNode: InwardNode = {
+      ...kernel.getNode(soleChildId)!,
+      content: 'Remote [[LeftRenamed]]',
+      updatedAt: kernel.hlc.now() + 5000,
+    };
+    kernel.sync.applyRemoteDelta({
+      since: 0,
+      serverTime: remoteNode.updatedAt,
+      nodes: [remoteNode],
+      propertyDefs: [],
+    });
+
+    // Incomplete affectedNodeIds triggers verification error when verifyDiff is enabled
+    assert.throws(
+      () =>
+        kernel.tx(
+          'buggy:incompleteHint',
+          (db, ctx) => updateNodeContent(db, soleChildId, 'Should fail verification', ctx),
+          { affectedNodeIds: [] },
+        ),
+      /Diff scope mismatch/,
+    );
+  } finally {
+    await kernel.dispose();
+  }
+});

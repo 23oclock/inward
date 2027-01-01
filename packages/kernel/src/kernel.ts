@@ -152,6 +152,7 @@ class InwardKernelImpl implements InwardKernel {
       persistDebounceMs: options.persistDebounceMs,
       syncDebounceMs: options.syncDebounceMs,
       clock,
+      verifyDiff: options.verifyDiff,
       onSyncTrigger: async () => {
         if (!this._sync?.isAutoSyncEnabled()) return;
         await this._sync.syncNow();

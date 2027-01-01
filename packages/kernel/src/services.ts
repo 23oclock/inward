@@ -115,14 +115,14 @@ export function createNodeService(txEngine: TxEngine): NodeService {
       let created = false;
       txEngine.tx(
         'ensureRoot',
-        (db) => {
+        (db, ctx) => {
           const existing = findRootNodeByTitle(db, title);
           if (existing) {
             node = existing;
             return db;
           }
           created = true;
-          const res = ensureRootNode(db, title);
+          const res = ensureRootNode(db, title, undefined, ctx);
           node = res.node;
           return res.db;
         },
@@ -136,7 +136,7 @@ export function createNodeService(txEngine: TxEngine): NodeService {
       let created = false;
       txEngine.tx(
         'ensureJournal',
-        (db) => {
+        (db, ctx) => {
           const existing = Object.values(db.nodes).find(
             (n) => !n.deletedAt && n.parentId === null && n.isJournal && n.journalDate === dateStr,
           );
@@ -145,7 +145,7 @@ export function createNodeService(txEngine: TxEngine): NodeService {
             return db;
           }
           created = true;
-          const res = ensureJournalNode(db, dateStr);
+          const res = ensureJournalNode(db, dateStr, ctx);
           node = res.node;
           return res.db;
         },
@@ -158,8 +158,8 @@ export function createNodeService(txEngine: TxEngine): NodeService {
       let errorMsg: string | undefined;
       const res = txEngine.tx(
         'renameRoot',
-        (db) => {
-          const r = renameRootNode(db, rootId, newTitle);
+        (db, ctx) => {
+          const r = renameRootNode(db, rootId, newTitle, ctx);
           if (r.error) {
             errorMsg = r.error;
             return { ok: false, code: 'RENAME_FAILED', message: r.error };
@@ -178,8 +178,8 @@ export function createNodeService(txEngine: TxEngine): NodeService {
       let rootId: string | null = null;
       txEngine.tx(
         'promoteToRoot',
-        (db) => {
-          const r = promoteNodeToRoot(db, nodeId);
+        (db, ctx) => {
+          const r = promoteNodeToRoot(db, nodeId, ctx);
           rootId = r.rootNode?.id ?? null;
           return r.db;
         },
@@ -192,8 +192,8 @@ export function createNodeService(txEngine: TxEngine): NodeService {
       let nodeId: string | null = null;
       txEngine.tx(
         'createChild',
-        (db) => {
-          const r = createChildNode(db, parentId, content);
+        (db, ctx) => {
+          const r = createChildNode(db, parentId, content, ctx);
           nodeId = r.focusNodeId ?? null;
           return r.db;
         },
@@ -203,13 +203,22 @@ export function createNodeService(txEngine: TxEngine): NodeService {
     },
 
     updateContent: (nodeId, content, options) =>
-      txEngine.tx('updateContent', (db) => updateNodeContent(db, nodeId, content), options),
+      txEngine.tx('updateContent', (db, ctx) => updateNodeContent(db, nodeId, content, ctx), {
+        affectedNodeIds: [nodeId],
+        ...options,
+      }),
 
     toggleFavorite: (nodeId, options) =>
-      txEngine.tx('toggleFavorite', (db) => toggleNodeFavorite(db, nodeId).db, options),
+      txEngine.tx('toggleFavorite', (db, ctx) => toggleNodeFavorite(db, nodeId, undefined, ctx).db, {
+        affectedNodeIds: [nodeId],
+        ...options,
+      }),
 
     toggleFullWidth: (nodeId, options) =>
-      txEngine.tx('toggleFullWidth', (db) => toggleNodeFullWidth(db, nodeId).db, options),
+      txEngine.tx('toggleFullWidth', (db, ctx) => toggleNodeFullWidth(db, nodeId, undefined, ctx).db, {
+        affectedNodeIds: [nodeId],
+        ...options,
+      }),
 
     toggleTodo: (nodeId, options) =>
       txEngine.tx('toggleTodo', (db) => toggleNodeTodo(db, nodeId), options),
@@ -221,7 +230,10 @@ export function createNodeService(txEngine: TxEngine): NodeService {
       txEngine.tx('setTaskStatus', (db) => setNodeTaskStatus(db, nodeId, status), options),
 
     updateTaskMeta: (nodeId, patch, options) =>
-      txEngine.tx('updateTaskMeta', (db) => updateNodeTaskMeta(db, nodeId, patch), options),
+      txEngine.tx('updateTaskMeta', (db, ctx) => updateNodeTaskMeta(db, nodeId, patch, ctx), {
+        affectedNodeIds: [nodeId],
+        ...options,
+      }),
 
     startTimer: (nodeId, options) =>
       txEngine.tx('startTimer', (db) => startNodeTimer(db, nodeId), options),
@@ -296,13 +308,53 @@ export function createTreeService(txEngine: TxEngine): TreeService {
           cursorOffset = r.cursorOffset;
           return r.db;
         },
-        options,
+        {
+          affectedNodeIds: (prevDb, nextDb) => {
+            const source = prevDb.nodes[sourceId];
+            const target = prevDb.nodes[targetId];
+            if (!source || !target) return [];
+            const ids: string[] = [sourceId, targetId];
+            const oldParentId = source.parentId;
+            if (oldParentId) {
+              ids.push(oldParentId);
+              const nextOldParent = nextDb.nodes[oldParentId];
+              if (nextOldParent) {
+                for (const cid of nextOldParent.children) {
+                  if (!(cid in prevDb.nodes)) {
+                    ids.push(cid);
+                  }
+                }
+              }
+            }
+            const newParentId = position === 'inside' ? targetId : target.parentId;
+            if (newParentId) ids.push(newParentId);
+            if (source.rootId !== target.rootId) {
+              const stack = [...source.children];
+              const seen = new Set<string>();
+              while (stack.length > 0) {
+                const cid = stack.pop()!;
+                if (seen.has(cid)) continue;
+                seen.add(cid);
+                ids.push(cid);
+                const child = prevDb.nodes[cid];
+                if (child) {
+                  for (const gcid of child.children) stack.push(gcid);
+                }
+              }
+            }
+            return ids;
+          },
+          ...options,
+        },
       );
       return { ...res, focusNodeId, cursorOffset };
     },
 
     toggleCollapse: (nodeId, options) =>
-      txEngine.tx('toggleCollapse', (db) => toggleCollapse(db, nodeId), options),
+      txEngine.tx('toggleCollapse', (db) => toggleCollapse(db, nodeId), {
+        affectedNodeIds: [nodeId],
+        ...options,
+      }),
 
     orgCycle: (nodeId, options) =>
       txEngine.tx('orgCycle', (db) => orgCycleNode(db, nodeId).db, options),
@@ -390,12 +442,16 @@ export function createSchemaService(txEngine: TxEngine): SchemaService {
     setNodeProperty: (nodeId, propId, value, options) =>
       txEngine.tx(
         'setNodeProperty',
-        (db) => setNodeProperty(db, nodeId, propId, value),
-        options,
+        (db, ctx) => setNodeProperty(db, nodeId, propId, value, ctx),
+        { affectedNodeIds: [nodeId], ...options },
       ),
 
     removeNodeProperty: (nodeId, propId, options) =>
-      txEngine.tx('removeNodeProperty', (db) => removeNodeProperty(db, nodeId, propId), options),
+      txEngine.tx(
+        'removeNodeProperty',
+        (db, ctx) => removeNodeProperty(db, nodeId, propId, ctx),
+        { affectedNodeIds: [nodeId], ...options },
+      ),
 
     setNodeSchemaProperties: (nodeId, propIds, options) =>
       txEngine.tx(

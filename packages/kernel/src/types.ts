@@ -68,6 +68,10 @@ export interface TxOptions {
   triggerSync?: boolean;
   /** Opaque UI metadata (e.g., cursor/selection state) returned verbatim on undo/redo. */
   meta?: { before?: unknown; after?: unknown };
+  /** Optional candidate node IDs touched by this transaction to avoid full-DB diffing. */
+  affectedNodeIds?:
+    | readonly string[]
+    | ((prevDb: InwardDB, nextDb: InwardDB) => readonly string[] | undefined);
 }
 
 export interface TxRecord {
@@ -213,6 +217,7 @@ export interface KernelInitOptions {
   syncRetryDelayMs?: number;
   maxSyncRetries?: number;
   onPostSync?: (result: MergeResult) => void;
+  verifyDiff?: boolean;
   initialDbFactory?: (ctx: PureCtx) => InwardDB;
 }
 
