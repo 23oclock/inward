@@ -28,23 +28,27 @@ export class IndexedDBStorageAdapter implements StorageAdapter {
     });
   }
 
+  // A missing snapshot permits first launch. A failed read must stop native migration.
+  async readSnapshot(): Promise<InwardDB | null> {
+    const db = await this.openDB();
+    try {
+      const val = await new Promise<InwardDB | undefined>((resolve, reject) => {
+        const tx = db.transaction(IDB_STORE, 'readonly');
+        const req = tx.objectStore(IDB_STORE).get(IDB_KEY);
+        tx.oncomplete = () => resolve(req.result);
+        tx.onabort = () => reject(tx.error ?? new Error('IndexedDB read aborted'));
+      });
+      if (val === undefined) return null;
+      if (val?.version !== 2 || !val.nodes) throw new Error('Invalid IndexedDB snapshot');
+      return normalizeInwardDB(val);
+    } finally {
+      db.close();
+    }
+  }
+
   async load(): Promise<InwardDB | null> {
     try {
-      const db = await this.openDB();
-      return await new Promise((resolve, reject) => {
-        const tx = db.transaction(IDB_STORE, 'readonly');
-        const store = tx.objectStore(IDB_STORE);
-        const req = store.get(IDB_KEY);
-        req.onsuccess = () => {
-          try {
-            const val = req.result as InwardDB | undefined;
-            resolve(val && val.version === 2 && val.nodes ? normalizeInwardDB(val) : null);
-          } catch (err) {
-            reject(err);
-          }
-        };
-        req.onerror = () => reject(req.error);
-      });
+      return await this.readSnapshot();
     } catch {
       try {
         const raw = localStorage.getItem(LS_FALLBACK_KEY);

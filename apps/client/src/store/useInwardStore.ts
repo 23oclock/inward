@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { NativeMigrationError } from '../utils/nativeStorage';
 import { getJournalNodes, getTodayDateString, type InwardDB } from '@inward/core';
 import {
   clientKernel,
@@ -248,7 +249,9 @@ export const useInwardStore = create<InwardState>((set, get) => ({
         ...initialLoc,
         navHistory: [initialLoc],
         navIndex: 0,
-        toastMessage: '本地数据加载异常，已以安全模式打开（刷新可重试）',
+        toastMessage: err instanceof NativeMigrationError
+          ? err.message
+          : '本地数据加载异常，已以安全模式打开（刷新可重试）',
       });
     }
   },

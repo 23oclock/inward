@@ -8,8 +8,8 @@ import {
   exportAllToMarkdownBundle,
   normalizeInwardDB,
 } from '@inward/core';
-import { IndexedDBStorageAdapter } from '../adapters/indexedDbStorage';
-import { getAssetBlob } from './assetStore';
+import { IndexedDBStorageAdapter } from '../adapters/indexedDbStorage.ts';
+import { getAssetBlob } from './assetStore.ts';
 
 export function isTauriRuntime(): boolean {
   return (
@@ -49,150 +49,127 @@ interface SqlDatabaseHandle {
   select: <T>(query: string, bindValues?: unknown[]) => Promise<T>;
 }
 
-/**
- * Incremental SQLite StorageAdapter powered by `@tauri-apps/plugin-sql`.
- * Writes ONLY records whose object references changed since the last flush.
- */
+interface SnapshotBatch {
+  nodes: Array<Pick<InwardNode, 'id' | 'rootId' | 'parentId' | 'updatedAt' | 'deletedAt'> & { payload: string }>;
+  deleteNodes: string[];
+  definitions: [string, string][];
+  deleteDefinitions: string[];
+}
+
+async function commitSnapshot(batch: SnapshotBatch) {
+  const { invoke } = await import('@tauri-apps/api/core');
+  await invoke<void>('commit_snapshot', { batch });
+}
+
+async function openDatabase(): Promise<SqlDatabaseHandle> {
+  const mod = await import('@tauri-apps/plugin-sql');
+  const db = await mod.default.load('sqlite:inward_v2.db');
+  await db.execute(
+    `CREATE TABLE IF NOT EXISTS nodes (
+      id TEXT PRIMARY KEY,
+      root_id TEXT NOT NULL,
+      parent_id TEXT,
+      updated_at INTEGER NOT NULL,
+      deleted_at INTEGER,
+      payload TEXT NOT NULL
+    )`,
+  );
+  await db.execute(
+    `CREATE TABLE IF NOT EXISTS property_defs (
+      id TEXT PRIMARY KEY,
+      payload TEXT NOT NULL
+    )`,
+  );
+  await db.execute(
+    `CREATE TABLE IF NOT EXISTS views (
+      id TEXT PRIMARY KEY,
+      updated_at INTEGER NOT NULL,
+      payload TEXT NOT NULL
+    )`,
+  );
+  await db.execute('CREATE TABLE IF NOT EXISTS inward_meta (key TEXT PRIMARY KEY)');
+  return db;
+}
+
+export class NativeMigrationError extends Error {}
+
 export class TauriSqliteStorageAdapter implements StorageAdapter {
   private connPromise: Promise<SqlDatabaseHandle> | null = null;
   private lastSaved: InwardDB | null = null;
-  private fallback = new IndexedDBStorageAdapter();
+  private readonly commit: typeof commitSnapshot;
+  private readonly readLegacy: () => Promise<InwardDB | null>;
+  private readonly open: typeof openDatabase;
 
-  private async getDb(): Promise<SqlDatabaseHandle> {
-    if (!this.connPromise) {
-      this.connPromise = (async () => {
-        const mod = await import('@tauri-apps/plugin-sql');
-        const db = (await mod.default.load('sqlite:inward_v2.db')) as unknown as SqlDatabaseHandle;
-        await db.execute(
-          `CREATE TABLE IF NOT EXISTS nodes (
-            id TEXT PRIMARY KEY,
-            root_id TEXT NOT NULL,
-            parent_id TEXT,
-            updated_at INTEGER NOT NULL,
-            deleted_at INTEGER,
-            payload TEXT NOT NULL
-          )`,
-        );
-        await db.execute(
-          `CREATE TABLE IF NOT EXISTS property_defs (
-            id TEXT PRIMARY KEY,
-            payload TEXT NOT NULL
-          )`,
-        );
-        await db.execute(
-          `CREATE TABLE IF NOT EXISTS views (
-            id TEXT PRIMARY KEY,
-            updated_at INTEGER NOT NULL,
-            payload TEXT NOT NULL
-          )`,
-        );
-        return db;
-      })();
-    }
-    return this.connPromise;
+  constructor(options: {
+    commit?: typeof commitSnapshot;
+    readLegacy?: () => Promise<InwardDB | null>;
+    open?: typeof openDatabase;
+  } = {}) {
+    this.commit = options.commit ?? commitSnapshot;
+    this.readLegacy = options.readLegacy ?? (() => new IndexedDBStorageAdapter().readSnapshot());
+    this.open = options.open ?? openDatabase;
+  }
+
+  private getDb(): Promise<SqlDatabaseHandle> {
+    return this.connPromise ??= this.open().catch(error => {
+      this.connPromise = null;
+      throw error;
+    });
   }
 
   async load(): Promise<InwardDB | null> {
-    try {
-      const db = await this.getDb();
-      const nodeRows = await db.select<Array<{ id: string; payload: string }>>(
-        'SELECT id, payload FROM nodes',
-      );
-      const propRows = await db.select<Array<{ id: string; payload: string }>>(
-        'SELECT id, payload FROM property_defs',
-      );
-      let viewRows: Array<{ id: string; payload: string }> = [];
-      try {
-        viewRows = await db.select<Array<{ id: string; payload: string }>>(
-          'SELECT id, payload FROM views',
-        );
-      } catch {
-        // Legacy views table optional
-      }
-
-      if (nodeRows.length === 0) {
-        // Check if browser IndexedDB has existing v2 data to migrate on first native launch
-        const existing = await this.fallback.load();
-        if (existing) {
-          await this.save(existing);
+    const db = await this.getDb();
+    const nodes = await readRows<InwardNode>(db, 'nodes');
+    const propertyDefs = await readRows<PropertyDef>(db, 'property_defs');
+    const views = await readRows<DatabaseView>(db, 'views');
+    if (!Object.keys(nodes).length && !Object.keys(propertyDefs).length && !Object.keys(views).length) {
+      const initialized = await db.select<unknown[]>("SELECT key FROM inward_meta WHERE key='initialized'");
+      if (!initialized.length) {
+        try {
+          const existing = await this.readLegacy();
+          if (existing) await this.save(existing);
           return existing;
+        } catch (cause) {
+          throw new NativeMigrationError('首次迁移失败，原数据已保留，重启后可重试', { cause });
         }
-        return null;
       }
-
-      const nodes: Record<string, InwardNode> = {};
-      for (const r of nodeRows) {
-        nodes[r.id] = JSON.parse(r.payload) as InwardNode;
-      }
-      const propertyDefs: Record<string, PropertyDef> = {};
-      for (const r of propRows) {
-        propertyDefs[r.id] = JSON.parse(r.payload) as PropertyDef;
-      }
-      const legacyViews: Record<string, DatabaseView> = {};
-      for (const r of viewRows) {
-        legacyViews[r.id] = JSON.parse(r.payload) as DatabaseView;
-      }
-
-      const loaded = normalizeInwardDB({ version: 2, nodes, propertyDefs, views: legacyViews });
-      this.lastSaved = loaded;
-      return loaded;
-    } catch {
-      return this.fallback.load();
     }
+    this.lastSaved = normalizeInwardDB({ version: 2, nodes, propertyDefs, views });
+    return this.lastSaved;
   }
 
   async save(data: InwardDB): Promise<void> {
-    try {
-      const db = await this.getDb();
-      const prev = this.lastSaved;
-
-      // 1. Incremental nodes upsert & purge
-      for (const [id, node] of Object.entries(data.nodes)) {
-        if (!prev || prev.nodes[id] !== node) {
-          await db.execute(
-            `INSERT OR REPLACE INTO nodes (id, root_id, parent_id, updated_at, deleted_at, payload)
-             VALUES ($1, $2, $3, $4, $5, $6)`,
-            [
-              node.id,
-              node.rootId,
-              node.parentId,
-              node.updatedAt,
-              node.deletedAt ?? null,
-              JSON.stringify(node),
-            ],
-          );
-        }
-      }
-      if (prev) {
-        for (const oldId of Object.keys(prev.nodes)) {
-          if (!(oldId in data.nodes)) {
-            await db.execute('DELETE FROM nodes WHERE id = $1', [oldId]);
-          }
-        }
-      }
-
-      // 2. Incremental propertyDefs upsert & delete
-      for (const [id, def] of Object.entries(data.propertyDefs ?? {})) {
-        if (!prev || prev.propertyDefs[id] !== def) {
-          await db.execute(
-            'INSERT OR REPLACE INTO property_defs (id, payload) VALUES ($1, $2)',
-            [id, JSON.stringify(def)],
-          );
-        }
-      }
-      if (prev) {
-        for (const oldId of Object.keys(prev.propertyDefs ?? {})) {
-          if (!(oldId in (data.propertyDefs ?? {}))) {
-            await db.execute('DELETE FROM property_defs WHERE id = $1', [oldId]);
-          }
-        }
-      }
-
-      this.lastSaved = data;
-    } catch {
-      await this.fallback.save(data);
+    await this.getDb();
+    const prev = this.lastSaved;
+    const batch: SnapshotBatch = { nodes: [], deleteNodes: [], definitions: [], deleteDefinitions: [] };
+    for (const [id, node] of Object.entries(data.nodes)) {
+      if (prev?.nodes[id] === node) continue;
+      const { rootId, parentId, updatedAt, deletedAt } = node;
+      batch.nodes.push({ id, rootId, parentId, updatedAt, deletedAt, payload: JSON.stringify(node) });
     }
+    for (const id of Object.keys(prev?.nodes ?? {})) {
+      if (!(id in data.nodes)) batch.deleteNodes.push(id);
+    }
+    for (const [id, def] of Object.entries(data.propertyDefs)) {
+      if (prev?.propertyDefs[id] !== def) batch.definitions.push([id, JSON.stringify(def)]);
+    }
+    for (const id of Object.keys(prev?.propertyDefs ?? {})) {
+      if (!(id in data.propertyDefs)) batch.deleteDefinitions.push(id);
+    }
+    await this.commit(batch);
+    this.lastSaved = data;
   }
+}
+
+async function readRows<T>(db: SqlDatabaseHandle, table: 'nodes' | 'property_defs' | 'views') {
+  const rows = await db.select<{ id: string; payload: string }[]>(`SELECT id, payload FROM ${table}`);
+  const records: Record<string, T> = {};
+  for (const { id, payload } of rows) {
+    const record = JSON.parse(payload);
+    if (record?.id !== id) throw new Error(`Invalid SQLite row in ${table}: ${id}`);
+    records[id] = record;
+  }
+  return records;
 }
 
 export function createAdaptiveStorageAdapter(): StorageAdapter {

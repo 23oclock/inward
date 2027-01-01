@@ -1,3 +1,5 @@
+mod storage;
+#[cfg(mobile)]
 use std::sync::Mutex;
 #[cfg(desktop)]
 use tauri::{
@@ -70,7 +72,7 @@ pub fn run() {
         });
 
     builder
-        .invoke_handler(tauri::generate_handler![drain_quick_captures])
+        .invoke_handler(tauri::generate_handler![drain_quick_captures, storage::commit_snapshot])
         .setup(|app| {
             #[cfg(desktop)]
             {

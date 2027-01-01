@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
-import { registerHooks } from 'node:module';
+import { TauriSqliteStorageAdapter } from '../apps/client/src/utils/nativeStorage.ts';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -46,28 +46,24 @@ function fixture() {
 
 // Run the client adapter against a local SQLite file without a Tauri bridge.
 async function sqliteStorage(dir, initial) {
-  const hook = registerHooks({
-    resolve(specifier, context, next) {
-      if (context.parentURL?.endsWith('/nativeStorage.ts') && specifier.startsWith('.')) {
-        return next(specifier + '.ts', context);
-      }
-      return next(specifier, context);
-    },
-  });
-  const { TauriSqliteStorageAdapter } = await import('../apps/client/src/utils/nativeStorage.ts');
-  hook.deregister();
-  const storage = new TauriSqliteStorageAdapter();
   const sql = new DatabaseSync(join(dir, 'bench.db'));
   sql.exec('CREATE TABLE nodes(id TEXT PRIMARY KEY, root_id TEXT NOT NULL, parent_id TEXT, updated_at INTEGER NOT NULL, deleted_at INTEGER, payload TEXT NOT NULL)');
-  storage.connPromise = Promise.resolve({
-    execute(statement, args) {
-      return sql.prepare(statement.replace(/\$\d+/g, '?')).run(...args);
-    },
-  });
-  storage.fallback.save = async () => assert.fail('unexpected SQLite fallback');
-  sql.exec('BEGIN');
+  const insert = sql.prepare('INSERT OR REPLACE INTO nodes VALUES (?,?,?,?,?,?)');
+  const commit = async batch => {
+    assert.equal(batch.deleteNodes.length + batch.definitions.length + batch.deleteDefinitions.length, 0);
+    sql.exec('BEGIN');
+    try {
+      for (const n of batch.nodes) {
+        insert.run(n.id, n.rootId, n.parentId, n.updatedAt, n.deletedAt ?? null, n.payload);
+      }
+      sql.exec('COMMIT');
+    } catch (error) {
+      sql.exec('ROLLBACK');
+      throw error;
+    }
+  };
+  const storage = new TauriSqliteStorageAdapter({ commit, open: async () => sql });
   await storage.save(initial);
-  sql.exec('COMMIT');
   return { storage, sql };
 }
 

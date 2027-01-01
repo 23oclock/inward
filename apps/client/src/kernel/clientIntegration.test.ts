@@ -3,11 +3,14 @@ import assert from 'node:assert/strict';
 import {
   MemoryStorageAdapter,
   createEmptyDB,
+  ensureRootNode,
+  updateNodeContent,
   ensureSystemViewNodes,
   type InwardNode,
 } from '@inward/core';
 import { createInwardKernel, type KernelPlugin } from '@inward/kernel';
 import { IndexedDBStorageAdapter } from '../adapters/indexedDbStorage.ts';
+import { TauriSqliteStorageAdapter } from '../utils/nativeStorage.ts';
 import type {} from '../plugins/slotTypes.ts';
 import { BUILTIN_PLUGINS } from '../plugins/builtin/index.ts';
 import { getActiveThemeTokens, resetThemeTokens } from '../theme/tokens.ts';
@@ -20,6 +23,57 @@ import {
   reconcileSelectionWithDB,
   restoreSelectionFromMeta,
 } from '../store/slices/selectionSlice.ts';
+
+test('03: first migration retries after restart, failed save keeps the previous diff base', async () => {
+  const { db, node } = ensureRootNode(createEmptyDB(), 'Legacy');
+  const id = node.children[0];
+  const source = updateNodeContent(db, id, 'old');
+  let reads = 0;
+  let fail = true;
+  const writes: string[][] = [];
+  const restart = () => new TauriSqliteStorageAdapter({
+    open: async () => ({ execute: async () => {}, select: async <T>() => [] as T }),
+    readLegacy: async () => { reads++; return source; },
+    commit: async batch => {
+      writes.push(batch.nodes.map(n => n.id));
+      if (fail) throw new Error('disk full');
+    },
+  });
+  await assert.rejects(restart().load(), /首次迁移失败/);
+  fail = false;
+  const storage = restart();
+  assert.equal(await storage.load(), source);
+  assert.equal(reads, 2);
+  const next = updateNodeContent(source, id, 'new');
+  fail = true;
+  await assert.rejects(storage.save(next), /disk full/);
+  fail = false;
+  await storage.save(next);
+  assert.deepEqual(writes, [Object.keys(source.nodes), Object.keys(source.nodes), [id], [id]]);
+  assert.equal(source.nodes[id].content, 'old');
+  assert.equal(reads, 2);
+});
+
+test('03: failed SQLite reads and initialized empty vaults never import stale data', async () => {
+  let reads = 0;
+  let fail = true;
+  const storage = new TauriSqliteStorageAdapter({
+    open: async () => ({
+      execute: async () => {},
+      select: async <T>(query: string) => {
+        if (fail) throw new Error('read failed');
+        return (query.includes('inward_meta') ? [{ key: 'initialized' }] : []) as T;
+      },
+    }),
+    readLegacy: async () => { reads++; return null; },
+  });
+  await assert.rejects(storage.load(), /read failed/);
+  fail = false;
+  const empty = await storage.load();
+  assert.ok(empty);
+  assert.ok(Object.values(empty.nodes).every(node => node.isSystem));
+  assert.equal(reads, 0);
+});
 
 test('02: IndexedDB put success is provisional until transaction completion', async () => {
   const storage = new IndexedDBStorageAdapter();
