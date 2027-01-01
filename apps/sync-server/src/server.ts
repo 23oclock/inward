@@ -1,6 +1,7 @@
 import http from 'node:http';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import {
   type InwardDB,
@@ -22,6 +23,29 @@ interface SyncRequestBody {
   spaceId?: string;
   since?: number;
   delta?: SyncDelta;
+}
+
+class SyncStorageError extends Error {}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isValidStoredDB(value: unknown): value is InwardDB {
+  if (!isRecord(value) || value.version !== 2 || !isRecord(value.nodes) || !isRecord(value.propertyDefs)) {
+    return false;
+  }
+  for (const [id, node] of Object.entries(value.nodes)) {
+    if (!isRecord(node) || node.id !== id || typeof node.content !== 'string' || !Array.isArray(node.children)) {
+      return false;
+    }
+  }
+  for (const [id, def] of Object.entries(value.propertyDefs)) {
+    if (!isRecord(def) || def.id !== id || typeof def.name !== 'string' || typeof def.type !== 'string') {
+      return false;
+    }
+  }
+  return true;
 }
 
 function sanitizeSpaceId(raw?: string): string {
@@ -122,34 +146,72 @@ export function createSyncServer(options: SyncServerOptions = {}): {
     path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../data');
   const expectedToken = (options.token ?? process.env.INWARD_SYNC_TOKEN ?? '').trim();
   const spaces = new Map<string, InwardDB>();
+  const spaceQueues = new Map<string, Promise<void>>();
+
+  async function withSpaceLock<T>(spaceId: string, operation: () => Promise<T>): Promise<T> {
+    const previous = spaceQueues.get(spaceId) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => { release = resolve; });
+    spaceQueues.set(spaceId, current);
+    await previous;
+    try {
+      return await operation();
+    } finally {
+      release();
+      if (spaceQueues.get(spaceId) === current) spaceQueues.delete(spaceId);
+    }
+  }
 
   async function loadSpace(spaceId: string): Promise<InwardDB> {
     const cached = spaces.get(spaceId);
     if (cached) return cached;
     const filePath = path.join(dataDir, `${spaceId}.json`);
+    let raw: string;
     try {
-      const raw = await fs.readFile(filePath, 'utf8');
-      const parsed = JSON.parse(raw) as InwardDB;
-      if (parsed && parsed.version === 2 && parsed.nodes) {
-        const normalized = normalizeInwardDB(parsed);
-        spaces.set(spaceId, normalized);
-        return normalized;
-      }
-    } catch {
-      // Fresh space
+      raw = await fs.readFile(filePath, 'utf8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return createEmptyDB();
+      throw new SyncStorageError(`读取同步空间失败: ${spaceId}`);
     }
-    const empty = createEmptyDB();
-    spaces.set(spaceId, empty);
-    return empty;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new SyncStorageError(`同步空间文件损坏: ${spaceId}`);
+    }
+    if (!isValidStoredDB(parsed)) {
+      throw new SyncStorageError(`同步空间文件版本不支持或格式无效: ${spaceId}`);
+    }
+    let normalized: InwardDB;
+    try {
+      normalized = normalizeInwardDB(parsed as InwardDB);
+    } catch {
+      throw new SyncStorageError(`同步空间文件格式无效: ${spaceId}`);
+    }
+    spaces.set(spaceId, normalized);
+    return normalized;
   }
 
   async function saveSpace(spaceId: string, db: InwardDB): Promise<void> {
-    spaces.set(spaceId, db);
-    await fs.mkdir(dataDir, { recursive: true });
     const filePath = path.join(dataDir, `${spaceId}.json`);
-    const tmpPath = `${filePath}.${Date.now()}.tmp`;
-    await fs.writeFile(tmpPath, JSON.stringify(db), 'utf8');
-    await fs.rename(tmpPath, filePath);
+    const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
+    let createdTemp = false;
+    try {
+      await fs.mkdir(dataDir, { recursive: true });
+      const handle = await fs.open(tmpPath, 'wx');
+      createdTemp = true;
+      try {
+        await handle.writeFile(JSON.stringify(db), 'utf8');
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      await fs.rename(tmpPath, filePath);
+      spaces.set(spaceId, db);
+    } catch (err) {
+      if (createdTemp) await fs.rm(tmpPath, { force: true }).catch(() => undefined);
+      throw new SyncStorageError(`写入同步空间失败: ${spaceId}`);
+    }
   }
 
   function isAuthorized(req: http.IncomingMessage): boolean {
@@ -189,27 +251,24 @@ export function createSyncServer(options: SyncServerOptions = {}): {
         const body = (await readJsonBody(req)) as SyncRequestBody;
         const spaceId = sanitizeSpaceId(body.spaceId);
         const clientSince = typeof body.since === 'number' && body.since > 0 ? body.since : 0;
-        const serverDb = await loadSpace(spaceId);
-        const now = Date.now();
-
-        let nextDb = serverDb;
-        if (body.delta && Array.isArray(body.delta.nodes)) {
-          const merged = applySyncDelta(serverDb, body.delta);
-          nextDb = merged.db;
-          if (merged.changedLocal) {
-            await saveSpace(spaceId, nextDb);
+        const response = await withSpaceLock(spaceId, async () => {
+          const serverDb = await loadSpace(spaceId);
+          const now = Date.now();
+          let nextDb = serverDb;
+          if (body.delta && Array.isArray(body.delta.nodes)) {
+            const merged = applySyncDelta(serverDb, body.delta);
+            nextDb = merged.db;
+            if (merged.changedLocal) await saveSpace(spaceId, nextDb);
           }
-        }
-
-        const outDelta = computeDeltaSince(nextDb, clientSince, now);
+          return { spaceId, serverTime: now, delta: computeDeltaSince(nextDb, clientSince, now) };
+        });
         sendJson(res, 200, {
           ok: true,
-          spaceId,
-          serverTime: now,
-          delta: outDelta,
+          ...response,
         });
       } catch (err) {
-        sendJson(res, 400, {
+        const status = err instanceof SyncStorageError ? 500 : 400;
+        sendJson(res, status, {
           ok: false,
           error: err instanceof Error ? err.message : '同步请求解析失败',
         });

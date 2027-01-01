@@ -207,3 +207,105 @@ test('sync-server merges concurrent changes between two devices over HTTP with t
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('04: cold concurrent writes serialize and survive restart', async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'inward-04-concurrent-'));
+  let srv = createSyncServer({ port: 0, host: '127.0.0.1', dataDir, token: '' });
+  let { port } = await srv.start();
+  t.after(async () => {
+    await srv.stop();
+    await fs.rm(dataDir, { recursive: true, force: true });
+  });
+  const post = async (delta?: SyncDelta) => fetch(`http://127.0.0.1:${port}/api/sync`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ spaceId: 'shared', since: 0, delta }),
+  });
+  const first = ensureRootNode(createEmptyDB(), 'First');
+  const second = ensureRootNode(createEmptyDB(), 'Second');
+  const [r1, r2] = await Promise.all([
+    post(computeDeltaSince(first.db, 0)),
+    post(computeDeltaSince(second.db, 0)),
+  ]);
+  assert.equal(r1.status, 200);
+  assert.equal(r2.status, 200);
+  const verify = await post();
+  const all = (await verify.json() as { delta: SyncDelta }).delta;
+  assert.ok(all.nodes.some(node => node.id === first.node.id));
+  assert.ok(all.nodes.some(node => node.id === second.node.id));
+  await srv.stop();
+  srv = createSyncServer({ port: 0, host: '127.0.0.1', dataDir, token: '' });
+  port = (await srv.start()).port;
+  const afterRestart = await post();
+  const persisted = (await afterRestart.json() as { delta: SyncDelta }).delta;
+  assert.ok(persisted.nodes.some(node => node.id === first.node.id));
+  assert.ok(persisted.nodes.some(node => node.id === second.node.id));
+});
+
+test('04: corrupt, unsupported, and malformed space files are rejected without overwrite', async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'inward-04-corrupt-'));
+  const invalidFiles = [
+    ['broken', '{broken json'],
+    ['version', JSON.stringify({ ...createEmptyDB(), version: 3 })],
+    ['structure', JSON.stringify({ ...createEmptyDB(), nodes: [] })],
+    ['record', JSON.stringify({
+      ...createEmptyDB(),
+      nodes: { wrong: { id: 'different', content: 'bad', children: [] } },
+    })],
+  ] as const;
+  for (const [spaceId, contents] of invalidFiles) {
+    await fs.writeFile(path.join(dataDir, `${spaceId}.json`), contents);
+  }
+  const srv = createSyncServer({ port: 0, host: '127.0.0.1', dataDir, token: '' });
+  const { port } = await srv.start();
+  t.after(async () => {
+    await srv.stop();
+    await fs.rm(dataDir, { recursive: true, force: true });
+  });
+  const validDelta = computeDeltaSince(ensureRootNode(createEmptyDB(), 'Attempted').db, 0);
+  for (const [spaceId, contents] of invalidFiles) {
+    const response = await fetch(`http://127.0.0.1:${port}/api/sync`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ spaceId, since: 0, delta: validDelta }),
+    });
+    assert.equal(response.status, 500);
+    assert.equal(await fs.readFile(path.join(dataDir, `${spaceId}.json`), 'utf8'), contents);
+  }
+  // A repaired file can be retried after a failed request; the queue was released.
+  const repairedPath = path.join(dataDir, 'structure.json');
+  await fs.writeFile(repairedPath, JSON.stringify(createEmptyDB()));
+  const retry = await fetch(`http://127.0.0.1:${port}/api/sync`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ spaceId: 'structure', since: 0, delta: validDelta }),
+  });
+  assert.equal(retry.status, 200);
+});
+
+test('04: failed replacement keeps the last cached database readable', async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'inward-04-write-fail-'));
+  const seeded = ensureRootNode(createEmptyDB(), 'Before');
+  const filePath = path.join(dataDir, 'writefail.json');
+  await fs.writeFile(filePath, JSON.stringify(seeded.db));
+  const srv = createSyncServer({ port: 0, host: '127.0.0.1', dataDir, token: '' });
+  const { port } = await srv.start();
+  t.after(async () => {
+    await srv.stop();
+    await fs.rm(dataDir, { recursive: true, force: true });
+  });
+  const post = (delta?: SyncDelta) => fetch(`http://127.0.0.1:${port}/api/sync`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ spaceId: 'writefail', since: 0, delta }),
+  });
+  assert.equal((await post()).status, 200); // Load and cache the valid old snapshot.
+  await fs.rename(filePath, `${filePath}.saved`);
+  await fs.mkdir(filePath); // Force the atomic replacement to fail.
+  const changed = updateNodeContent(seeded.db, seeded.node.children[0], 'New value', {
+    now: seeded.db.nodes[seeded.node.children[0]].updatedAt + 10_000,
+  });
+  assert.equal((await post(computeDeltaSince(changed, 0))).status, 500);
+  const readBack = await post();
+  assert.equal(readBack.status, 200);
+  const delta = (await readBack.json() as { delta: SyncDelta }).delta;
+  assert.equal(delta.nodes.find(node => node.id === seeded.node.children[0])?.content, '');
+  assert.equal((await fs.stat(filePath)).isDirectory(), true);
+  assert.equal((await fs.readdir(dataDir)).some(name => name.endsWith('.tmp')), false);
+});
