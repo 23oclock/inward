@@ -9,6 +9,8 @@ pub(crate) struct Batch {
     delete_nodes: Vec<String>,
     definitions: Vec<(String, String)>,
     delete_definitions: Vec<String>,
+    #[serde(default)]
+    sync_state: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -68,6 +70,12 @@ async fn commit(pool: &SqlitePool, batch: Batch) -> Result<(), sqlx::Error> {
     sqlx::query("INSERT OR IGNORE INTO inward_meta (key) VALUES ('initialized')")
         .execute(&mut *tx)
         .await?;
+    if let Some(payload) = batch.sync_state {
+        sqlx::query("INSERT OR REPLACE INTO sync_state (key,payload) VALUES ('local',?)")
+            .bind(payload)
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await
 }
 
@@ -114,6 +122,14 @@ mod tests {
                 (parent.into(), parent.into()),
             ],
             delete_definitions: vec![obsolete.into()],
+            sync_state: Some(
+                json!({
+                    "localVersion": if parent == "left" { 1 } else { 2 },
+                    "outbox": { "node:child0": { "version": 1 } },
+                    "cursors": {}
+                })
+                .to_string(),
+            ),
         }
     }
 
@@ -152,6 +168,12 @@ mod tests {
             .unwrap(),
             defs
         );
+        let actual_sync_state: Option<(String,)> =
+            sqlx::query_as("SELECT payload FROM sync_state WHERE key = 'local'")
+                .fetch_optional(pool)
+                .await
+                .unwrap();
+        assert_eq!(actual_sync_state.map(|row| row.0), expected.sync_state);
     }
 
     #[test]
@@ -166,6 +188,7 @@ mod tests {
                 "CREATE TABLE nodes(id TEXT PRIMARY KEY,root_id TEXT,parent_id TEXT,updated_at INTEGER,deleted_at INTEGER,payload TEXT)",
                 "CREATE TABLE property_defs(id TEXT PRIMARY KEY,payload TEXT)",
                 "CREATE TABLE inward_meta(key TEXT PRIMARY KEY)",
+                "CREATE TABLE sync_state(key TEXT PRIMARY KEY,payload TEXT NOT NULL)",
             ] {
                 sqlx::query(ddl).execute(&pool).await.unwrap();
             }

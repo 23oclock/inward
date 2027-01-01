@@ -10,6 +10,7 @@ import {
   updateNodeContent,
   type InwardDB,
   type InwardNode,
+  type LocalSyncState,
 } from '@inward/core';
 import {
   HybridLogicalClock,
@@ -39,7 +40,7 @@ function makeNode(overrides: Partial<InwardNode> & { id: string }): InwardNode {
 }
 
 class ControlledStorage extends MemoryStorageAdapter {
-  attempts: Array<{ resolve(): void; reject(error: Error): void; db: InwardDB }> = [];
+  attempts: Array<{ resolve(): void; reject(error: Error): void; db: InwardDB; syncState?: LocalSyncState }> = [];
   private started = Promise.withResolvers<void>();
   active = 0;
   peak = 0;
@@ -49,13 +50,13 @@ class ControlledStorage extends MemoryStorageAdapter {
     return this.attempts[index];
   }
 
-  override save(db: InwardDB) {
+  override save(db: InwardDB, syncState?: LocalSyncState) {
     const { promise, resolve, reject } = Promise.withResolvers<void>();
     this.peak = Math.max(this.peak, ++this.active);
-    const done = promise.then(() => super.save(db)).finally(() => {
+    const done = promise.then(() => super.save(db, syncState)).finally(() => {
       this.active--;
     });
-    this.attempts.push({ resolve, reject, db });
+    this.attempts.push({ resolve, reject, db, syncState });
     this.started.resolve();
     this.started = Promise.withResolvers<void>();
     return done;
@@ -764,4 +765,174 @@ test('syncDebounceMs < 0 disables automatic TxEngine sync timer', async () => {
   } finally {
     await kernel.dispose();
   }
+});
+
+test('06: outbox survives offline restart and lost response, and ack only clears matching versions', async () => {
+  const storage = new MemoryStorageAdapter();
+  const kernel = createInwardKernel();
+  await kernel.init({
+    storage,
+    deviceId: 'dev-outbox-restart',
+    initialDbFactory: () => createEmptyDB(),
+    syncDebounceMs: -1,
+  });
+
+  const { node: page } = kernel.nodes.ensureRoot('Inbox');
+  const childId = page.children[0];
+  kernel.nodes.updateContent(childId, 'v1 content');
+  const prop = kernel.schema.createPropertyDef({ name: 'Priority', type: 'text' });
+
+  await kernel.flushPersist();
+  const savedBeforeRestart = storage.getSyncState();
+  assert.ok(savedBeforeRestart);
+  assert.ok(savedBeforeRestart.localVersion > 0);
+  assert.equal((savedBeforeRestart.outbox[`node:${childId}`]?.value as InwardNode).content, 'v1 content');
+  assert.equal(savedBeforeRestart.outbox[`propertyDef:${prop.id}`]?.id, prop.id);
+  await kernel.dispose();
+
+  // Restart #1: outbox and localVersion are restored intact
+  const restarted = createInwardKernel();
+  await restarted.init({ storage, deviceId: 'dev-outbox-restart', syncDebounceMs: -1 });
+  const batch1 = restarted.sync.takeOutboxBatch();
+  assert.equal(batch1.delta.nodes.some((n) => n.id === childId && n.content === 'v1 content'), true);
+  assert.equal(batch1.delta.propertyDefs.some((d) => d.id === prop.id), true);
+
+  // Simulate lost response (no ackOutbox called) and restart #2
+  await restarted.dispose();
+  const restarted2 = createInwardKernel();
+  await restarted2.init({ storage, deviceId: 'dev-outbox-restart', syncDebounceMs: -1 });
+  const retryBatch = restarted2.sync.takeOutboxBatch();
+  assert.equal(retryBatch.localVersion, batch1.localVersion);
+  assert.deepEqual(retryBatch.versions, batch1.versions);
+
+  // Edit same node during in-flight upload (v2) before acknowledging batch1
+  restarted2.nodes.updateContent(childId, 'v2 in-flight');
+  const ack1 = restarted2.sync.ackOutbox(retryBatch.versions);
+  assert.equal(ack1.retained.includes(`node:${childId}`), true);
+  assert.equal(ack1.acknowledged.includes(`node:${childId}`), false);
+  assert.equal(ack1.acknowledged.includes(`propertyDef:${prop.id}`), true);
+
+  const batch2 = restarted2.sync.takeOutboxBatch();
+  assert.equal(batch2.entries.length, 1);
+  assert.equal((batch2.entries[0].value as InwardNode).content, 'v2 in-flight');
+
+  const ack2 = restarted2.sync.ackOutbox(batch2.versions);
+  assert.deepEqual(ack2.acknowledged, [`node:${childId}`]);
+  assert.deepEqual(ack2.retained, []);
+  await restarted2.flushPersist();
+  await restarted2.dispose();
+
+  const restarted3 = createInwardKernel();
+  await restarted3.init({ storage, deviceId: 'dev-outbox-restart', syncDebounceMs: -1 });
+  assert.equal(restarted3.sync.getPendingOutboxCount(), 0);
+  await restarted3.dispose();
+});
+
+test('06: outbox handles soft delete, in-flight delete, hard purge, undo/redo, and plugin/sync filtering', async () => {
+  const storage = new MemoryStorageAdapter();
+  const kernel = createInwardKernel();
+  await kernel.init({
+    storage,
+    deviceId: 'dev-outbox-cases',
+    initialDbFactory: () => createEmptyDB(),
+    syncDebounceMs: -1,
+  });
+
+  const { node: page } = kernel.nodes.ensureRoot('Notes');
+  const { nodeId: blockId } = kernel.nodes.createChild(page.id, null, 'initial');
+  assert.ok(blockId);
+  kernel.sync.ackOutbox(kernel.sync.takeOutboxBatch().versions);
+
+  // Edit v1 -> take batch -> soft delete v2 during upload -> ack(v1) retains tombstone
+  kernel.nodes.updateContent(blockId, 'before delete');
+  const batchBeforeDelete = kernel.sync.takeOutboxBatch();
+  kernel.trash.deleteNode(blockId);
+  const ackStale = kernel.sync.ackOutbox(batchBeforeDelete.versions);
+  assert.equal(ackStale.retained.includes(`node:${blockId}`), true);
+
+  await kernel.flushPersist();
+  await kernel.dispose();
+
+  // Restart preserves soft-delete tombstone in outbox until acked
+  const restarted = createInwardKernel();
+  await restarted.init({ storage, deviceId: 'dev-outbox-cases', syncDebounceMs: -1 });
+  const deleteBatch = restarted.sync.takeOutboxBatch();
+  const deletedEntry = deleteBatch.delta.nodes.find((n) => n.id === blockId);
+  assert.ok(deletedEntry?.deletedAt);
+  restarted.sync.ackOutbox(deleteBatch.versions);
+  assert.equal(restarted.sync.getPendingOutboxCount(), 0);
+
+  // Hard purge writes/keeps tombstone in outbox
+  restarted.trash.purgeNode(blockId);
+  const purgeBatch = restarted.sync.takeOutboxBatch();
+  const purgedEntry = purgeBatch.delta.nodes.find((n) => n.id === blockId);
+  assert.ok(purgedEntry?.deletedAt);
+  restarted.sync.ackOutbox(purgeBatch.versions);
+
+  // Undo & redo enqueue restored/reapplied state and advance localVersion
+  const { nodeId: undoBlock } = restarted.nodes.createChild(page.id, null, 'first');
+  assert.ok(undoBlock);
+  restarted.nodes.updateContent(undoBlock, 'second');
+  const vBeforeUndo = restarted.sync.getSyncState().localVersion;
+  assert.equal(restarted.undo().applied, true);
+  const vAfterUndo = restarted.sync.getSyncState().localVersion;
+  assert.ok(vAfterUndo > vBeforeUndo);
+  assert.equal(
+    (restarted.sync.getSyncState().outbox[`node:${undoBlock}`]?.value as InwardNode).content,
+    'first',
+  );
+  assert.equal(restarted.redo().applied, true);
+  assert.ok(restarted.sync.getSyncState().localVersion > vAfterUndo);
+  assert.equal(
+    (restarted.sync.getSyncState().outbox[`node:${undoBlock}`]?.value as InwardNode).content,
+    'second',
+  );
+  restarted.sync.ackOutbox(restarted.sync.takeOutboxBatch().versions);
+
+  // Syncable plugin write enters outbox; triggerSync: false, remote sync, and toggleCollapse do not
+  restarted.tx(
+    'plugin:syncable',
+    (db, ctx) => updateNodeContent(db, undoBlock, 'by plugin', ctx),
+    { source: 'plugin', pluginId: 'test.plugin' },
+  );
+  assert.equal(restarted.sync.getPendingOutboxCount(), 1);
+  restarted.sync.ackOutbox(restarted.sync.takeOutboxBatch().versions);
+
+  const versionBeforeSkipped = restarted.sync.getSyncState().localVersion;
+  restarted.tx(
+    'plugin:localOnly',
+    (db, ctx) => updateNodeContent(db, undoBlock, 'local only', ctx),
+    { source: 'plugin', pluginId: 'test.plugin', triggerSync: false },
+  );
+  assert.equal(restarted.sync.getPendingOutboxCount(), 0);
+  assert.equal(restarted.sync.getSyncState().localVersion, versionBeforeSkipped);
+
+  restarted.tree.toggleCollapse(page.id);
+  assert.equal(restarted.sync.getPendingOutboxCount(), 0);
+  assert.equal(restarted.sync.getSyncState().localVersion, versionBeforeSkipped);
+
+  const remoteNode: InwardNode = {
+    ...restarted.getNode(undoBlock)!,
+    content: 'from remote',
+    updatedAt: restarted.hlc.now() + 10_000,
+  };
+  restarted.sync.applyRemoteDelta({
+    since: 0,
+    serverTime: remoteNode.updatedAt,
+    nodes: [remoteNode],
+    propertyDefs: [],
+  });
+  assert.equal(restarted.sync.getPendingOutboxCount(), 0);
+  assert.equal(restarted.sync.getSyncState().localVersion, versionBeforeSkipped);
+
+  // Undoing a newly created node writes an autoPruned tombstone into outbox
+  const { nodeId: ephemeralId } = restarted.nodes.createChild(page.id, null, 'ephemeral');
+  assert.ok(ephemeralId);
+  restarted.sync.ackOutbox(restarted.sync.takeOutboxBatch().versions);
+  assert.equal(restarted.undo().applied, true);
+  const undoCreateEntry = restarted.sync.getSyncState().outbox[`node:${ephemeralId}`]?.value as InwardNode;
+  assert.ok(undoCreateEntry?.deletedAt);
+  assert.equal(undoCreateEntry?.autoPruned, true);
+
+  await restarted.dispose();
 });

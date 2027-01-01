@@ -1,16 +1,45 @@
-import type { InwardDB } from './types.ts';
+import type { InwardDB, InwardNode, PropertyDef } from './types.ts';
+
+export interface OutboxEntry {
+  version: number;
+  kind: 'node' | 'propertyDef';
+  id: string;
+  value: InwardNode | PropertyDef;
+}
+
+export interface SyncCursorState {
+  generation: string;
+  revision: number;
+}
+
+export interface LocalSyncState {
+  localVersion: number;
+  outbox: Record<string, OutboxEntry>;
+  cursors: Record<string, SyncCursorState>;
+}
 
 export interface StorageAdapter {
   load(): Promise<InwardDB | null>;
-  save(db: InwardDB): Promise<void>;
+  getSyncState?(): LocalSyncState | undefined;
+  save(db: InwardDB, syncState?: LocalSyncState): Promise<void>;
 }
 
 export class MemoryStorageAdapter implements StorageAdapter {
   private data: InwardDB | null = null;
+  private syncState: LocalSyncState | undefined;
+
   async load(): Promise<InwardDB | null> {
     return this.data;
   }
-  async save(db: InwardDB): Promise<void> {
+
+  getSyncState(): LocalSyncState | undefined {
+    return this.syncState;
+  }
+
+  async save(db: InwardDB, syncState?: LocalSyncState): Promise<void> {
     this.data = db;
+    if (syncState !== undefined) {
+      this.syncState = syncState;
+    }
   }
 }

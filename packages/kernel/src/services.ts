@@ -555,6 +555,10 @@ export function createSyncService(
 
   return {
     getLastSyncAt: () => lastSyncAt,
+    getSyncState: () => txEngine.getSyncState(),
+    getPendingOutboxCount: () => Object.keys(txEngine.getSyncState().outbox).length,
+    takeOutboxBatch: () => txEngine.takeOutboxBatch(),
+    ackOutbox: (versions) => txEngine.ackOutbox(versions),
 
     setTransport(nextTransport) {
       transport = nextTransport;

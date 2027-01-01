@@ -2,6 +2,7 @@ import {
   type DatabaseView,
   type InwardDB,
   type InwardNode,
+  type LocalSyncState,
   type PropertyDef,
   type StorageAdapter,
   collectReferencedAssetIds,
@@ -54,6 +55,7 @@ interface SnapshotBatch {
   deleteNodes: string[];
   definitions: [string, string][];
   deleteDefinitions: string[];
+  syncState?: string;
 }
 
 async function commitSnapshot(batch: SnapshotBatch) {
@@ -88,16 +90,34 @@ async function openDatabase(): Promise<SqlDatabaseHandle> {
     )`,
   );
   await db.execute('CREATE TABLE IF NOT EXISTS inward_meta (key TEXT PRIMARY KEY)');
+  await db.execute('CREATE TABLE IF NOT EXISTS sync_state (key TEXT PRIMARY KEY, payload TEXT NOT NULL)');
   return db;
 }
 
 export class NativeMigrationError extends Error {}
 
+function parseLocalSyncState(raw: string): LocalSyncState {
+  const parsed = JSON.parse(raw) as Partial<LocalSyncState> | null;
+  if (
+    !parsed ||
+    typeof parsed !== 'object' ||
+    typeof parsed.localVersion !== 'number' ||
+    !parsed.outbox ||
+    typeof parsed.outbox !== 'object' ||
+    !parsed.cursors ||
+    typeof parsed.cursors !== 'object'
+  ) {
+    throw new Error('Invalid SQLite sync_state payload');
+  }
+  return parsed as LocalSyncState;
+}
+
 export class TauriSqliteStorageAdapter implements StorageAdapter {
   private connPromise: Promise<SqlDatabaseHandle> | null = null;
   private lastSaved: InwardDB | null = null;
+  private syncState: LocalSyncState | undefined;
   private readonly commit: typeof commitSnapshot;
-  private readonly readLegacy: () => Promise<InwardDB | null>;
+  private readonly readLegacy: () => Promise<{ db: InwardDB; syncState?: LocalSyncState } | null>;
   private readonly open: typeof openDatabase;
 
   constructor(options: {
@@ -106,7 +126,19 @@ export class TauriSqliteStorageAdapter implements StorageAdapter {
     open?: typeof openDatabase;
   } = {}) {
     this.commit = options.commit ?? commitSnapshot;
-    this.readLegacy = options.readLegacy ?? (() => new IndexedDBStorageAdapter().readSnapshot());
+    if (options.readLegacy) {
+      const customRead = options.readLegacy;
+      this.readLegacy = async () => {
+        const db = await customRead();
+        return db ? { db } : null;
+      };
+    } else {
+      this.readLegacy = async () => {
+        const legacy = new IndexedDBStorageAdapter();
+        const db = await legacy.readSnapshot();
+        return db ? { db, syncState: legacy.getSyncState() } : null;
+      };
+    }
     this.open = options.open ?? openDatabase;
   }
 
@@ -115,6 +147,10 @@ export class TauriSqliteStorageAdapter implements StorageAdapter {
       this.connPromise = null;
       throw error;
     });
+  }
+
+  getSyncState(): LocalSyncState | undefined {
+    return this.syncState;
   }
 
   async load(): Promise<InwardDB | null> {
@@ -126,22 +162,33 @@ export class TauriSqliteStorageAdapter implements StorageAdapter {
       const initialized = await db.select<unknown[]>("SELECT key FROM inward_meta WHERE key='initialized'");
       if (!initialized.length) {
         try {
-          const existing = await this.readLegacy();
-          if (existing) await this.save(existing);
-          return existing;
+          const legacy = await this.readLegacy();
+          if (legacy) {
+            await this.save(legacy.db, legacy.syncState);
+            return legacy.db;
+          }
+          return null;
         } catch (cause) {
           throw new NativeMigrationError('首次迁移失败，原数据已保留，重启后可重试', { cause });
         }
       }
     }
     this.lastSaved = normalizeInwardDB({ version: 2, nodes, propertyDefs, views });
+    const stateRows = await db.select<{ payload: string }[]>("SELECT payload FROM sync_state WHERE key='local'");
+    this.syncState = stateRows.length ? parseLocalSyncState(stateRows[0].payload) : undefined;
     return this.lastSaved;
   }
 
-  async save(data: InwardDB): Promise<void> {
+  async save(data: InwardDB, syncState?: LocalSyncState): Promise<void> {
     await this.getDb();
     const prev = this.lastSaved;
-    const batch: SnapshotBatch = { nodes: [], deleteNodes: [], definitions: [], deleteDefinitions: [] };
+    const batch: SnapshotBatch = {
+      nodes: [],
+      deleteNodes: [],
+      definitions: [],
+      deleteDefinitions: [],
+      ...(syncState !== undefined ? { syncState: JSON.stringify(syncState) } : {}),
+    };
     for (const [id, node] of Object.entries(data.nodes)) {
       if (prev?.nodes[id] === node) continue;
       const { rootId, parentId, updatedAt, deletedAt } = node;
@@ -158,6 +205,9 @@ export class TauriSqliteStorageAdapter implements StorageAdapter {
     }
     await this.commit(batch);
     this.lastSaved = data;
+    if (syncState !== undefined) {
+      this.syncState = syncState;
+    }
   }
 }
 

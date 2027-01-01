@@ -5,10 +5,12 @@ import type {
   InwardDB,
   InwardNode,
   LinkedReferenceGroup,
+  LocalSyncState,
   MergeResult,
   NodeOperationResult,
   NodeViewConfig,
   OpResult,
+  OutboxEntry,
   PropertyDef,
   PropertyType,
   PropertyValue,
@@ -325,8 +327,24 @@ export interface TrashService {
   emptyTrash(options?: TxOptions): OpResult;
 }
 
+export interface OutboxBatch {
+  localVersion: number;
+  versions: Record<string, number>;
+  entries: OutboxEntry[];
+  delta: SyncDelta;
+}
+
+export interface OutboxAckResult {
+  acknowledged: string[];
+  retained: string[];
+}
+
 export interface SyncService {
   getLastSyncAt(): number;
+  getSyncState(): LocalSyncState;
+  getPendingOutboxCount(): number;
+  takeOutboxBatch(): OutboxBatch;
+  ackOutbox(versions: Record<string, number>): OutboxAckResult;
   setTransport(transport: SyncTransport | undefined): void;
   applyRemoteDB(remote: InwardDB): MergeResult;
   applyRemoteDelta(delta: SyncDelta): MergeResult;

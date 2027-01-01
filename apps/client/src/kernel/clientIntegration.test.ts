@@ -7,6 +7,7 @@ import {
   updateNodeContent,
   ensureSystemViewNodes,
   type InwardNode,
+  type LocalSyncState,
 } from '@inward/core';
 import { createInwardKernel, type KernelPlugin } from '@inward/kernel';
 import { IndexedDBStorageAdapter } from '../adapters/indexedDbStorage.ts';
@@ -103,6 +104,124 @@ test('02: IndexedDB put success is provisional until transaction completion', as
   abort = false;
   await storage.save(createEmptyDB());
   assert.equal(closed, 2);
+});
+
+test('06: TauriSqliteStorageAdapter commits syncState atomically and advances cache only after commit', async () => {
+  const { db, node } = ensureRootNode(createEmptyDB(), 'SQLite Outbox');
+  const childId = node.children[0];
+  const nextDb = updateNodeContent(db, childId, 'updated');
+  const state1: LocalSyncState = {
+    localVersion: 1,
+    outbox: {
+      [`node:${childId}`]: {
+        version: 1,
+        kind: 'node',
+        id: childId,
+        value: nextDb.nodes[childId],
+      },
+    },
+    cursors: {},
+  };
+
+  let persistedSyncState: string | undefined;
+  let fail = true;
+  const open = async () => ({
+    execute: async () => {},
+    select: async <T>(query: string) => {
+      if (query.includes('sync_state')) {
+        return (persistedSyncState ? [{ payload: persistedSyncState }] : []) as T;
+      }
+      if (query.includes('inward_meta')) {
+        return [{ key: 'initialized' }] as T;
+      }
+      return [] as T;
+    },
+  });
+
+  const storage = new TauriSqliteStorageAdapter({
+    open,
+    commit: async (batch: { syncState?: string }) => {
+      if (fail) throw new Error('sqlite busy');
+      persistedSyncState = batch.syncState;
+    },
+  });
+
+  await assert.rejects(storage.save(nextDb, state1), /sqlite busy/);
+  assert.equal(storage.getSyncState(), undefined);
+
+  fail = false;
+  await storage.save(nextDb, state1);
+  assert.deepEqual(storage.getSyncState(), state1);
+
+  const reloaded = new TauriSqliteStorageAdapter({ open });
+  await reloaded.load();
+  assert.deepEqual(reloaded.getSyncState(), state1);
+});
+
+test('06: IndexedDBStorageAdapter persists and rolls back db and syncState in one transaction', async () => {
+  const storage = new IndexedDBStorageAdapter();
+  const db = ensureRootNode(createEmptyDB(), 'IDB Outbox').db;
+  const state1: LocalSyncState = {
+    localVersion: 1,
+    outbox: {},
+    cursors: {},
+  };
+  const state2: LocalSyncState = {
+    localVersion: 2,
+    outbox: {},
+    cursors: {},
+  };
+
+  const storeData = new Map<string, unknown>();
+  let shouldAbort = false;
+  const error = new Error('idb abort');
+  const openDB = async () => ({
+    transaction: () => {
+      const staged = new Map<string, unknown>();
+      const tx = {
+        error,
+        oncomplete: () => {},
+        onabort: () => {},
+        objectStore: () => ({
+          get(key: string) {
+            const req = { result: storeData.get(key) };
+            return req;
+          },
+          put(val: unknown, key: string) {
+            staged.set(key, val);
+            const req = { onsuccess: () => {} };
+            queueMicrotask(() => req.onsuccess());
+            return req;
+          },
+        }),
+      };
+      queueMicrotask(() => {
+        if (shouldAbort) {
+          tx.onabort();
+        } else {
+          for (const [k, v] of staged.entries()) storeData.set(k, v);
+          tx.oncomplete();
+        }
+      });
+      return tx;
+    },
+    close: () => {},
+  });
+  Object.assign(storage, { openDB });
+
+  await storage.save(db, state1);
+  assert.deepEqual(storage.getSyncState(), state1);
+
+  shouldAbort = true;
+  await assert.rejects(storage.save(db, state2), error);
+  assert.deepEqual(storage.getSyncState(), state1);
+
+  shouldAbort = false;
+  const reloaded = new IndexedDBStorageAdapter();
+  Object.assign(reloaded, { openDB });
+  const loadedDb = await reloaded.readSnapshot();
+  assert.ok(loadedDb);
+  assert.deepEqual(reloaded.getSyncState(), state1);
 });
 
 async function createTestKernel(nowMs = 1_700_000_000_000) {

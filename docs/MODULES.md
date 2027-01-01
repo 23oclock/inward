@@ -6,7 +6,7 @@
 
 | 功能 | 入口 |
 |---|---|
-| 模型与存储接口 | types.ts、storage.ts 的 StorageAdapter |
+| 模型与存储接口 | types.ts、storage.ts 的 StorageAdapter / LocalSyncState / OutboxEntry |
 | 正文与大纲 | domains/node/root.ts 的 updateNodeContent、domains/tree/outline.ts |
 | 引用、搜索、回收站 | domains/graph/ 下的 refs.ts、search.ts、trash.ts |
 | 属性、标签、视图 | domains/schema/properties.ts、domains/schema/tags.ts、domains/query/viewEngine.ts |
@@ -18,8 +18,8 @@
 
 | 功能 | 入口 |
 |---|---|
-| 初始化与服务 | kernel.ts 的 createInwardKernel、services.ts |
-| 事务、撤销、保存 | txEngine.ts 的 schedulePersist、flushPersist → writeSnapshot → StorageAdapter.save，客户端 useInwardStore.ts 的 flushLocalChanges 处理重试，监听 persist:error、persist:saved |
+| 初始化与服务 | kernel.ts 的 createInwardKernel、services.ts（含 SyncService 的 takeOutboxBatch / ackOutbox） |
+| 事务、撤销、保存 | txEngine.ts 的 schedulePersist、flushPersist → writeSnapshot → StorageAdapter.save（含 LocalSyncState 待发队列），客户端 useInwardStore.ts 的 flushLocalChanges 处理重试，监听 persist:error、persist:saved |
 | 变更与索引 | types.ts 的 TxRecord → indexes.ts 的 DerivedIndexes.applyPatches |
 | 命令与插件 | commands.ts、plugins.ts、extensions.ts、eventBus.ts |
 | 时钟与迁移 | hlc.ts、migrations.ts |
@@ -31,7 +31,7 @@
 | 启动与订阅 | App.tsx、kernel/clientKernel.ts、store/useInwardStore.ts |
 | 编辑、选择、导航 | store/slices/ 下的 documentActionsSlice.ts、selectionSlice.ts、navigationSlice.ts |
 | 同步 | store/slices/syncSlice.ts 的 syncNow → utils/syncClient.ts 的 executeSync；另查 kernel/clientKernel.ts 的 createClientSyncTransport |
-| 存储 | utils/nativeStorage.ts 的 TauriSqliteStorageAdapter → ../src-tauri/src/storage.rs 的 commit_snapshot；adapters/indexedDbStorage.ts 的 readSnapshot 用于首次迁移 |
+| 存储 | utils/nativeStorage.ts 的 TauriSqliteStorageAdapter → ../src-tauri/src/storage.rs 的 commit_snapshot（含 sync_state）；adapters/indexedDbStorage.ts 的 readSnapshot 用于首次迁移与 sync_state_v1 |
 | 页面与块 | components/ 下的 PageEditorView.tsx、BlockNode.tsx、LiveBlockEditor.tsx、RichInlineContent.tsx |
 | 数学输入 | utils/latexSuite.ts、plugins/builtin/latexSuitePlugin.ts |
 | 视图与属性 | components/ 下的 DataTableView.tsx、ViewToolbar.tsx、PropertyCell.tsx、TaskMetaPopover.tsx |

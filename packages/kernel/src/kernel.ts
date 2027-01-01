@@ -147,6 +147,7 @@ class InwardKernelImpl implements InwardKernel {
       indexes: this.indexes,
       events: this.events,
       storage: options.storage,
+      syncState: options.storage.getSyncState?.(),
       persistDebounceMs: options.persistDebounceMs,
       syncDebounceMs: options.syncDebounceMs,
       clock,

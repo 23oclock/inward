@@ -1,8 +1,9 @@
-import { type InwardDB, type StorageAdapter, normalizeInwardDB } from '@inward/core';
+import { type InwardDB, type LocalSyncState, type StorageAdapter, normalizeInwardDB } from '@inward/core';
 
 const IDB_NAME = 'inward_notes_db';
 const IDB_STORE = 'snapshots';
 const IDB_KEY = 'primary_v2';
+const IDB_SYNC_KEY = 'sync_state_v1';
 const LS_FALLBACK_KEY = 'inward_notes_snapshot_v2';
 
 /**
@@ -10,6 +11,8 @@ const LS_FALLBACK_KEY = 'inward_notes_snapshot_v2';
  * with localStorage fallback if IndexedDB is restricted.
  */
 export class IndexedDBStorageAdapter implements StorageAdapter {
+  private syncState: LocalSyncState | undefined;
+
   private openDB(): Promise<IDBDatabase> {
     return new Promise((resolve, reject) => {
       if (typeof indexedDB === 'undefined') {
@@ -28,18 +31,35 @@ export class IndexedDBStorageAdapter implements StorageAdapter {
     });
   }
 
+  getSyncState(): LocalSyncState | undefined {
+    return this.syncState;
+  }
+
   // A missing snapshot permits first launch. A failed read must stop native migration.
   async readSnapshot(): Promise<InwardDB | null> {
     const db = await this.openDB();
     try {
-      const val = await new Promise<InwardDB | undefined>((resolve, reject) => {
+      const { val, state } = await new Promise<{
+        val: InwardDB | undefined;
+        state: LocalSyncState | undefined;
+      }>((resolve, reject) => {
         const tx = db.transaction(IDB_STORE, 'readonly');
-        const req = tx.objectStore(IDB_STORE).get(IDB_KEY);
-        tx.oncomplete = () => resolve(req.result);
+        const store = tx.objectStore(IDB_STORE);
+        const req = store.get(IDB_KEY);
+        const stateReq = store.get(IDB_SYNC_KEY);
+        tx.oncomplete = () =>
+          resolve({
+            val: req.result as InwardDB | undefined,
+            state: stateReq.result as LocalSyncState | undefined,
+          });
         tx.onabort = () => reject(tx.error ?? new Error('IndexedDB read aborted'));
       });
-      if (val === undefined) return null;
+      if (val === undefined) {
+        this.syncState = undefined;
+        return null;
+      }
       if (val?.version !== 2 || !val.nodes) throw new Error('Invalid IndexedDB snapshot');
+      this.syncState = state;
       return normalizeInwardDB(val);
     } finally {
       db.close();
@@ -52,29 +72,55 @@ export class IndexedDBStorageAdapter implements StorageAdapter {
     } catch {
       try {
         const raw = localStorage.getItem(LS_FALLBACK_KEY);
-        const val = raw ? (JSON.parse(raw) as InwardDB) : null;
-        return val && val.version === 2 && val.nodes ? normalizeInwardDB(val) : null;
+        const stored = raw
+          ? (JSON.parse(raw) as { db?: InwardDB; syncState?: LocalSyncState } | InwardDB)
+          : null;
+        const val =
+          stored && typeof stored === 'object' && 'db' in stored
+            ? (stored.db ?? null)
+            : (stored as InwardDB | null);
+        if (!val || val.version !== 2 || !val.nodes) {
+          return null;
+        }
+        this.syncState =
+          stored && typeof stored === 'object' && 'db' in stored ? stored.syncState : undefined;
+        return normalizeInwardDB(val);
       } catch {
         return null;
       }
     }
   }
 
-  async save(data: InwardDB): Promise<void> {
+  async save(data: InwardDB, syncState?: LocalSyncState): Promise<void> {
     let db: IDBDatabase;
     try {
       db = await this.openDB();
     } catch {
       // Restricted environments may have no IndexedDB. Propagate quota failures.
-      localStorage.setItem(LS_FALLBACK_KEY, JSON.stringify(data));
+      localStorage.setItem(
+        LS_FALLBACK_KEY,
+        JSON.stringify({ db: data, syncState: syncState ?? this.syncState }),
+      );
+      if (syncState !== undefined) {
+        this.syncState = syncState;
+      }
       return;
     }
     try {
       await new Promise<void>((resolve, reject) => {
         const tx = db.transaction(IDB_STORE, 'readwrite');
-        tx.oncomplete = () => resolve();
+        tx.oncomplete = () => {
+          if (syncState !== undefined) {
+            this.syncState = syncState;
+          }
+          resolve();
+        };
         tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
-        tx.objectStore(IDB_STORE).put(data, IDB_KEY);
+        const store = tx.objectStore(IDB_STORE);
+        store.put(data, IDB_KEY);
+        if (syncState !== undefined) {
+          store.put(syncState, IDB_SYNC_KEY);
+        }
       });
     } finally {
       db.close();

@@ -3,7 +3,9 @@ import {
   resolveCtx,
   type InwardDB,
   type InwardNode,
+  type LocalSyncState,
   type OpResult,
+  type OutboxEntry,
   type PropertyDef,
   type PureCtx,
   type StorageAdapter,
@@ -14,6 +16,8 @@ import type { TypedEventBus } from './eventBus.ts';
 import type {
   KernelEvents,
   NodePatch,
+  OutboxAckResult,
+  OutboxBatch,
   PropertyDefPatch,
   TxOptions,
   TxRecord,
@@ -31,10 +35,29 @@ export interface TxEngineOptions {
   indexes: DerivedIndexes;
   events: TypedEventBus<KernelEvents>;
   storage: StorageAdapter;
+  syncState?: LocalSyncState;
   persistDebounceMs?: number;
   syncDebounceMs?: number;
   onSyncTrigger?: () => Promise<void>;
   clock?: () => number;
+}
+
+function isCollapseOnlyPatch(
+  before: InwardNode | undefined,
+  after: InwardNode | undefined,
+): boolean {
+  if (!before || !after) return false;
+  if (before.updatedAt !== after.updatedAt || before.collapsed === after.collapsed) {
+    return false;
+  }
+  const bRec = before as unknown as Record<string, unknown>;
+  const aRec = after as unknown as Record<string, unknown>;
+  const keys = new Set([...Object.keys(bRec), ...Object.keys(aRec)]);
+  for (const k of keys) {
+    if (k === 'collapsed') continue;
+    if (bRec[k] !== aRec[k]) return false;
+  }
+  return true;
 }
 
 function diffNodes(
@@ -159,6 +182,7 @@ export class TxEngine {
   private writing: Promise<void> | null = null;
   private disposed = false;
   private txCounter = 0;
+  private syncState: LocalSyncState;
 
   constructor(options: TxEngineOptions) {
     this.db = options.initialDb;
@@ -170,6 +194,14 @@ export class TxEngine {
     this.syncDebounceMs = options.syncDebounceMs ?? 3000;
     this.onSyncTrigger = options.onSyncTrigger;
     this.clock = options.clock ?? (() => Date.now());
+    const initSync = options.syncState;
+    this.syncState = initSync
+      ? {
+          localVersion: initSync.localVersion,
+          outbox: { ...initSync.outbox },
+          cursors: { ...initSync.cursors },
+        }
+      : { localVersion: 0, outbox: {}, cursors: {} };
   }
 
   getDB(): InwardDB {
@@ -263,12 +295,16 @@ export class TxEngine {
     };
 
     const shouldRecord = options?.recordHistory ?? source !== 'sync';
+    const shouldTriggerSync = options?.triggerSync ?? source !== 'sync';
+    if (source !== 'sync' && shouldTriggerSync) {
+      this.queueSyncChanges(record);
+    }
     if (shouldRecord) {
       this.future.length = 0;
       this.pushToPast(record);
     }
 
-    this.commitEffects(record, options?.triggerSync ?? source !== 'sync');
+    this.commitEffects(record, shouldTriggerSync);
     return { ok: true, db: this.db };
   }
 
@@ -385,6 +421,7 @@ export class TxEngine {
       });
     }
 
+    this.queueSyncChanges(undoTx);
     this.commitEffects(undoTx, true, false);
     this.events.emit('tx:undone', { tx: undoTx, conflicts });
 
@@ -500,6 +537,7 @@ export class TxEngine {
       this.past.shift();
     }
 
+    this.queueSyncChanges(redoTx);
     this.commitEffects(redoTx, true, false);
     this.events.emit('tx:redone', { tx: redoTx, conflicts });
 
@@ -511,6 +549,132 @@ export class TxEngine {
     };
   }
 
+  getSyncState(): LocalSyncState {
+    return {
+      localVersion: this.syncState.localVersion,
+      outbox: { ...this.syncState.outbox },
+      cursors: { ...this.syncState.cursors },
+    };
+  }
+
+  takeOutboxBatch(): OutboxBatch {
+    const keys = Object.keys(this.syncState.outbox).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const versions: Record<string, number> = {};
+    const entries: OutboxEntry[] = [];
+    const nodes: InwardNode[] = [];
+    const propertyDefs: PropertyDef[] = [];
+
+    for (const key of keys) {
+      const entry = this.syncState.outbox[key];
+      if (!entry) continue;
+      versions[key] = entry.version;
+      entries.push(entry);
+      if (entry.kind === 'node') {
+        nodes.push(entry.value as InwardNode);
+      } else {
+        propertyDefs.push(entry.value as PropertyDef);
+      }
+    }
+
+    return {
+      localVersion: this.syncState.localVersion,
+      versions,
+      entries,
+      delta: {
+        since: 0,
+        serverTime: this.hlc.now(),
+        nodes,
+        propertyDefs,
+      },
+    };
+  }
+
+  ackOutbox(sentVersions: Record<string, number>): OutboxAckResult {
+    const nextOutbox = { ...this.syncState.outbox };
+    const acknowledged: string[] = [];
+    const retained: string[] = [];
+
+    for (const [key, sentVersion] of Object.entries(sentVersions)) {
+      const current = nextOutbox[key];
+      if (!current) continue;
+      if (current.version <= sentVersion) {
+        delete nextOutbox[key];
+        acknowledged.push(key);
+      } else {
+        retained.push(key);
+      }
+    }
+
+    if (acknowledged.length > 0) {
+      this.syncState = { ...this.syncState, outbox: nextOutbox };
+      this.schedulePersist();
+    }
+
+    return { acknowledged, retained };
+  }
+
+  private queueSyncChanges(tx: TxRecord): void {
+    const nextVersion = this.syncState.localVersion + 1;
+    const nextOutbox = { ...this.syncState.outbox };
+    let mutated = false;
+
+    for (const patch of tx.patches) {
+      if (isCollapseOnlyPatch(patch.before, patch.after)) continue;
+      if (patch.after !== undefined) {
+        nextOutbox[`node:${patch.nodeId}`] = {
+          version: nextVersion,
+          kind: 'node',
+          id: patch.nodeId,
+          value: patch.after,
+        };
+        mutated = true;
+      } else if (patch.before !== undefined) {
+        const tombstone: InwardNode = patch.before.deletedAt
+          ? {
+              ...patch.before,
+              updatedAt: Math.max(patch.before.updatedAt, tx.timestamp),
+            }
+          : {
+              ...patch.before,
+              deletedAt: tx.timestamp,
+              autoPruned: true,
+              updatedAt: Math.max(patch.before.updatedAt, tx.timestamp),
+            };
+        nextOutbox[`node:${patch.nodeId}`] = {
+          version: nextVersion,
+          kind: 'node',
+          id: patch.nodeId,
+          value: tombstone,
+        };
+        mutated = true;
+      }
+    }
+
+    for (const pp of tx.propertyDefPatches) {
+      const key = `propertyDef:${pp.id}`;
+      if (pp.after !== undefined) {
+        nextOutbox[key] = {
+          version: nextVersion,
+          kind: 'propertyDef',
+          id: pp.id,
+          value: pp.after,
+        };
+        mutated = true;
+      } else if (key in nextOutbox) {
+        delete nextOutbox[key];
+        mutated = true;
+      }
+    }
+
+    if (mutated) {
+      this.syncState = {
+        ...this.syncState,
+        localVersion: nextVersion,
+        outbox: nextOutbox,
+      };
+    }
+  }
+
   async flushPersist(): Promise<void> {
     if (this.persistTimer !== null) {
       clearTimeout(this.persistTimer);
@@ -519,16 +683,20 @@ export class TxEngine {
     // Wait for this caller's target. Later edits can share the next snapshot.
     const target = this.editVersion;
     while (this.committedVersion < target) {
-      this.writing ??= this.writeSnapshot(this.db, this.editVersion);
+      this.writing ??= this.writeSnapshot(this.db, this.editVersion, this.syncState);
       await this.writing;
     }
   }
 
-  private async writeSnapshot(snapshot: InwardDB, version: number): Promise<void> {
+  private async writeSnapshot(
+    snapshot: InwardDB,
+    version: number,
+    syncState: LocalSyncState,
+  ): Promise<void> {
     // Install the shared promise before invoking even a synchronous adapter.
     await Promise.resolve();
     try {
-      await this.storage.save(snapshot);
+      await this.storage.save(snapshot, syncState);
     } catch (error) {
       this.writing = null;
       this.events.emit('persist:error', { error });
