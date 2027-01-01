@@ -1,5 +1,5 @@
 # 开发进度
 
-- 已完成 00–07。07 将 `/api/sync/v3` 核心状态机直接收进 Kernel `SyncService`：按服务地址/空间/世代隔离游标、响应与最新本地状态合并并与游标/待发确认原子落盘（失败自动回滚不跳更新）、同步期间新请求合并为下一轮、切换空间/配置拒绝旧响应、新设备或世代失效触发双向全量对账；`syncClient.ts` 新增 `exchangeSync`、`syncSlice.ts` 改为薄转发层。
-- 复测 `npm test` 88 项（含 01 晚到场景双 Kernel + `/api/sync/v3` 端到端收敛）及 `npm run build` 全部通过。未验证项：真实桌面/移动端联网同步实操。
-- 下一项为 [08 灰度与恢复](RELIABILITY_ROADMAP.md)。`stash@{0}` 保持未动。
+- 已完成 00–08。08 新增 `scripts/sync-rollout.test.mjs` 并纳入 `npm test`，演练双 Kernel + 自建服务端全流程：离线编辑/删除、v2/v3 混用、并发移动、备份恢复更换世代全量收敛、幂等再同步与暂停 v3 回退保留待发队列（`revision` 保持小整数不转时间戳）。说明：WebDAV 同步仍采用整文件 LWW 合并，不直接套用自建服务端 v3 的 revision 保证。
+- 复测 `npm test` 89 项及 `npm run build` 全部通过。
+- 下一项为 [09 统一同步调度](RELIABILITY_ROADMAP.md)。`stash@{0}` 保持未动。

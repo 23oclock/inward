@@ -15,7 +15,7 @@
     "tauri:android:build": "npm run tauri:android:build --workspace=@inward/client",
     "check:arch": "node ./scripts/check-arch-boundaries.mjs",
     "build": "npm run check:arch && npm run build --workspace=@inward/core && npm run build --workspace=@inward/kernel && npm run build --workspace=@inward/sync-server && npm run build --workspace=@inward/client",
-    "test": "node --test ./scripts/check-arch-boundaries.test.mjs && npm run test --workspace=@inward/core && npm run test --workspace=@inward/kernel && npm run test --workspace=@inward/sync-server && node --test ./apps/client/src/kernel/clientIntegration.test.ts"
+    "test": "node --test ./scripts/check-arch-boundaries.test.mjs && npm run test --workspace=@inward/core && npm run test --workspace=@inward/kernel && npm run test --workspace=@inward/sync-server && node --test ./apps/client/src/kernel/clientIntegration.test.ts && node --test ./scripts/sync-rollout.test.mjs"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.13.1",
