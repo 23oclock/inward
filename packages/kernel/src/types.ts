@@ -17,6 +17,7 @@ import type {
   PureCtx,
   SearchResult,
   SelectOption,
+  SerializedNodeSubtree,
   StorageAdapter,
   SyncCursorState,
   SyncDelta,
@@ -255,6 +256,14 @@ export interface NodeService {
   getFavorited(): InwardNode[];
 }
 
+export interface PasteSubtreesParams {
+  parentId?: string;
+  insertIndex?: number;
+  replaceIds?: string[];
+  subtrees: SerializedNodeSubtree[];
+  propertyDefs?: Record<string, PropertyDef>;
+}
+
 export interface TreeService {
   split(nodeId: string, offset: number, options?: TxOptions): NodeOperationResult;
   mergeWithPrev(nodeId: string, visibleOrder: string[], options?: TxOptions): NodeOperationResult;
@@ -267,10 +276,14 @@ export interface TreeService {
     targetId: string,
     position: 'before' | 'after' | 'inside',
     options?: TxOptions,
-  ): OpResult;
+  ): OpResult & { focusNodeId?: string; cursorOffset?: number };
   toggleCollapse(nodeId: string, options?: TxOptions): OpResult;
   orgCycle(nodeId: string, options?: TxOptions): OpResult;
   orgCycleGlobal(rootId: string, options?: TxOptions): OpResult;
+  pasteSubtrees(
+    params: PasteSubtreesParams,
+    options?: TxOptions,
+  ): { insertedIds: string[]; focusNodeId?: string; cursorOffset?: number };
   insertSubtrees(
     parentId: string,
     afterChildId: string | null,
@@ -344,7 +357,14 @@ export interface TrashService {
   getItems(): TrashSummary;
   deleteNode(nodeId: string, options?: TxOptions): { focusNodeId?: string; cursorOffset?: number };
   deleteNodes(nodeIds: string[], options?: TxOptions): { focusNodeId?: string };
-  restoreNode(nodeId: string, options?: TxOptions): OpResult;
+  batchDelete(
+    nodeIds: string[],
+    options?: TxOptions & { visibleOrder?: string[] },
+  ): { deletedCount: number; skippedCount: number; focusNodeId?: string; cursorOffset?: number };
+  restoreNode(
+    nodeId: string,
+    options?: TxOptions,
+  ): OpResult & { restoredNodeId?: string; isRoot?: boolean };
   purgeNode(nodeId: string, options?: TxOptions): OpResult;
   emptyTrash(options?: TxOptions): OpResult;
 }

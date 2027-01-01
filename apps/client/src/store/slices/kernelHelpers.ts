@@ -53,7 +53,7 @@ export function buildTxOptions(
   return {
     source: 'user',
     recordHistory: extra?.recordHistory,
-    triggerSync: extra?.triggerSync ?? false,
+    triggerSync: extra?.triggerSync ?? true,
     batchId: extra?.batchId,
     meta: {
       before: {
@@ -127,14 +127,12 @@ export function liftInlineTagsViaKernel(nodeId: string): void {
   if (cleaned !== node.content) {
     clientKernel.nodes.updateContent(nodeId, cleaned, {
       recordHistory: false,
-      triggerSync: false,
       batchId,
     });
   }
   for (const tag of inlineTags) {
     clientKernel.schema.addNodeTag(nodeId, tag, {
       recordHistory: false,
-      triggerSync: false,
       batchId,
     });
   }

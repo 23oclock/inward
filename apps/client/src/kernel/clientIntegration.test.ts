@@ -572,3 +572,36 @@ test('Client Integration: createSeedDB reset restores non-empty demo vault with 
     await kernel.dispose();
   }
 });
+
+test('10: client kernel consolidates moveToTarget, pasteSubtrees, batchDelete, and restoreNode', async () => {
+  const { kernel } = await createTestKernel();
+  try {
+    const { node: pageA } = kernel.nodes.ensureRoot('Page A');
+    const { node: pageB } = kernel.nodes.ensureRoot('Page B');
+    const { nodeId: b1 } = kernel.nodes.createChild(pageA.id, null, 'Movable');
+    assert.ok(b1);
+
+    const mv = kernel.tree.moveToTarget(b1, pageB.id, 'inside');
+    assert.equal(mv.ok, true);
+    assert.equal(mv.focusNodeId, b1);
+    assert.equal(kernel.getNode(b1)?.parentId, pageB.id);
+
+    const paste = kernel.tree.pasteSubtrees({
+      parentId: pageA.id,
+      subtrees: [{ content: 'Pasted', children: [] }],
+    });
+    assert.equal(paste.insertedIds.length, 1);
+
+    const del = kernel.trash.batchDelete([b1, paste.insertedIds[0]]);
+    assert.equal(del.deletedCount, 2);
+    assert.equal(del.skippedCount, 0);
+    assert.ok(kernel.getNode(b1)?.deletedAt);
+    assert.ok(kernel.getNode(paste.insertedIds[0])?.deletedAt);
+
+    assert.equal(kernel.undo().applied, true);
+    assert.equal(kernel.getNode(b1)?.deletedAt ?? null, null);
+    assert.equal(kernel.getNode(paste.insertedIds[0])?.deletedAt ?? null, null);
+  } finally {
+    await kernel.dispose();
+  }
+});

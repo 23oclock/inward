@@ -1336,3 +1336,74 @@ test('09: failed sync retries after delay and recovers without leaking timers on
     await kernel.dispose();
   }
 });
+
+test('10: moveToTarget, pasteSubtrees, batchDelete, and restoreNode each produce one history entry and restore on undo', async () => {
+  const storage = new MemoryStorageAdapter();
+  const kernel = createInwardKernel();
+  await kernel.init({
+    storage,
+    deviceId: 'dev-cmd',
+    initialDbFactory: () => createEmptyDB(),
+    syncDebounceMs: -1,
+  });
+
+  try {
+    const pageA = kernel.nodes.ensureRoot('PageA').node;
+    const pageB = kernel.nodes.ensureRoot('PageB').node;
+    const protectedSys = kernel.nodes.ensureRoot('SystemView').node;
+    kernel.tx('markSys', (db) => ({
+      ...db,
+      nodes: {
+        ...db.nodes,
+        [protectedSys.id]: { ...db.nodes[protectedSys.id], isSystem: true },
+      },
+    }), { recordHistory: false });
+
+    const { nodeId: itemId } = kernel.nodes.createChild(pageA.id, null, 'movable');
+    assert.ok(itemId);
+
+    const moveRes = kernel.tree.moveToTarget(itemId, pageB.id, 'inside');
+    assert.equal(moveRes.ok, true);
+    assert.equal(moveRes.focusNodeId, itemId);
+    assert.equal(kernel.getNode(itemId)?.parentId, pageB.id);
+    assert.equal(kernel.undo().applied, true);
+    assert.equal(kernel.getNode(itemId)?.parentId, pageA.id);
+    assert.equal(kernel.redo().applied, true);
+    assert.equal(kernel.getNode(itemId)?.parentId, pageB.id);
+
+    const pasteRes = kernel.tree.pasteSubtrees({
+      parentId: pageA.id,
+      subtrees: [{ content: 'Pasted Parent', children: [{ content: 'Pasted Child', children: [] }] }],
+    });
+    assert.equal(pasteRes.insertedIds.length, 1);
+    const pastedId = pasteRes.insertedIds[0];
+    assert.equal(kernel.getNode(pastedId)?.content, 'Pasted Parent');
+    assert.equal(kernel.undo().applied, true);
+    assert.equal(kernel.getNode(pastedId), undefined);
+    assert.equal(kernel.redo().applied, true);
+    assert.equal(kernel.getNode(pastedId)?.content, 'Pasted Parent');
+
+    const pageC = kernel.nodes.ensureRoot('PageC').node;
+    const delRes = kernel.trash.batchDelete([itemId, pageC.id, protectedSys.id]);
+    assert.equal(delRes.deletedCount, 2);
+    assert.equal(delRes.skippedCount, 1);
+    assert.ok(kernel.getNode(itemId)?.deletedAt);
+    assert.ok(kernel.getNode(pageC.id)?.deletedAt);
+    assert.equal(kernel.getNode(protectedSys.id)?.deletedAt ?? null, null);
+
+    assert.equal(kernel.undo().applied, true);
+    assert.equal(kernel.getNode(itemId)?.deletedAt ?? null, null);
+    assert.equal(kernel.getNode(pageC.id)?.deletedAt ?? null, null);
+
+    kernel.trash.deleteNode(pageC.id);
+    assert.ok(kernel.getNode(pageC.id)?.deletedAt);
+    const restRes = kernel.trash.restoreNode(pageC.id);
+    assert.equal(restRes.ok, true);
+    assert.equal(restRes.isRoot, true);
+    assert.equal(kernel.getNode(pageC.id)?.deletedAt ?? null, null);
+    assert.equal(kernel.undo().applied, true);
+    assert.ok(kernel.getNode(pageC.id)?.deletedAt);
+  } finally {
+    await kernel.dispose();
+  }
+});

@@ -387,16 +387,8 @@ export function createDocumentActionsSlice(
         };
       }
 
-      let insertedIds: string[] = [];
-      clientKernel.tx(
-        'vim:pasteBlocks',
-        (curDb, ctx) => {
-          const res = insertSubtreesInDb(curDb, params!, ctx.now);
-          insertedIds = res.insertedIds;
-          return res.db;
-        },
-        buildTxOptions(state),
-      );
+      const res = clientKernel.tree.pasteSubtrees(params!, buildTxOptions(state));
+      const insertedIds = res.insertedIds;
 
       if (insertedIds.length === 0) return false;
       const firstId = insertedIds[0];
@@ -699,11 +691,11 @@ export function createDocumentActionsSlice(
 
     dropBlock: (sourceId, targetId, position) => {
       if (!isKernelInitialized()) return;
-      clientKernel.tree.moveToTarget(sourceId, targetId, position, buildTxOptions(get()));
+      const res = clientKernel.tree.moveToTarget(sourceId, targetId, position, buildTxOptions(get()));
       set({ draggedBlockId: null });
       syncStoreAfterKernelWrite(set, get, {
-        focusBlockId: sourceId,
-        cursorOffset: 0,
+        focusBlockId: res.focusNodeId ?? sourceId,
+        cursorOffset: res.cursorOffset ?? 0,
       });
     },
 
@@ -1003,7 +995,7 @@ export function createDocumentActionsSlice(
       }
       syncStoreAfterKernelWrite(set, get);
       const restored = clientKernel.getNode(nodeId);
-      const isRoot = restored?.parentId === null;
+      const isRoot = res.isRoot ?? restored?.parentId === null;
       get().showToast(
         isRoot ? `已恢复页面「${restored?.content ?? ''}」` : '已恢复节点到原页面',
       );

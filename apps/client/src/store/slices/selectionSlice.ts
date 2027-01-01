@@ -653,40 +653,10 @@ export function createSelectionSlice(
       if (!isKernelReady() || nodeIds.length === 0) {
         return { deletedCount: 0, skippedCount: 0 };
       }
-      const db = getDb();
-      const rootIds: string[] = [];
-      const childIds: string[] = [];
-
-      for (const id of nodeIds) {
-        const n = db.nodes[id];
-        if (!n || n.deletedAt) continue;
-        if (n.parentId === null) rootIds.push(id);
-        else childIds.push(id);
-      }
-
-      const batchId = `batch:delete:${Date.now()}`;
-      const txOpts = buildTxOptions(get(), { batchId });
-      let deletedCount = 0;
-      let skippedCount = 0;
-
-      if (childIds.length > 0) {
-        kernel.trash.deleteNodes(childIds, txOpts);
-        deletedCount += childIds.length;
-      }
-
-      const today = getTodayDateString();
-      for (const rid of rootIds) {
-        const node = kernel.getNode(rid);
-        if (!node || node.deletedAt) continue;
-        if (node.isSystem || (node.isJournal && node.journalDate === today)) {
-          skippedCount++;
-          continue;
-        }
-        kernel.trash.deleteNode(rid, txOpts);
-        const after = kernel.getNode(rid);
-        if (after?.deletedAt) deletedCount++;
-        else skippedCount++;
-      }
+      const { deletedCount, skippedCount } = kernel.trash.batchDelete(
+        nodeIds,
+        buildTxOptions(get()),
+      );
 
       if (deletedCount > 0) {
         syncAfterWrite();
@@ -837,21 +807,11 @@ export function createSelectionSlice(
       // Case 1: Replace currently block-selected nodes in-place
       const normalizedSelected = normalizeSelectedBlockIds(db, selectedBlockIds);
       if (normalizedSelected.length > 0) {
-        let insertedIds: string[] = [];
-        kernel.tx(
-          'paste:replaceSelection',
-          (curDb, ctx) => {
-            const res = insertSubtreesInDb(
-              curDb,
-              {
-                replaceIds: normalizedSelected,
-                subtrees,
-                propertyDefs: payload?.propertyDefs,
-              },
-              ctx.now,
-            );
-            insertedIds = res.insertedIds;
-            return res.db;
+        const { insertedIds } = kernel.tree.pasteSubtrees(
+          {
+            replaceIds: normalizedSelected,
+            subtrees,
+            propertyDefs: payload?.propertyDefs,
           },
           buildTxOptions(state),
         );
@@ -876,61 +836,50 @@ export function createSelectionSlice(
 
       // Case 2: Insert relative to a focused non-editing block, or append to current page/journal
       const activeNode = activeBlockId ? db.nodes[activeBlockId] : undefined;
-      let insertedIds: string[] = [];
-      let focusNodeId: string | undefined;
-      let cursorOffset: number | undefined;
-
-      kernel.tx(
-        'paste:insertIntoSelection',
-        (curDb, ctx) => {
-          let params: Parameters<typeof insertSubtreesInDb>[1] | null = null;
-          if (
-            activeNode &&
-            !activeNode.deletedAt &&
-            activeNode.parentId !== null &&
-            activeNode.id !== zoomedBlockId
-          ) {
-            const isEmpty =
-              activeNode.content === '' &&
-              activeNode.children.length === 0 &&
-              activeNode.tags.length === 0 &&
-              Object.keys(activeNode.properties || {}).length === 0;
-            if (isEmpty) {
-              params = {
-                replaceIds: [activeNode.id],
-                subtrees,
-                propertyDefs: payload?.propertyDefs,
-              };
-            } else {
-              const parent = curDb.nodes[activeNode.parentId];
-              const idx = parent ? parent.children.indexOf(activeNode.id) : -1;
-              params = {
-                parentId: activeNode.parentId,
-                insertIndex: idx >= 0 ? idx + 1 : undefined,
-                subtrees,
-                propertyDefs: payload?.propertyDefs,
-              };
-            }
-          } else {
-            const targetParentId =
-              viewMode === 'page'
-                ? zoomedBlockId ?? activePageId
-                : activePageId ?? getJournalNodes(curDb)[0]?.id ?? null;
-            if (targetParentId) {
-              params = {
-                parentId: targetParentId,
-                subtrees,
-                propertyDefs: payload?.propertyDefs,
-              };
-            }
-          }
-          if (!params) return curDb;
-          const res = insertSubtreesInDb(curDb, params, ctx.now);
-          insertedIds = res.insertedIds;
-          focusNodeId = res.focusNodeId;
-          cursorOffset = res.cursorOffset;
-          return res.db;
-        },
+      let pasteParams: Parameters<typeof insertSubtreesInDb>[1] | null = null;
+      if (
+        activeNode &&
+        !activeNode.deletedAt &&
+        activeNode.parentId !== null &&
+        activeNode.id !== zoomedBlockId
+      ) {
+        const isEmpty =
+          activeNode.content === '' &&
+          activeNode.children.length === 0 &&
+          activeNode.tags.length === 0 &&
+          Object.keys(activeNode.properties || {}).length === 0;
+        if (isEmpty) {
+          pasteParams = {
+            replaceIds: [activeNode.id],
+            subtrees,
+            propertyDefs: payload?.propertyDefs,
+          };
+        } else {
+          const parent = db.nodes[activeNode.parentId];
+          const idx = parent ? parent.children.indexOf(activeNode.id) : -1;
+          pasteParams = {
+            parentId: activeNode.parentId,
+            insertIndex: idx >= 0 ? idx + 1 : undefined,
+            subtrees,
+            propertyDefs: payload?.propertyDefs,
+          };
+        }
+      } else {
+        const targetParentId =
+          viewMode === 'page'
+            ? zoomedBlockId ?? activePageId
+            : activePageId ?? getJournalNodes(db)[0]?.id ?? null;
+        if (targetParentId) {
+          pasteParams = {
+            parentId: targetParentId,
+            subtrees,
+            propertyDefs: payload?.propertyDefs,
+          };
+        }
+      }
+      if (!pasteParams) return false;
+      const { insertedIds, focusNodeId, cursorOffset } = kernel.tree.pasteSubtrees(
+        pasteParams,
         buildTxOptions(state),
       );
 
@@ -1278,16 +1227,7 @@ export function createSelectionSlice(
         };
       }
 
-      let insertedIds: string[] = [];
-      kernel.tx(
-        'paste:cachedBlocks',
-        (curDb, ctx) => {
-          const res = insertSubtreesInDb(curDb, params!, ctx.now);
-          insertedIds = res.insertedIds;
-          return res.db;
-        },
-        buildTxOptions(state),
-      );
+      const { insertedIds } = kernel.tree.pasteSubtrees(params!, buildTxOptions(state));
 
       if (insertedIds.length === 0) {
         get().showToast('未找到可粘贴的目标位置');

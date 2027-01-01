@@ -85,6 +85,7 @@ import type { TypedEventBus } from './eventBus.ts';
 import type {
   KernelEvents,
   NodeService,
+  PasteSubtreesParams,
   QueryService,
   SchemaService,
   SyncExchangeRequest,
@@ -284,12 +285,21 @@ export function createTreeService(txEngine: TxEngine): TreeService {
     moveDown: (nodeId, options) =>
       txEngine.tx('moveNodeDown', (db) => moveNodeDown(db, nodeId).db, options),
 
-    moveToTarget: (sourceId, targetId, position, options) =>
-      txEngine.tx(
+    moveToTarget(sourceId, targetId, position, options) {
+      let focusNodeId: string | undefined;
+      let cursorOffset: number | undefined;
+      const res = txEngine.tx(
         'moveToTarget',
-        (db) => moveNodeToTarget(db, sourceId, targetId, position).db,
+        (db, ctx) => {
+          const r = moveNodeToTarget(db, sourceId, targetId, position, ctx);
+          focusNodeId = r.focusNodeId;
+          cursorOffset = r.cursorOffset;
+          return r.db;
+        },
         options,
-      ),
+      );
+      return { ...res, focusNodeId, cursorOffset };
+    },
 
     toggleCollapse: (nodeId, options) =>
       txEngine.tx('toggleCollapse', (db) => toggleCollapse(db, nodeId), options),
@@ -300,6 +310,24 @@ export function createTreeService(txEngine: TxEngine): TreeService {
     orgCycleGlobal: (rootId, options) =>
       txEngine.tx('orgCycleGlobal', (db) => orgCycleGlobal(db, [rootId]).db, options),
 
+    pasteSubtrees(params: PasteSubtreesParams, options?: TxOptions) {
+      let insertedIds: string[] = [];
+      let focusNodeId: string | undefined;
+      let cursorOffset: number | undefined;
+      txEngine.tx(
+        'pasteSubtrees',
+        (db, ctx) => {
+          const r = insertNodeSubtrees(db, params, ctx);
+          insertedIds = r.insertedIds;
+          focusNodeId = r.focusNodeId;
+          cursorOffset = r.cursorOffset;
+          return r.db;
+        },
+        options,
+      );
+      return { insertedIds, focusNodeId, cursorOffset };
+    },
+
     insertSubtrees(
       parentId: string,
       _afterChildId: string | null,
@@ -309,12 +337,16 @@ export function createTreeService(txEngine: TxEngine): TreeService {
       let insertedIds: string[] = [];
       txEngine.tx(
         'insertSubtrees',
-        (db) => {
-          const r = insertNodeSubtrees(db, {
-            parentId,
-            subtrees: payload.nodes,
-            propertyDefs: payload.propertyDefs,
-          });
+        (db, ctx) => {
+          const r = insertNodeSubtrees(
+            db,
+            {
+              parentId,
+              subtrees: payload.nodes,
+              propertyDefs: payload.propertyDefs,
+            },
+            ctx,
+          );
           insertedIds = r.insertedIds;
           return r.db;
         },
@@ -501,7 +533,7 @@ export function createTrashService(txEngine: TxEngine): TrashService {
       txEngine.tx(
         'deleteNode',
         (db, ctx) => {
-          const r = deleteNode(db, nodeId, undefined, { todayDate: ctx.today });
+          const r = deleteNode(db, nodeId, undefined, { todayDate: ctx.today }, ctx);
           focusNodeId = r.focusNodeId;
           cursorOffset = r.cursorOffset;
           return r.db;
@@ -515,8 +547,8 @@ export function createTrashService(txEngine: TxEngine): TrashService {
       let focusNodeId: string | undefined;
       txEngine.tx(
         'deleteNodes',
-        (db) => {
-          const r = deleteNodes(db, nodeIds);
+        (db, ctx) => {
+          const r = deleteNodes(db, nodeIds, undefined, ctx);
           focusNodeId = r.focusNodeId;
           return r.db;
         },
@@ -525,18 +557,75 @@ export function createTrashService(txEngine: TxEngine): TrashService {
       return { focusNodeId };
     },
 
-    restoreNode: (nodeId, options) =>
+    batchDelete(nodeIds, options) {
+      let deletedCount = 0;
+      let skippedCount = 0;
+      let focusNodeId: string | undefined;
+      let cursorOffset: number | undefined;
+
       txEngine.tx(
+        'batchDelete',
+        (db, ctx) => {
+          const rootIds: string[] = [];
+          const childIds: string[] = [];
+          for (const id of nodeIds) {
+            const n = db.nodes[id];
+            if (!n || n.deletedAt) continue;
+            if (n.parentId === null) rootIds.push(id);
+            else childIds.push(id);
+          }
+
+          let curDb = db;
+          if (childIds.length > 0) {
+            const childRes = deleteNodes(curDb, childIds, options?.visibleOrder, ctx);
+            curDb = childRes.db;
+            deletedCount += childRes.deletedCount;
+            focusNodeId = childRes.focusNodeId;
+            cursorOffset = childRes.cursorOffset;
+          }
+
+          for (const rid of rootIds) {
+            const node = curDb.nodes[rid];
+            if (!node || node.deletedAt) continue;
+            if (node.isSystem || (node.isJournal && node.journalDate === ctx.today)) {
+              skippedCount++;
+              continue;
+            }
+            const rootRes = deleteNode(curDb, rid, undefined, { todayDate: ctx.today }, ctx);
+            curDb = rootRes.db;
+            if (curDb.nodes[rid]?.deletedAt) {
+              deletedCount++;
+            } else {
+              skippedCount++;
+            }
+          }
+
+          return curDb;
+        },
+        options,
+      );
+
+      return { deletedCount, skippedCount, focusNodeId, cursorOffset };
+    },
+
+    restoreNode(nodeId, options) {
+      let restoredNodeId: string | undefined;
+      let isRoot: boolean | undefined;
+      const res = txEngine.tx(
         'restoreNode',
-        (db) => {
-          const r = restoreNode(db, nodeId);
+        (db, ctx) => {
+          const r = restoreNode(db, nodeId, ctx);
           if (r.error) {
             return { ok: false, code: 'RESTORE_FAILED', message: r.error };
           }
+          restoredNodeId = r.restoredNode?.id ?? nodeId;
+          isRoot = r.restoredNode ? r.restoredNode.parentId === null : undefined;
           return r.db;
         },
         options,
-      ),
+      );
+      return { ...res, restoredNodeId, isRoot };
+    },
 
     purgeNode: (nodeId, options) =>
       txEngine.tx('purgeNode', (db) => purgeNode(db, nodeId), options),
