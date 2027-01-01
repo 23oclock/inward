@@ -209,6 +209,9 @@ export interface KernelInitOptions {
   clock?: () => number;
   persistDebounceMs?: number;
   syncDebounceMs?: number;
+  syncRetryDelayMs?: number;
+  maxSyncRetries?: number;
+  onPostSync?: (result: MergeResult) => void;
   initialDbFactory?: (ctx: PureCtx) => InwardDB;
 }
 
@@ -361,6 +364,7 @@ export interface OutboxAckResult {
 export interface SyncService {
   getLastSyncAt(): number;
   isAutoSyncEnabled(): boolean;
+  setPostSyncHook(hook: ((result: MergeResult) => void) | undefined): void;
   getSyncState(): LocalSyncState;
   getPendingOutboxCount(): number;
   takeOutboxBatch(): OutboxBatch;

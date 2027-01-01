@@ -18,7 +18,7 @@
 
 | 功能 | 入口 |
 |---|---|
-| 初始化与服务 | kernel.ts 的 createInwardKernel、services.ts（含 SyncService 的 v3 状态机、takeOutboxBatch / ackOutbox） |
+| 初始化与服务 | kernel.ts 的 createInwardKernel、services.ts（含 SyncService 的 v3 状态机、退避重试、setPostSyncHook 与 outbox） |
 | 事务、撤销、保存 | txEngine.ts 的 schedulePersist、flushPersist → writeSnapshot → StorageAdapter.save（含 LocalSyncState 待发队列），客户端 useInwardStore.ts 的 flushLocalChanges 处理重试，监听 persist:error、persist:saved |
 | 变更与索引 | types.ts 的 TxRecord → indexes.ts 的 DerivedIndexes.applyPatches |
 | 命令与插件 | commands.ts、plugins.ts、extensions.ts、eventBus.ts |

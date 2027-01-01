@@ -546,17 +546,75 @@ export function createTrashService(txEngine: TxEngine): TrashService {
   };
 }
 
+export interface SyncServiceOptions {
+  initialTransport?: SyncTransport;
+  syncRetryDelayMs?: number;
+  maxSyncRetries?: number;
+  onPostSync?: (result: MergeResult) => void;
+}
+
+export type SyncServiceController = SyncService & {
+  dispose(): void;
+};
+
 export function createSyncService(
   txEngine: TxEngine,
   hlc: HybridLogicalClock,
   events: TypedEventBus<KernelEvents>,
-  initialTransport?: SyncTransport,
-): SyncService {
-  let transport: SyncTransport | undefined = initialTransport;
+  initialTransportOrOptions?: SyncTransport | SyncServiceOptions,
+): SyncServiceController {
+  const opts: SyncServiceOptions =
+    initialTransportOrOptions &&
+    ('initialTransport' in initialTransportOrOptions ||
+      'syncRetryDelayMs' in initialTransportOrOptions ||
+      'maxSyncRetries' in initialTransportOrOptions ||
+      'onPostSync' in initialTransportOrOptions)
+      ? initialTransportOrOptions
+      : { initialTransport: initialTransportOrOptions as SyncTransport | undefined };
+
+  let transport: SyncTransport | undefined = opts.initialTransport;
+  let postSyncHook: ((result: MergeResult) => void) | undefined = opts.onPostSync;
+  const baseRetryDelayMs = opts.syncRetryDelayMs ?? 5000;
+  const maxSyncRetries = opts.maxSyncRetries ?? 3;
   let transportEpoch = 0;
   let lastSyncAt = 0;
   let inFlight: Promise<MergeResult | null> | null = null;
   let queued = false;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryCount = 0;
+  let disposed = false;
+
+  const clearRetryTimer = () => {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  };
+
+  const isAutoEnabled = () =>
+    Boolean(transport && (transport.isAutoSyncEnabled ? transport.isAutoSyncEnabled() : true));
+
+  const scheduleRetry = () => {
+    if (disposed || !isAutoEnabled() || retryCount >= maxSyncRetries) return;
+    clearRetryTimer();
+    const delay = baseRetryDelayMs * 2 ** retryCount;
+    retryCount++;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      if (!disposed && isAutoEnabled()) {
+        void service.syncNow();
+      }
+    }, delay);
+  };
+
+  const runPostSyncHook = (merged: MergeResult) => {
+    if (!merged.changedLocal || !postSyncHook) return;
+    try {
+      postSyncHook(merged);
+    } catch {
+      // Non-fatal post-sync cleanup must not corrupt sync state
+    }
+  };
 
   const mergeResponseDelta = (delta: SyncDelta): MergeResult => {
     const remoteMax = Math.max(
@@ -730,6 +788,9 @@ export function createSyncService(
         }
 
         lastSyncAt = Math.max(lastSyncAt, response.delta.serverTime || 0);
+        retryCount = 0;
+        clearRetryTimer();
+        runPostSyncHook(merged);
         events.emit('sync:completed', {
           mergedCount: merged.mergedCount,
           changedLocal: merged.changedLocal,
@@ -756,6 +817,9 @@ export function createSyncService(
       }
 
       await txEngine.flushPersist();
+      retryCount = 0;
+      clearRetryTimer();
+      runPostSyncHook(merged);
       events.emit('sync:completed', {
         mergedCount: merged.mergedCount,
         changedLocal: merged.changedLocal,
@@ -765,14 +829,17 @@ export function createSyncService(
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       events.emit('sync:error', { error: message });
+      scheduleRetry();
       return null;
     }
   };
 
-  return {
+  const service: SyncServiceController = {
     getLastSyncAt: () => lastSyncAt,
-    isAutoSyncEnabled: () =>
-      Boolean(transport && (transport.isAutoSyncEnabled ? transport.isAutoSyncEnabled() : true)),
+    isAutoSyncEnabled: isAutoEnabled,
+    setPostSyncHook(hook) {
+      postSyncHook = hook;
+    },
     getSyncState: () => txEngine.getSyncState(),
     getPendingOutboxCount: () => Object.keys(txEngine.getSyncState().outbox).length,
     takeOutboxBatch: () => txEngine.takeOutboxBatch(),
@@ -781,6 +848,14 @@ export function createSyncService(
     setTransport(nextTransport) {
       transportEpoch++;
       transport = nextTransport;
+      retryCount = 0;
+      clearRetryTimer();
+    },
+
+    dispose() {
+      disposed = true;
+      queued = false;
+      clearRetryTimer();
     },
 
     applyRemoteDB(remote: InwardDB): MergeResult {
@@ -827,7 +902,8 @@ export function createSyncService(
     },
 
     async syncNow(): Promise<MergeResult | null> {
-      if (!transport) return null;
+      if (disposed || !transport) return null;
+      clearRetryTimer();
       if (inFlight) {
         queued = true;
         return inFlight;
@@ -836,8 +912,9 @@ export function createSyncService(
         let lastResult: MergeResult | null = null;
         do {
           queued = false;
+          if (disposed || !transport) break;
           lastResult = await runOneRound();
-        } while (queued);
+        } while (queued && !disposed);
         return lastResult;
       };
       inFlight = runLoop().finally(() => {
@@ -846,4 +923,6 @@ export function createSyncService(
       return inFlight;
     },
   };
+
+  return service;
 }

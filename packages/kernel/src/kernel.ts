@@ -22,6 +22,7 @@ import {
   createSyncService,
   createTrashService,
   createTreeService,
+  type SyncServiceController,
 } from './services.ts';
 import type {
   InwardKernel,
@@ -61,7 +62,7 @@ class InwardKernelImpl implements InwardKernel {
   private _tree!: TreeService;
   private _schema!: SchemaService;
   private _query!: QueryService;
-  private _sync!: SyncService;
+  private _sync!: SyncServiceController;
   private _trash!: TrashService;
   private initialized = false;
   private readonly pendingGlobalSubscribers = new Set<
@@ -152,6 +153,7 @@ class InwardKernelImpl implements InwardKernel {
       syncDebounceMs: options.syncDebounceMs,
       clock,
       onSyncTrigger: async () => {
+        if (!this._sync?.isAutoSyncEnabled()) return;
         await this._sync.syncNow();
       },
     });
@@ -165,7 +167,12 @@ class InwardKernelImpl implements InwardKernel {
       this.txEngine,
       this._hlc,
       this.events,
-      options.syncTransport,
+      {
+        initialTransport: options.syncTransport,
+        syncRetryDelayMs: options.syncRetryDelayMs,
+        maxSyncRetries: options.maxSyncRetries,
+        onPostSync: options.onPostSync,
+      },
     );
 
     this.initialized = true;
@@ -194,6 +201,7 @@ class InwardKernelImpl implements InwardKernel {
 
   async dispose(): Promise<void> {
     if (!this.initialized) return;
+    this._sync.dispose();
     await this.plugins.deactivateAll();
     await this.txEngine.dispose();
     this.events.clear();

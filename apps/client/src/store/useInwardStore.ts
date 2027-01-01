@@ -6,6 +6,7 @@ import {
   initClientKernel,
   isKernelInitialized,
 } from '../kernel/clientKernel';
+import { loadSyncConfig, saveSyncConfig } from '../utils/syncClient';
 import { createDocumentActionsSlice } from './slices/documentActionsSlice';
 import {
   buildTxOptions,
@@ -52,7 +53,6 @@ export type {
   ViewMode,
 };
 
-let autoSyncTimer: ReturnType<typeof setTimeout> | null = null;
 let kernelListenersBound = false;
 
 export async function flushLocalChanges() {
@@ -133,15 +133,42 @@ export const useInwardStore = create<InwardState>((set, get) => ({
           });
         });
 
-        clientKernel.events.on('tx:applied', ({ tx }) => {
-          if (tx.source !== 'user') return;
-          const sc = get().syncConfig;
-          if (sc.provider !== 'none' && sc.autoSync) {
-            if (autoSyncTimer) clearTimeout(autoSyncTimer);
-            autoSyncTimer = setTimeout(() => {
-              void get().syncNow(false);
-            }, 3000);
-          }
+        clientKernel.sync.setPostSyncHook(() => {
+          const todayStr = getTodayDateString();
+          const latestState = get();
+          const protectedIds =
+            latestState.viewMode === 'page' && latestState.activePageId
+              ? new Set([latestState.activePageId])
+              : undefined;
+
+          clientKernel.nodes.ensureJournal(todayStr, {
+            source: 'sync',
+            recordHistory: false,
+            triggerSync: false,
+          });
+          clientKernel.tx(
+            'sync:postProcess',
+            (curDb, ctx) => {
+              const withViews = ensureDefaultSystemViewsInDb(curDb, ctx.now);
+              return pruneEmptyPastJournalsInDb(withViews, todayStr, ctx.now, protectedIds);
+            },
+            { source: 'sync', recordHistory: false, triggerSync: false },
+          );
+        });
+
+        clientKernel.events.on('sync:completed', () => {
+          const syncConfig = { ...loadSyncConfig(), lastSyncedAt: Date.now() };
+          saveSyncConfig(syncConfig);
+          set({
+            db: clientKernel.getDB(),
+            syncConfig,
+            syncStatus: 'synced',
+            lastSyncError: null,
+          });
+        });
+
+        clientKernel.events.on('sync:error', ({ error }) => {
+          set({ syncStatus: 'error', lastSyncError: error });
         });
 
         clientKernel.events.on('tx:undone', ({ tx, conflicts }) => {

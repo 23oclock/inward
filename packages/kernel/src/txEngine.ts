@@ -297,15 +297,14 @@ export class TxEngine {
 
     const shouldRecord = options?.recordHistory ?? source !== 'sync';
     const shouldTriggerSync = options?.triggerSync ?? source !== 'sync';
-    if (source !== 'sync' && shouldTriggerSync) {
-      this.queueSyncChanges(record);
-    }
+    const queuedSync =
+      source !== 'sync' && shouldTriggerSync ? this.queueSyncChanges(record) : false;
     if (shouldRecord) {
       this.future.length = 0;
       this.pushToPast(record);
     }
 
-    this.commitEffects(record, shouldTriggerSync);
+    this.commitEffects(record, shouldTriggerSync && queuedSync);
     return { ok: true, db: this.db };
   }
 
@@ -422,8 +421,8 @@ export class TxEngine {
       });
     }
 
-    this.queueSyncChanges(undoTx);
-    this.commitEffects(undoTx, true, false);
+    const queuedSync = this.queueSyncChanges(undoTx);
+    this.commitEffects(undoTx, queuedSync, false);
     this.events.emit('tx:undone', { tx: undoTx, conflicts });
 
     return {
@@ -538,8 +537,8 @@ export class TxEngine {
       this.past.shift();
     }
 
-    this.queueSyncChanges(redoTx);
-    this.commitEffects(redoTx, true, false);
+    const queuedSync = this.queueSyncChanges(redoTx);
+    this.commitEffects(redoTx, queuedSync, false);
     this.events.emit('tx:redone', { tx: redoTx, conflicts });
 
     return {
@@ -634,7 +633,7 @@ export class TxEngine {
     return { acknowledged, retained };
   }
 
-  private queueSyncChanges(tx: TxRecord): void {
+  private queueSyncChanges(tx: TxRecord): boolean {
     const nextVersion = this.syncState.localVersion + 1;
     const nextOutbox = { ...this.syncState.outbox };
     let mutated = false;
@@ -694,6 +693,7 @@ export class TxEngine {
         outbox: nextOutbox,
       };
     }
+    return mutated;
   }
 
   async flushPersist(): Promise<void> {

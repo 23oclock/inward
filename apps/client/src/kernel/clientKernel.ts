@@ -187,7 +187,7 @@ export async function initClientKernel(options?: InitClientKernelOptions): Promi
       plugins: [...BUILTIN_PLUGINS, ...(options?.plugins ?? [])],
       safeMode: options?.safeMode ?? isSafeMode(),
       persistDebounceMs: 800,
-      syncDebounceMs: -1,
+      syncDebounceMs: 3000,
       initialDbFactory: options?.initialDbFactory ?? (() => createEmptyDB()),
     });
     kernelInitialized = true;

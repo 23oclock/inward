@@ -1114,3 +1114,225 @@ test('07: local persist failure rolls back cursor and outbox without skipping re
   assert.equal(storage.getSyncState()?.cursors['server:rb']?.revision, 3);
   await kernel.dispose();
 });
+
+test('09: consecutive edits within 3s debounce trigger exactly one sync round', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_700_000_000_000 });
+  const storage = new MemoryStorageAdapter();
+  const kernel = createInwardKernel();
+  let syncCalls = 0;
+
+  await kernel.init({
+    storage,
+    deviceId: 'dev-debounce',
+    initialDbFactory: () => createEmptyDB(),
+    persistDebounceMs: 800,
+    syncDebounceMs: 3000,
+    syncTransport: {
+      getStateKey: () => 'server:deb',
+      isAutoSyncEnabled: () => true,
+      async exchange(req) {
+        syncCalls++;
+        return {
+          cursor: { generation: 'g1', revision: syncCalls },
+          fullSync: !req.cursor,
+          delta: { since: 0, serverTime: 1000, nodes: [], propertyDefs: [] },
+        };
+      },
+    },
+  });
+
+  try {
+    const { node } = kernel.nodes.ensureRoot('Debounced');
+    const childId = node.children[0];
+    t.mock.timers.tick(1000);
+    kernel.nodes.updateContent(childId, 'edit 1');
+    t.mock.timers.tick(1000);
+    kernel.nodes.updateContent(childId, 'edit 2');
+    t.mock.timers.tick(2999);
+    assert.equal(syncCalls, 0);
+
+    t.mock.timers.tick(1);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(syncCalls, 1);
+    assert.equal(kernel.sync.getPendingOutboxCount(), 0);
+  } finally {
+    await kernel.dispose();
+  }
+});
+
+test('09: remote merge and post-sync cleanup never trigger an infinite echo sync loop', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_700_000_000_000 });
+  const storage = new MemoryStorageAdapter();
+  const kernel = createInwardKernel();
+  let syncCalls = 0;
+
+  const remotePage = ensureRootNode(createEmptyDB(), 'RemotePage').node;
+  await kernel.init({
+    storage,
+    deviceId: 'dev-echo',
+    initialDbFactory: () => createEmptyDB(),
+    persistDebounceMs: 800,
+    syncDebounceMs: 3000,
+    onPostSync() {
+      kernel.nodes.ensureJournal('2026-06-01', {
+        source: 'sync',
+        recordHistory: false,
+        triggerSync: false,
+      });
+    },
+    syncTransport: {
+      getStateKey: () => 'server:echo',
+      isAutoSyncEnabled: () => true,
+      async exchange(req) {
+        syncCalls++;
+        return {
+          cursor: { generation: 'g1', revision: 1 },
+          fullSync: !req.cursor,
+          delta: {
+            since: 0,
+            serverTime: 2000,
+            nodes: syncCalls === 1 ? [remotePage] : [],
+            propertyDefs: [],
+          },
+        };
+      },
+    },
+  });
+
+  try {
+    await kernel.sync.syncNow();
+    assert.equal(syncCalls, 1);
+    assert.ok(kernel.getNode(remotePage.id));
+    assert.ok(kernel.query.getJournalByDate('2026-06-01'));
+    assert.equal(kernel.sync.getPendingOutboxCount(), 0);
+
+    // Advance past debounce window: no echo sync should fire
+    t.mock.timers.tick(10_000);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(syncCalls, 1);
+  } finally {
+    await kernel.dispose();
+  }
+});
+
+test('09: manual syncNow and debounced auto-sync never run concurrently', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_700_000_000_000 });
+  const storage = new MemoryStorageAdapter();
+  const kernel = createInwardKernel();
+  let active = 0;
+  let peak = 0;
+  let calls = 0;
+  let releaseFirst: (() => void) | null = null;
+
+  await kernel.init({
+    storage,
+    deviceId: 'dev-mutex',
+    initialDbFactory: () => createEmptyDB(),
+    persistDebounceMs: 800,
+    syncDebounceMs: 3000,
+    syncTransport: {
+      getStateKey: () => 'server:mutex',
+      isAutoSyncEnabled: () => true,
+      async exchange(req) {
+        calls++;
+        peak = Math.max(peak, ++active);
+        try {
+          if (calls === 1) {
+            await new Promise<void>((resolve) => {
+              releaseFirst = resolve;
+            });
+          }
+          return {
+            cursor: { generation: 'g1', revision: calls },
+            fullSync: !req.cursor,
+            delta: { since: 0, serverTime: 1000 * calls, nodes: [], propertyDefs: [] },
+          };
+        } finally {
+          active--;
+        }
+      },
+    },
+  });
+
+  try {
+    kernel.nodes.ensureRoot('TriggerDebounce');
+    // Start manual sync immediately while 3s debounce timer is pending
+    const manual = kernel.sync.syncNow();
+    while (!releaseFirst) await new Promise((r) => setImmediate(r));
+
+    // Debounce fires while manual sync is still in flight -> must coalesce, never run concurrently
+    t.mock.timers.tick(3000);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(active, 1);
+    assert.equal(calls, 1);
+
+    releaseFirst();
+    await manual;
+    assert.equal(peak, 1);
+    assert.equal(calls, 2);
+  } finally {
+    await kernel.dispose();
+  }
+});
+
+test('09: failed sync retries after delay and recovers without leaking timers on dispose', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_700_000_000_000 });
+  const storage = new MemoryStorageAdapter();
+  const kernel = createInwardKernel();
+  let attempts = 0;
+  let shouldFail = true;
+  const errors: string[] = [];
+
+  await kernel.init({
+    storage,
+    deviceId: 'dev-retry-sync',
+    initialDbFactory: () => createEmptyDB(),
+    persistDebounceMs: 800,
+    syncDebounceMs: 3000,
+    syncRetryDelayMs: 5000,
+    maxSyncRetries: 2,
+    syncTransport: {
+      getStateKey: () => 'server:retry',
+      isAutoSyncEnabled: () => true,
+      async exchange(req) {
+        attempts++;
+        if (shouldFail) throw new Error('network down');
+        return {
+          cursor: { generation: 'g1', revision: 1 },
+          fullSync: !req.cursor,
+          delta: { since: 0, serverTime: 3000, nodes: [], propertyDefs: [] },
+        };
+      },
+    },
+  });
+  kernel.events.on('sync:error', ({ error }) => errors.push(error));
+
+  try {
+    kernel.nodes.ensureRoot('RetryPage');
+    t.mock.timers.tick(3000);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(attempts, 1);
+    assert.deepEqual(errors, ['network down']);
+
+    // Retry fires after 5000ms and succeeds
+    shouldFail = false;
+    t.mock.timers.tick(5000);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(attempts, 2);
+    assert.equal(kernel.sync.getPendingOutboxCount(), 0);
+
+    // Trigger another failure then dispose immediately -> retry timer must be cancelled
+    shouldFail = true;
+    kernel.nodes.ensureRoot('AfterDispose');
+    t.mock.timers.tick(3000);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(attempts, 3);
+    await kernel.dispose();
+
+    t.mock.timers.tick(20_000);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(attempts, 3);
+  } finally {
+    await kernel.dispose();
+  }
+});

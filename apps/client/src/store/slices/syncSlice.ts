@@ -1,4 +1,3 @@
-import { getTodayDateString } from '@inward/core';
 import {
   clientKernel,
   createClientSyncTransport,
@@ -12,10 +11,6 @@ import {
   saveSyncConfig,
   syncConfigEpoch,
 } from '../../utils/syncClient';
-import {
-  ensureDefaultSystemViewsInDb,
-  pruneEmptyPastJournalsInDb,
-} from './kernelHelpers';
 import type { StoreGet, StoreSet, SyncSliceActions, SyncSliceState } from './types';
 
 export function createInitialSyncState(): SyncSliceState {
@@ -67,35 +62,6 @@ export function createSyncSlice(set: StoreSet, get: StoreGet): SyncSliceState & 
           if (!res) {
             throw new Error(syncErrorMsg || '同步失败');
           }
-          if (res.changedLocal) {
-            const todayStr = getTodayDateString();
-            const latestState = get();
-            const protectedIds =
-              latestState.viewMode === 'page' && latestState.activePageId
-                ? new Set([latestState.activePageId])
-                : undefined;
-
-            clientKernel.nodes.ensureJournal(todayStr, {
-              source: 'sync',
-              recordHistory: false,
-              triggerSync: false,
-            });
-            clientKernel.tx(
-              'sync:postProcess',
-              (curDb, ctx) => {
-                const withViews = ensureDefaultSystemViewsInDb(curDb, ctx.now);
-                return pruneEmptyPastJournalsInDb(withViews, todayStr, ctx.now, protectedIds);
-              },
-              { source: 'sync', recordHistory: false, triggerSync: false },
-            );
-          }
-          const updatedCfg: SyncConfig = { ...loadSyncConfig(), lastSyncedAt: Date.now() };
-          saveSyncConfig(updatedCfg);
-          set({
-            db: clientKernel.getDB(),
-            syncConfig: updatedCfg,
-            syncStatus: 'synced',
-          });
           if (showFeedback) {
             get().showToast(getLastClientSyncSummary());
           }
