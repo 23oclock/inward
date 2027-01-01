@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   type SyncDelta,
+  MemoryStorageAdapter,
   applySyncDelta,
   computeDeltaSince,
   createChildNode,
@@ -14,6 +15,7 @@ import {
   moveNodeToTarget,
   updateNodeContent,
 } from '@inward/core';
+import { createInwardKernel } from '@inward/kernel';
 import { createSyncServer } from './server.ts';
 
 test('01: legacy timestamp pull misses an offline edit uploaded after B advanced', async t => {
@@ -512,4 +514,71 @@ test('05b: concurrent move of same node at identical timestamp converges over /a
   assert.equal(finalB.delta.nodes.length, 0);
   assert.equal(finalA.cursor.revision, cursorA.revision);
   assert.equal(finalB.cursor.revision, cursorB.revision);
+});
+
+test('07: two kernels converge on 01 late offline edit via /api/sync/v3', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1700000000000 });
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'inward-07-v3-'));
+  const srv = createSyncServer({ port: 0, host: '127.0.0.1', dataDir, token: '' });
+  const { port } = await srv.start();
+  const kernels: Array<ReturnType<typeof createInwardKernel>> = [];
+  t.after(async () => {
+    for (const k of kernels) await k.dispose();
+    await srv.stop();
+    await fs.rm(dataDir, { recursive: true, force: true });
+  });
+
+  const makeKernel = async (deviceId: string) => {
+    const storage = new MemoryStorageAdapter();
+    const k = createInwardKernel();
+    await k.init({
+      storage,
+      deviceId,
+      initialDbFactory: () => createEmptyDB(),
+      syncDebounceMs: -1,
+      syncTransport: {
+        getStateKey: () => `http://127.0.0.1:${port}/01`,
+        async exchange(req) {
+          const res = await fetch(`http://127.0.0.1:${port}/api/sync/v3`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ spaceId: '01-late', cursor: req.cursor, delta: req.delta }),
+          });
+          assert.equal(res.status, 200);
+          return (await res.json()) as {
+            cursor: { generation: string; revision: number };
+            fullSync: boolean;
+            delta: SyncDelta;
+          };
+        },
+      },
+    });
+    kernels.push(k);
+    return k;
+  };
+
+  const a = await makeKernel('A');
+  const b = await makeKernel('B');
+  const root = a.nodes.ensureRoot('Shared').node;
+  const childId = root.children[0];
+  await a.sync.syncNow();
+  await b.sync.syncNow();
+
+  // t=1000: A edits offline
+  t.mock.timers.tick(1000);
+  a.nodes.updateContent(childId, 'A offline edit');
+
+  // t=11000: B advances cursor
+  t.mock.timers.tick(10_000);
+  const bOther = b.nodes.ensureRoot('Other').node;
+  b.nodes.updateContent(bOther.children[0], 'B edit');
+  await b.sync.syncNow();
+
+  // t=12000: A uploads late, then B pulls
+  t.mock.timers.tick(1000);
+  await a.sync.syncNow();
+  await b.sync.syncNow();
+
+  assert.equal(b.getNode(childId)?.content, 'A offline edit');
+  assert.equal(a.getNode(bOther.children[0])?.content, 'B edit');
 });

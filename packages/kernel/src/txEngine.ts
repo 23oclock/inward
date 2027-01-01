@@ -200,6 +200,7 @@ export class TxEngine {
           localVersion: initSync.localVersion,
           outbox: { ...initSync.outbox },
           cursors: { ...initSync.cursors },
+          ...(initSync.outboxAcks ? { outboxAcks: { ...initSync.outboxAcks } } : {}),
         }
       : { localVersion: 0, outbox: {}, cursors: {} };
   }
@@ -554,6 +555,26 @@ export class TxEngine {
       localVersion: this.syncState.localVersion,
       outbox: { ...this.syncState.outbox },
       cursors: { ...this.syncState.cursors },
+      ...(this.syncState.outboxAcks ? { outboxAcks: { ...this.syncState.outboxAcks } } : {}),
+    };
+  }
+
+  setSyncState(state: LocalSyncState): void {
+    this.syncState = {
+      localVersion: state.localVersion,
+      outbox: { ...state.outbox },
+      cursors: { ...state.cursors },
+      ...(state.outboxAcks ? { outboxAcks: { ...state.outboxAcks } } : {}),
+    };
+    this.schedulePersist();
+  }
+
+  restoreSyncState(state: LocalSyncState): void {
+    this.syncState = {
+      localVersion: state.localVersion,
+      outbox: { ...state.outbox },
+      cursors: { ...state.cursors },
+      ...(state.outboxAcks ? { outboxAcks: { ...state.outboxAcks } } : {}),
     };
   }
 

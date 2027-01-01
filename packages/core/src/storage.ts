@@ -16,6 +16,7 @@ export interface LocalSyncState {
   localVersion: number;
   outbox: Record<string, OutboxEntry>;
   cursors: Record<string, SyncCursorState>;
+  outboxAcks?: Record<string, number>;
 }
 
 export interface StorageAdapter {

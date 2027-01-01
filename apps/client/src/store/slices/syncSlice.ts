@@ -1,10 +1,16 @@
 import { getTodayDateString } from '@inward/core';
-import { clientKernel, isKernelInitialized } from '../../kernel/clientKernel';
+import {
+  clientKernel,
+  createClientSyncTransport,
+  getLastClientSyncSummary,
+  isKernelInitialized,
+} from '../../kernel/clientKernel';
 import {
   type SyncConfig,
   executeSync,
   loadSyncConfig,
   saveSyncConfig,
+  syncConfigEpoch,
 } from '../../utils/syncClient';
 import {
   ensureDefaultSystemViewsInDb,
@@ -26,6 +32,9 @@ export function createSyncSlice(set: StoreSet, get: StoreGet): SyncSliceState & 
 
     updateSyncConfig: (next) => {
       saveSyncConfig(next);
+      if (isKernelInitialized()) {
+        clientKernel.sync.setTransport(createClientSyncTransport(clientKernel));
+      }
       set({ syncConfig: next, lastSyncError: null });
     },
 
@@ -37,47 +46,69 @@ export function createSyncSlice(set: StoreSet, get: StoreGet): SyncSliceState & 
         return;
       }
       if (state.syncStatus === 'syncing') return;
+      const startEpoch = syncConfigEpoch(cfg);
       set({ syncStatus: 'syncing', lastSyncError: null });
       try {
-        const currentDb = isKernelInitialized() ? clientKernel.getDB() : state.db;
-        const res = await executeSync(currentDb, cfg);
-        const updatedCfg: SyncConfig = { ...cfg, lastSyncedAt: res.syncedAt };
-        saveSyncConfig(updatedCfg);
-
-        if (res.changedLocal && isKernelInitialized()) {
-          clientKernel.sync.applyRemoteDB(res.db);
-          const todayStr = getTodayDateString();
-          const latestState = get();
-          const protectedIds =
-            latestState.viewMode === 'page' && latestState.activePageId
-              ? new Set([latestState.activePageId])
-              : undefined;
-
-          clientKernel.nodes.ensureJournal(todayStr, {
-            source: 'sync',
-            recordHistory: false,
-            triggerSync: false,
+        if (isKernelInitialized()) {
+          let syncErrorMsg: string | null = null;
+          const offError = clientKernel.events.once('sync:error', ({ error }) => {
+            syncErrorMsg = error;
           });
-          clientKernel.tx(
-            'sync:postProcess',
-            (curDb, ctx) => {
-              const withViews = ensureDefaultSystemViewsInDb(curDb, ctx.now);
-              return pruneEmptyPastJournalsInDb(withViews, todayStr, ctx.now, protectedIds);
-            },
-            { source: 'sync', recordHistory: false, triggerSync: false },
-          );
+          let res;
+          try {
+            res = await clientKernel.sync.syncNow();
+          } finally {
+            offError.dispose();
+          }
+          if (syncConfigEpoch(loadSyncConfig()) !== startEpoch) {
+            set({ syncStatus: 'idle' });
+            return;
+          }
+          if (!res) {
+            throw new Error(syncErrorMsg || '同步失败');
+          }
+          if (res.changedLocal) {
+            const todayStr = getTodayDateString();
+            const latestState = get();
+            const protectedIds =
+              latestState.viewMode === 'page' && latestState.activePageId
+                ? new Set([latestState.activePageId])
+                : undefined;
 
+            clientKernel.nodes.ensureJournal(todayStr, {
+              source: 'sync',
+              recordHistory: false,
+              triggerSync: false,
+            });
+            clientKernel.tx(
+              'sync:postProcess',
+              (curDb, ctx) => {
+                const withViews = ensureDefaultSystemViewsInDb(curDb, ctx.now);
+                return pruneEmptyPastJournalsInDb(withViews, todayStr, ctx.now, protectedIds);
+              },
+              { source: 'sync', recordHistory: false, triggerSync: false },
+            );
+          }
+          const updatedCfg: SyncConfig = { ...loadSyncConfig(), lastSyncedAt: Date.now() };
+          saveSyncConfig(updatedCfg);
           set({
             db: clientKernel.getDB(),
             syncConfig: updatedCfg,
             syncStatus: 'synced',
           });
-        } else {
-          set({
-            syncConfig: updatedCfg,
-            syncStatus: 'synced',
-          });
+          if (showFeedback) {
+            get().showToast(getLastClientSyncSummary());
+          }
+          return;
         }
+
+        const res = await executeSync(state.db, cfg);
+        const updatedCfg: SyncConfig = { ...cfg, lastSyncedAt: Date.now() };
+        saveSyncConfig(updatedCfg);
+        set({
+          syncConfig: updatedCfg,
+          syncStatus: 'synced',
+        });
         if (showFeedback) {
           get().showToast(res.summary);
         }

@@ -1,5 +1,7 @@
 import {
   type InwardDB,
+  type LocalSyncState,
+  type SyncCursorState,
   type SyncDelta,
   applySyncDelta,
   collectReferencedAssetIds,
@@ -183,6 +185,107 @@ function encodeBasicAuth(user: string, pass: string): string {
 
 function normalizeUrl(url: string): string {
   return url.trim().replace(/\/+$/, '');
+}
+
+export function syncStateKey(config: SyncConfig): string {
+  return `server:${normalizeUrl(config.serverUrl)}:${config.spaceId.trim() || 'default'}`;
+}
+
+export function syncConfigEpoch(config: SyncConfig): string {
+  return JSON.stringify([
+    config.provider,
+    normalizeUrl(config.serverUrl),
+    config.spaceId.trim() || 'default',
+    config.token,
+    normalizeUrl(config.webdavUrl),
+    config.webdavUsername,
+    config.webdavPassword,
+    config.webdavFilename.trim(),
+  ]);
+}
+
+export async function exchangeSync(
+  request: {
+    stateKey: string;
+    cursor?: SyncCursorState;
+    delta: SyncDelta;
+    fullSync: boolean;
+    localVersion: number;
+    outbox: LocalSyncState['outbox'];
+  },
+  config: SyncConfig,
+  localDb: InwardDB,
+): Promise<{
+  cursor: SyncCursorState;
+  fullSync: boolean;
+  delta: SyncDelta;
+  syncedAt: number;
+  summary: string;
+}> {
+  if (config.provider !== 'sync-server') {
+    throw new Error('版本化协议仅支持 Inward 同步服务器');
+  }
+  const base = normalizeUrl(config.serverUrl);
+  if (!base) throw new Error('未配置同步服务器地址');
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (config.token.trim()) {
+    headers.Authorization = `Bearer ${config.token.trim()}`;
+  }
+  const spaceId = config.spaceId.trim() || 'default';
+  const res = await smartFetch(`${base}/api/sync/v3`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      spaceId,
+      ...(request.cursor ? { cursor: request.cursor } : {}),
+      delta: request.delta,
+    }),
+  });
+  if (!res.ok) {
+    let msg = `同步失败 (HTTP ${res.status})`;
+    try {
+      const errBody = (await res.json()) as { error?: string };
+      if (errBody.error) msg = errBody.error;
+    } catch {
+      // ignore
+    }
+    throw new Error(msg);
+  }
+  const body = (await res.json()) as {
+    ok?: boolean;
+    protocolVersion?: number;
+    spaceId?: string;
+    cursor?: SyncCursorState;
+    fullSync?: boolean;
+    delta?: SyncDelta;
+  };
+  if (
+    !body.ok ||
+    body.protocolVersion !== 3 ||
+    body.spaceId !== spaceId ||
+    !body.cursor ||
+    typeof body.cursor.generation !== 'string' ||
+    !Number.isSafeInteger(body.cursor.revision) ||
+    !body.delta
+  ) {
+    throw new Error('服务端返回无效的 v3 同步响应');
+  }
+  const merged = applySyncDelta(localDb, body.delta);
+  const assetResult = await syncPendingAssets(merged.db, config);
+  const assetSuffix =
+    assetResult.uploaded > 0 ? `，上传 ${assetResult.uploaded} 张图片` : '';
+  return {
+    cursor: body.cursor,
+    fullSync: Boolean(body.fullSync),
+    delta: body.delta,
+    syncedAt: body.delta.serverTime || Date.now(),
+    summary:
+      merged.mergedCount > 0
+        ? `已同步，合入 ${merged.mergedCount} 条远端更新${assetSuffix}`
+        : assetResult.uploaded > 0
+          ? `已同步${assetSuffix}`
+          : '已是最新',
+  };
 }
 
 export async function testSyncConnection(

@@ -63,6 +63,7 @@ import {
   type InwardClipboardPayload,
   type InwardDB,
   type InwardNode,
+  type LocalSyncState,
   type MergeResult,
   type NodeOperationResult,
   type NodeViewConfig,
@@ -86,6 +87,7 @@ import type {
   NodeService,
   QueryService,
   SchemaService,
+  SyncExchangeRequest,
   SyncService,
   SyncTransport,
   TrashService,
@@ -551,16 +553,233 @@ export function createSyncService(
   initialTransport?: SyncTransport,
 ): SyncService {
   let transport: SyncTransport | undefined = initialTransport;
+  let transportEpoch = 0;
   let lastSyncAt = 0;
+  let inFlight: Promise<MergeResult | null> | null = null;
+  let queued = false;
+
+  const mergeResponseDelta = (delta: SyncDelta): MergeResult => {
+    const remoteMax = Math.max(
+      delta.serverTime ?? 0,
+      maxUpdatedAtInNodes(delta.nodes ?? []),
+    );
+    if (remoteMax > 0) {
+      hlc.receive(remoteMax);
+    }
+
+    let result: MergeResult = {
+      db: txEngine.getDB(),
+      changedLocal: false,
+      changedRemote: false,
+      mergedCount: 0,
+    };
+
+    txEngine.tx(
+      'sync:applyDelta',
+      (db, ctx) => {
+        result = applySyncDelta(db, delta, ctx);
+        return result.db;
+      },
+      { source: 'sync', recordHistory: false, triggerSync: false },
+    );
+
+    return result;
+  };
+
+  const buildUploadDelta = (state: LocalSyncState, stateKey: string, fullSync: boolean): SyncDelta => {
+    if (fullSync) {
+      return computeDeltaSince(txEngine.getDB(), 0, hlc.now());
+    }
+    const ackedVersion = state.outboxAcks?.[stateKey] ?? 0;
+    const keys = Object.keys(state.outbox).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const nodes: InwardNode[] = [];
+    const propertyDefs: PropertyDef[] = [];
+    for (const key of keys) {
+      const entry = state.outbox[key];
+      if (!entry || entry.version <= ackedVersion) continue;
+      if (entry.kind === 'node') {
+        nodes.push(entry.value as InwardNode);
+      } else {
+        propertyDefs.push(entry.value as PropertyDef);
+      }
+    }
+    return {
+      since: 0,
+      serverTime: hlc.now(),
+      nodes,
+      propertyDefs,
+    };
+  };
+
+  const runOneRound = async (): Promise<MergeResult | null> => {
+    const current = transport;
+    const startEpoch = transportEpoch;
+    if (!current) return null;
+
+    try {
+      if (current.exchange) {
+        await txEngine.flushPersist();
+        if (startEpoch !== transportEpoch || transport !== current) return null;
+
+        const stateKey = current.getStateKey?.() ?? 'default';
+        const initialState = txEngine.getSyncState();
+        const initialCursor = initialState.cursors[stateKey];
+        const firstRequest: SyncExchangeRequest = {
+          stateKey,
+          cursor: initialCursor,
+          delta: buildUploadDelta(initialState, stateKey, !initialCursor),
+          fullSync: !initialCursor,
+          localVersion: initialState.localVersion,
+          outbox: initialState.outbox,
+        };
+
+        let response = await current.exchange(firstRequest);
+        if (
+          startEpoch !== transportEpoch ||
+          transport !== current ||
+          (current.getStateKey?.() ?? 'default') !== stateKey
+        ) {
+          return null;
+        }
+
+        let merged = mergeResponseDelta(response.delta);
+        let ackLocalVersion = initialState.localVersion;
+        let ackOutbox = initialState.outbox;
+
+        if (response.fullSync && initialCursor) {
+          const midState = txEngine.getSyncState();
+          ackLocalVersion = midState.localVersion;
+          ackOutbox = midState.outbox;
+          response = await current.exchange({
+            stateKey,
+            cursor: response.cursor,
+            delta: buildUploadDelta(midState, stateKey, true),
+            fullSync: true,
+            localVersion: midState.localVersion,
+            outbox: midState.outbox,
+          });
+          if (
+            startEpoch !== transportEpoch ||
+            transport !== current ||
+            (current.getStateKey?.() ?? 'default') !== stateKey
+          ) {
+            return null;
+          }
+          const finalMerge = mergeResponseDelta(response.delta);
+          merged = {
+            db: finalMerge.db,
+            changedLocal: merged.changedLocal || finalMerge.changedLocal,
+            changedRemote: merged.changedRemote || finalMerge.changedRemote,
+            mergedCount: merged.mergedCount + finalMerge.mergedCount,
+          };
+        }
+
+        const previousState = txEngine.getSyncState();
+        const nextCursors = { ...previousState.cursors, [stateKey]: response.cursor };
+        const nextAcks = { ...(previousState.outboxAcks ?? {}), [stateKey]: ackLocalVersion };
+        const nextOutbox = { ...previousState.outbox };
+        const scopes = Object.keys(nextCursors);
+        for (const [key, sent] of Object.entries(ackOutbox)) {
+          const currentEntry = nextOutbox[key];
+          if (
+            currentEntry &&
+            currentEntry.version <= sent.version &&
+            scopes.every((scope) => (nextAcks[scope] ?? -1) >= sent.version)
+          ) {
+            delete nextOutbox[key];
+          }
+        }
+
+        const nextState: LocalSyncState = {
+          localVersion: previousState.localVersion,
+          outbox: nextOutbox,
+          cursors: nextCursors,
+          outboxAcks: nextAcks,
+        };
+        txEngine.setSyncState(nextState);
+
+        try {
+          await txEngine.flushPersist();
+        } catch (persistErr) {
+          const currentAfterFail = txEngine.getSyncState();
+          const rolledBackOutbox = { ...currentAfterFail.outbox };
+          for (const [key, entry] of Object.entries(previousState.outbox)) {
+            if (!rolledBackOutbox[key]) {
+              rolledBackOutbox[key] = entry;
+            }
+          }
+          const rolledBackCursors = { ...currentAfterFail.cursors };
+          if (previousState.cursors[stateKey]) {
+            rolledBackCursors[stateKey] = previousState.cursors[stateKey];
+          } else {
+            delete rolledBackCursors[stateKey];
+          }
+          const rolledBackAcks = { ...(currentAfterFail.outboxAcks ?? {}) };
+          if (previousState.outboxAcks && stateKey in previousState.outboxAcks) {
+            rolledBackAcks[stateKey] = previousState.outboxAcks[stateKey];
+          } else {
+            delete rolledBackAcks[stateKey];
+          }
+          txEngine.restoreSyncState({
+            localVersion: currentAfterFail.localVersion,
+            outbox: rolledBackOutbox,
+            cursors: rolledBackCursors,
+            ...(Object.keys(rolledBackAcks).length > 0 ? { outboxAcks: rolledBackAcks } : {}),
+          });
+          throw persistErr;
+        }
+
+        lastSyncAt = Math.max(lastSyncAt, response.delta.serverTime || 0);
+        events.emit('sync:completed', {
+          mergedCount: merged.mergedCount,
+          changedLocal: merged.changedLocal,
+          changedRemote: merged.changedRemote,
+        });
+        return merged;
+      }
+
+      if (!current.pull || !current.push) return null;
+      await txEngine.flushPersist();
+      const delta = await current.pull(lastSyncAt);
+      if (startEpoch !== transportEpoch || transport !== current) return null;
+      const merged = mergeResponseDelta(delta);
+
+      const pushDelta = computeDeltaSince(txEngine.getDB(), lastSyncAt, hlc.now());
+      if (pushDelta.nodes.length > 0 || pushDelta.propertyDefs.length > 0) {
+        const pushed = await current.push(pushDelta);
+        if (pushed.serverTime > 0) {
+          hlc.receive(pushed.serverTime);
+          lastSyncAt = pushed.serverTime;
+        }
+      } else if (delta.serverTime > lastSyncAt) {
+        lastSyncAt = delta.serverTime;
+      }
+
+      await txEngine.flushPersist();
+      events.emit('sync:completed', {
+        mergedCount: merged.mergedCount,
+        changedLocal: merged.changedLocal,
+        changedRemote: merged.changedRemote,
+      });
+      return merged;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      events.emit('sync:error', { error: message });
+      return null;
+    }
+  };
 
   return {
     getLastSyncAt: () => lastSyncAt,
+    isAutoSyncEnabled: () =>
+      Boolean(transport && (transport.isAutoSyncEnabled ? transport.isAutoSyncEnabled() : true)),
     getSyncState: () => txEngine.getSyncState(),
     getPendingOutboxCount: () => Object.keys(txEngine.getSyncState().outbox).length,
     takeOutboxBatch: () => txEngine.takeOutboxBatch(),
     ackOutbox: (versions) => txEngine.ackOutbox(versions),
 
     setTransport(nextTransport) {
+      transportEpoch++;
       transport = nextTransport;
     },
 
@@ -579,8 +798,8 @@ export function createSyncService(
 
       txEngine.tx(
         'sync:mergeDB',
-        (db) => {
-          result = mergeInwardDB(db, remote);
+        (db, ctx) => {
+          result = mergeInwardDB(db, remote, ctx);
           return result.db;
         },
         { source: 'sync', recordHistory: false, triggerSync: false },
@@ -596,29 +815,7 @@ export function createSyncService(
     },
 
     applyRemoteDelta(delta: SyncDelta): MergeResult {
-      const remoteMax = Math.max(
-        delta.serverTime ?? 0,
-        maxUpdatedAtInNodes(delta.nodes),
-      );
-      if (remoteMax > 0) {
-        hlc.receive(remoteMax);
-      }
-
-      let result: MergeResult = {
-        db: txEngine.getDB(),
-        changedLocal: false,
-        changedRemote: false,
-        mergedCount: 0,
-      };
-
-      txEngine.tx(
-        'sync:applyDelta',
-        (db) => {
-          result = applySyncDelta(db, delta);
-          return result.db;
-        },
-        { source: 'sync', recordHistory: false, triggerSync: false },
-      );
+      const result = mergeResponseDelta(delta);
 
       events.emit('sync:completed', {
         mergedCount: result.mergedCount,
@@ -631,31 +828,22 @@ export function createSyncService(
 
     async syncNow(): Promise<MergeResult | null> {
       if (!transport) return null;
-      try {
-        const delta = await transport.pull(lastSyncAt);
-        const merged = this.applyRemoteDelta(delta);
-
-        const pushDelta = computeDeltaSince(
-          txEngine.getDB(),
-          lastSyncAt,
-          hlc.now(),
-        );
-        if (pushDelta.nodes.length > 0 || pushDelta.propertyDefs.length > 0) {
-          const pushed = await transport.push(pushDelta);
-          if (pushed.serverTime > 0) {
-            hlc.receive(pushed.serverTime);
-            lastSyncAt = pushed.serverTime;
-          }
-        } else if (delta.serverTime > lastSyncAt) {
-          lastSyncAt = delta.serverTime;
-        }
-
-        return merged;
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        events.emit('sync:error', { error: message });
-        return null;
+      if (inFlight) {
+        queued = true;
+        return inFlight;
       }
+      const runLoop = async (): Promise<MergeResult | null> => {
+        let lastResult: MergeResult | null = null;
+        do {
+          queued = false;
+          lastResult = await runOneRound();
+        } while (queued);
+        return lastResult;
+      };
+      inFlight = runLoop().finally(() => {
+        inFlight = null;
+      });
+      return inFlight;
     },
   };
 }

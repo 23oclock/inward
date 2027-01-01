@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   MemoryStorageAdapter,
+  computeDeltaSince,
   createChildNode,
   createEmptyDB,
   createSeedDB,
@@ -935,4 +936,181 @@ test('06: outbox handles soft delete, in-flight delete, hard purge, undo/redo, a
   assert.equal(undoCreateEntry?.autoPruned, true);
 
   await restarted.dispose();
+});
+
+test('07: v3 exchange solves 01 late offline edit, isolates cursors per space, and rejects stale switched-space response', async () => {
+  const storage = new MemoryStorageAdapter();
+  const kernel = createInwardKernel();
+  await kernel.init({ storage, deviceId: 'dev-v3', initialDbFactory: () => createEmptyDB(), syncDebounceMs: -1 });
+
+  const { node } = kernel.nodes.ensureRoot('Shared');
+  const childId = node.children[0];
+  await kernel.flushPersist();
+
+  const requests: Array<{ stateKey: string; fullSync: boolean; cursor?: { generation: string; revision: number }; delta: { nodes: InwardNode[] } }> = [];
+  let pendingResolve: (() => void) | null = null;
+
+  kernel.sync.setTransport({
+    getStateKey: () => 'server:a',
+    async exchange(req) {
+      requests.push(req);
+      if (requests.length === 2) {
+        await new Promise<void>((resolve) => {
+          pendingResolve = resolve;
+        });
+      }
+      return {
+        cursor: { generation: 'gen-a', revision: requests.length },
+        fullSync: !req.cursor,
+        delta: { since: 0, serverTime: 5000, nodes: [], propertyDefs: [] },
+      };
+    },
+  });
+
+  // First sync on space A
+  await kernel.sync.syncNow();
+  assert.equal(storage.getSyncState()?.cursors['server:a']?.generation, 'gen-a');
+  assert.equal(Object.keys(storage.getSyncState()?.outbox ?? {}).length, 0);
+
+  // Edit locally, start sync on space A, and switch to space B mid-flight
+  kernel.nodes.updateContent(childId, 'edited on A');
+  const staleSync = kernel.sync.syncNow();
+  while (!pendingResolve) await new Promise((r) => setTimeout(r, 1));
+
+  kernel.sync.setTransport({
+    getStateKey: () => 'server:b',
+    async exchange(req) {
+      return {
+        cursor: { generation: 'gen-b', revision: 1 },
+        fullSync: !req.cursor,
+        delta: { since: 0, serverTime: 6000, nodes: [], propertyDefs: [] },
+      };
+    },
+  });
+  pendingResolve();
+  await staleSync;
+
+  // Stale space-A response must be discarded: space-A cursor stays at rev 1, outbox still has 'edited on A'
+  assert.equal(storage.getSyncState()?.cursors['server:a']?.revision, 1);
+  assert.equal((storage.getSyncState()?.outbox[`node:${childId}`]?.value as InwardNode).content, 'edited on A');
+
+  // Sync on space B isolates cursor to 'server:b' and retains outbox for space A
+  await kernel.sync.syncNow();
+  assert.equal(storage.getSyncState()?.cursors['server:b']?.generation, 'gen-b');
+  assert.ok(storage.getSyncState()?.outbox[`node:${childId}`]);
+
+  await kernel.dispose();
+});
+
+test('07: concurrent syncNow calls coalesce into a single follow-up round', async () => {
+  const storage = new MemoryStorageAdapter();
+  const kernel = createInwardKernel();
+  await kernel.init({ storage, deviceId: 'dev-coalesce', initialDbFactory: () => createEmptyDB(), syncDebounceMs: -1 });
+
+  let calls = 0;
+  let releaseFirst: (() => void) | null = null;
+  kernel.sync.setTransport({
+    getStateKey: () => 'space:1',
+    async exchange(req) {
+      calls++;
+      if (calls === 1) {
+        await new Promise<void>((resolve) => {
+          releaseFirst = resolve;
+        });
+      }
+      return {
+        cursor: { generation: 'g1', revision: calls },
+        fullSync: !req.cursor,
+        delta: { since: 0, serverTime: 1000 * calls, nodes: [], propertyDefs: [] },
+      };
+    },
+  });
+
+  const p1 = kernel.sync.syncNow();
+  while (!releaseFirst) await new Promise((r) => setTimeout(r, 1));
+  const p2 = kernel.sync.syncNow();
+  const p3 = kernel.sync.syncNow();
+  releaseFirst();
+  await Promise.all([p1, p2, p3]);
+  assert.equal(calls, 2);
+  await kernel.dispose();
+});
+
+test('07: generation change runs bidirectional full sync preserving unconfirmed local edits', async () => {
+  const storage = new MemoryStorageAdapter();
+  const local = ensureRootNode(createEmptyDB(), 'LocalPage').db;
+  await storage.save(local, {
+    localVersion: 0,
+    outbox: {},
+    cursors: { 'server:space': { generation: 'old-gen', revision: 5 } },
+    outboxAcks: { 'server:space': 0 },
+  });
+
+  const kernel = createInwardKernel();
+  await kernel.init({ storage, deviceId: 'dev-gen', syncDebounceMs: -1 });
+
+  const requests: Array<{ fullSync: boolean; delta: { nodes: InwardNode[] } }> = [];
+  kernel.sync.setTransport({
+    getStateKey: () => 'server:space',
+    async exchange(req) {
+      requests.push(req);
+      return {
+        cursor: { generation: 'new-gen', revision: requests.length },
+        fullSync: requests.length === 1,
+        delta: { since: 0, serverTime: 200, nodes: [], propertyDefs: [] },
+      };
+    },
+  });
+
+  await kernel.sync.syncNow();
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].fullSync, true);
+  assert.ok(requests[1].delta.nodes.some((n) => n.content === 'LocalPage'));
+  assert.equal(storage.getSyncState()?.cursors['server:space']?.generation, 'new-gen');
+  await kernel.dispose();
+});
+
+test('07: local persist failure rolls back cursor and outbox without skipping remote updates', async () => {
+  const storage = new MemoryStorageAdapter();
+  let failSave = false;
+  const origSave = storage.save.bind(storage);
+  storage.save = async (db, syncState) => {
+    if (failSave) throw new Error('disk full');
+    return origSave(db, syncState);
+  };
+
+  const kernel = createInwardKernel();
+  await kernel.init({ storage, deviceId: 'dev-rollback', initialDbFactory: () => createEmptyDB(), syncDebounceMs: -1 });
+  const { node } = kernel.nodes.ensureRoot('Page');
+  const childId = node.children[0];
+  await kernel.flushPersist();
+
+  const remoteNode: InwardNode = {
+    ...kernel.getNode(childId)!,
+    content: 'remote v1',
+    updatedAt: kernel.hlc.now() + 5000,
+  };
+  kernel.sync.setTransport({
+    getStateKey: () => 'server:rb',
+    async exchange() {
+      return {
+        cursor: { generation: 'gen-rb', revision: 3 },
+        fullSync: true,
+        delta: { since: 0, serverTime: 5000, nodes: [remoteNode], propertyDefs: [] },
+      };
+    },
+  });
+
+  failSave = true;
+  const res = await kernel.sync.syncNow();
+  assert.equal(res, null);
+  assert.equal(kernel.sync.getSyncState().cursors['server:rb'], undefined);
+  assert.ok(kernel.sync.getSyncState().outbox[`node:${childId}`]);
+
+  failSave = false;
+  const res2 = await kernel.sync.syncNow();
+  assert.ok(res2);
+  assert.equal(kernel.getNode(childId)?.content, 'remote v1');
+  assert.equal(storage.getSyncState()?.cursors['server:rb']?.revision, 3);
+  await kernel.dispose();
 });

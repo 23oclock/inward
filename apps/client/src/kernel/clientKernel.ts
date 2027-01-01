@@ -21,7 +21,14 @@ import {
 import '../plugins/slotTypes';
 import { BUILTIN_PLUGINS } from '../plugins/builtin';
 import { createAdaptiveStorageAdapter } from '../utils/nativeStorage';
-import { executeSync, loadSyncConfig, saveSyncConfig } from '../utils/syncClient';
+import {
+  exchangeSync,
+  executeSync,
+  loadSyncConfig,
+  saveSyncConfig,
+  syncConfigEpoch,
+  syncStateKey,
+} from '../utils/syncClient';
 
 const DEVICE_ID_STORAGE_KEY = 'inward_device_id_v1';
 const SAFE_MODE_STORAGE_KEY = 'inward_safe_mode';
@@ -30,6 +37,12 @@ let kernelInitialized = false;
 let kernelInitPromise: Promise<void> | null = null;
 const EMPTY_DB_FALLBACK: InwardDB = createEmptyDB();
 const EMPTY_SLOT_LIST: readonly never[] = [];
+let clientTransportEpoch = 0;
+let lastClientSyncSummary = '已是最新';
+
+export function getLastClientSyncSummary(): string {
+  return lastClientSyncSummary;
+}
 
 /**
  * Singleton headless microkernel instance for the client.
@@ -89,13 +102,23 @@ export function getOrCreateDeviceId(): string {
  * Adapts `syncClient.ts` (`executeSync`) to the kernel's `SyncTransport` interface.
  */
 export function createClientSyncTransport(kernel: InwardKernel = clientKernel): SyncTransport {
-  return {
+  const cfgAtCreation = loadSyncConfig();
+  const transportEpoch = ++clientTransportEpoch;
+  const transport: SyncTransport = {
+    getStateKey() {
+      return syncStateKey(loadSyncConfig());
+    },
+    isAutoSyncEnabled() {
+      const cfg = loadSyncConfig();
+      return cfg.provider !== 'none' && cfg.autoSync;
+    },
     async pull(since: number) {
       const cfg = loadSyncConfig();
       if (cfg.provider === 'none') {
         return { since, nodes: [], propertyDefs: [], serverTime: since };
       }
       const res = await executeSync(kernel.getDB(), cfg);
+      lastClientSyncSummary = res.summary;
       if (res.syncedAt > 0) {
         saveSyncConfig({ ...cfg, lastSyncedAt: res.syncedAt });
       }
@@ -113,6 +136,26 @@ export function createClientSyncTransport(kernel: InwardKernel = clientKernel): 
       };
     },
   };
+  if (cfgAtCreation.provider === 'sync-server') {
+    transport.exchange = async (request) => {
+      const cfg = loadSyncConfig();
+      const epoch = syncConfigEpoch(cfg);
+      if (request.stateKey !== syncStateKey(cfg)) {
+        throw new Error('同步目标已切换，已丢弃旧目标的请求');
+      }
+      const response = await exchangeSync(request, cfg, kernel.getDB());
+      if (clientTransportEpoch !== transportEpoch || syncConfigEpoch(loadSyncConfig()) !== epoch) {
+        throw new Error('同步配置已切换，已丢弃旧配置的响应');
+      }
+      lastClientSyncSummary = response.summary;
+      return {
+        cursor: response.cursor,
+        fullSync: response.fullSync,
+        delta: response.delta,
+      };
+    };
+  }
+  return transport;
 }
 
 export interface InitClientKernelOptions {

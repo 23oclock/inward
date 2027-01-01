@@ -18,6 +18,7 @@ import type {
   SearchResult,
   SelectOption,
   StorageAdapter,
+  SyncCursorState,
   SyncDelta,
   TableGroup,
   TableRow,
@@ -169,9 +170,27 @@ export interface CommandDefinition<TArgs = unknown> {
   run: (ctx: CommandContext, args: TArgs) => void | Promise<void>;
 }
 
+export interface SyncExchangeRequest {
+  stateKey: string;
+  cursor?: SyncCursorState;
+  delta: SyncDelta;
+  fullSync: boolean;
+  localVersion: number;
+  outbox: LocalSyncState['outbox'];
+}
+
+export interface SyncExchangeResponse {
+  cursor: SyncCursorState;
+  fullSync: boolean;
+  delta: SyncDelta;
+}
+
 export interface SyncTransport {
-  pull(since: number): Promise<SyncDelta>;
-  push(delta: SyncDelta): Promise<{ serverTime: number; accepted?: boolean }>;
+  exchange?(request: SyncExchangeRequest): Promise<SyncExchangeResponse>;
+  getStateKey?(): string;
+  isAutoSyncEnabled?(): boolean;
+  pull?(since: number): Promise<SyncDelta>;
+  push?(delta: SyncDelta): Promise<{ serverTime: number; accepted?: boolean }>;
 }
 
 export interface Migration {
@@ -341,6 +360,7 @@ export interface OutboxAckResult {
 
 export interface SyncService {
   getLastSyncAt(): number;
+  isAutoSyncEnabled(): boolean;
   getSyncState(): LocalSyncState;
   getPendingOutboxCount(): number;
   takeOutboxBatch(): OutboxBatch;

@@ -1,5 +1,5 @@
 # 开发进度
 
-- 已完成 00–06。06 在 `packages/core/src/storage.ts` 扩展 `LocalSyncState` 与 `StorageAdapter`，在 `TxEngine` 复用 `TxRecord` 补丁维护带 `localVersion` 的本地待发队列与版本校验确认（`takeOutboxBatch`/`ackOutbox`），覆盖撤销/重做/可同步插件写入及硬删墓碑，并在 SQLite（`sync_state` 表 + Rust 单事务）与 IndexedDB（单事务写入 `primary_v2` + `sync_state_v1`）原子落盘。
-- 复测 `npm test` 83 项、`npm run build`（`check:arch` 97 文件）及 `cargo test --locked`（Rust SQLite 事务回滚与重开）全部通过。未验证项：Tauri 桌面/Android 真机重启。
-- 下一项为 [07 接入新协议](RELIABILITY_ROADMAP.md)。`stash@{0}`（`Inward after 05 - unfinished sync, storage and UI work`）保持未动，待按项择优复用。
+- 已完成 00–07。07 将 `/api/sync/v3` 核心状态机直接收进 Kernel `SyncService`：按服务地址/空间/世代隔离游标、响应与最新本地状态合并并与游标/待发确认原子落盘（失败自动回滚不跳更新）、同步期间新请求合并为下一轮、切换空间/配置拒绝旧响应、新设备或世代失效触发双向全量对账；`syncClient.ts` 新增 `exchangeSync`、`syncSlice.ts` 改为薄转发层。
+- 复测 `npm test` 88 项（含 01 晚到场景双 Kernel + `/api/sync/v3` 端到端收敛）及 `npm run build` 全部通过。未验证项：真实桌面/移动端联网同步实操。
+- 下一项为 [08 灰度与恢复](RELIABILITY_ROADMAP.md)。`stash@{0}` 保持未动。
