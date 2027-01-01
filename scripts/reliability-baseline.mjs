@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { createEmptyDB, MemoryStorageAdapter } from '@inward/core';
 import { createInwardKernel } from '@inward/kernel';
 
-const operations = ['edit', 'move', 'backlinks', 'tag', 'save'];
+const operations = ['edit', 'move', 'backlinks', 'tag', 'save', 'shallowCopy', 'idbSerialize'];
 const size = Number(process.argv[2]);
 const operation = process.argv[3];
 if (!size) {
@@ -74,16 +74,28 @@ let sqlite;
 try {
   if (operation === 'save') sqlite = await sqliteStorage(dir, initial);
   const storage = sqlite?.storage ?? new MemoryStorageAdapter();
-  // Keep object identity with the seeded adapter snapshot.
-  storage.load = async () => null;
-  await kernel.init({ storage, deviceId: 'bench', initialDbFactory: () => initial, persistDebounceMs: 600000 });
+  // Keep object identity with the seeded adapter snapshot; for save, mark DB as already persisted.
+  storage.load = async () => (sqlite ? initial : null);
+  await kernel.init({ storage, deviceId: 'bench', initialDbFactory: () => initial, persistDebounceMs: 600000, syncDebounceMs: -1 });
   const edit = i => kernel.nodes.updateContent('n102', 'edit ' + i);
+  let lastSink = 0;
   const actions = {
     edit,
     move: i => kernel.tree.moveToTarget('n2', i % 2 ? 'n0' : 'n1', 'inside'),
     backlinks: () => kernel.query.getBacklinks('n0'),
     tag: () => kernel.query.getNodesByTag('bench'),
     save: () => kernel.flushPersist(),
+    shallowCopy: i => {
+      const db = kernel.getDB();
+      const copied = { ...db.nodes, n102: { ...db.nodes.n102, content: 'copy ' + i } };
+      lastSink ^= copied.n102.content.length;
+      return copied;
+    },
+    idbSerialize: () => {
+      const raw = JSON.stringify(kernel.getDB());
+      lastSink ^= raw.length;
+      return raw;
+    },
   };
   const samples = [];
   for (let i = 0; i < 35; i++) {
