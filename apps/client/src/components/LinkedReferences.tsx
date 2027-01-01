@@ -5,6 +5,7 @@ import {
   getNodeDisplayTitle,
   parseTodoPrefix,
 } from '@inward/core';
+import { clientKernel, isKernelInitialized } from '../kernel/clientKernel';
 import { useInwardStore } from '../store/useInwardStore';
 import { RichInlineContent } from './RichInlineContent';
 
@@ -22,7 +23,10 @@ export const LinkedReferences: React.FC<LinkedReferencesProps> = ({ pageId }) =>
     setCollapsed(true);
   }, [pageId]);
 
-  const groups = useMemo(() => getLinkedReferences(db, pageId), [db, pageId]);
+  const groups = useMemo(
+    () => (isKernelInitialized() ? clientKernel.query.getLinkedReferences(pageId) : getLinkedReferences(db, pageId)),
+    [db, pageId],
+  );
   const totalCount = groups.reduce((acc, g) => acc + g.items.length, 0);
 
   if (totalCount === 0) return null;

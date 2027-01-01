@@ -1,5 +1,5 @@
 # 开发进度
 
-- 已完成 00–11。11 在 `TxEngine` 新增 `affectedNodeIds` 候选集差异计算（`diffNodesSubset`）与 `verifyDiff` 全库对照校验，覆盖单节点编辑/属性/元数据/折叠与 `moveToTarget` 子树移动（含跨页占位子节点与子树 `rootId` 改写），其余命令保留全量路径；同时 `NodeService` 统一透传 `PureCtx`。
-- 复测 `npm test` 96 项及 `npm run build` 全部通过。
-- 下一项为 [12 增量写入与查询](RELIABILITY_ROADMAP.md)。`stash@{0}` 保持未动。
+- 已完成 00–12。12 在 `storage.ts` 扩展 `StorageChanges`，`TxEngine` 在防抖窗口内合并待写补丁（保留首次 `before` 与最终 `after`，首次写入仍走全量），`TauriSqliteStorageAdapter` 在非冷启动时仅消费变更 ID；`QueryService.getLinkedReferences` 与 `LinkedReferences.tsx` 接入 `DerivedIndexes` 反向链接索引，120 步随机操作验证增量索引与全量重建一致。
+- 复测 `npm test` 99 项及 `npm run build` 全部通过。
+- 下一项为 [13 复测与决策](RELIABILITY_ROADMAP.md)。`stash@{0}` 保持未动。

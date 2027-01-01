@@ -7,6 +7,7 @@ import {
   createEmptyDB,
   createSeedDB,
   ensureRootNode,
+  getLinkedReferences as coreGetLinkedReferences,
   toggleNodeTodo,
   updateNodeContent,
   type InwardDB,
@@ -1472,6 +1473,150 @@ test('11: candidate-scoped diff matches full diff across edits, moves, rename, d
         ),
       /Diff scope mismatch/,
     );
+  } finally {
+    await kernel.dispose();
+  }
+});
+
+test('12: debounce window coalesces patches and passes only changed IDs after initial full save', async () => {
+  const storage = new MemoryStorageAdapter();
+  const recordedChanges: Array<import('@inward/core').StorageChanges | undefined> = [];
+  let failNext = false;
+  const origSave = storage.save.bind(storage);
+  storage.save = async (db, syncState, changes) => {
+    recordedChanges.push(changes);
+    if (failNext) throw new Error('disk full');
+    return origSave(db, syncState, changes);
+  };
+
+  const kernel = createInwardKernel();
+  await kernel.init({
+    storage,
+    deviceId: 'dev-inc',
+    initialDbFactory: () => createEmptyDB(),
+    persistDebounceMs: 5000,
+    syncDebounceMs: -1,
+  });
+
+  try {
+    const p1 = kernel.nodes.ensureRoot('Page1').node;
+    const p2 = kernel.nodes.ensureRoot('Page2').node;
+    const c1 = p1.children[0];
+    kernel.nodes.updateContent(c1, 'v1');
+    kernel.nodes.updateContent(c1, 'v2');
+
+    // First save must pass changes=undefined (full initial save)
+    await kernel.flushPersist();
+    assert.equal(recordedChanges.length, 1);
+    assert.equal(recordedChanges[0], undefined);
+
+    // Subsequent edits coalesce and pass exact changed node IDs
+    kernel.nodes.updateContent(c1, 'v3');
+    kernel.nodes.updateContent(c1, 'v4');
+    const prop = kernel.schema.createPropertyDef({ name: 'Score', type: 'number' });
+
+    failNext = true;
+    await assert.rejects(kernel.flushPersist(), /disk full/);
+
+    // Retry retains all pending IDs from failed save
+    failNext = false;
+    await kernel.flushPersist();
+    const lastChange = recordedChanges[recordedChanges.length - 1];
+    assert.ok(lastChange);
+    assert.deepEqual(lastChange.nodeIds, [c1]);
+    assert.deepEqual(lastChange.propertyDefIds, [prop.id]);
+    assert.equal(lastChange.nodeIds.includes(p2.id), false);
+  } finally {
+    await kernel.dispose();
+  }
+});
+
+test('12: randomized operations keep DerivedIndexes identical to full rebuild and backlinks match core', async () => {
+  const storage = new MemoryStorageAdapter();
+  const kernel = createInwardKernel();
+  await kernel.init({
+    storage,
+    deviceId: 'dev-rand-idx',
+    initialDbFactory: () => createEmptyDB(),
+    syncDebounceMs: -1,
+  });
+
+  try {
+    let seed = 1337;
+    const nextRand = () => {
+      seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
+      return seed;
+    };
+    const rootIds: string[] = [];
+    const blockIds: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      const r = kernel.nodes.ensureRoot(`Root${i}`).node;
+      rootIds.push(r.id);
+      blockIds.push(r.children[0]);
+    }
+
+    for (let step = 0; step < 120; step++) {
+      const op = nextRand() % 7;
+      const rId = rootIds[nextRand() % rootIds.length];
+      const bId = blockIds[nextRand() % blockIds.length];
+      if (op === 0) {
+        const res = kernel.nodes.createChild(rId, null, `Note ${step} [[Root${step % 4}]] #t${step % 3}`);
+        if (res.nodeId) blockIds.push(res.nodeId);
+      } else if (op === 1) {
+        kernel.nodes.updateContent(bId, `Edited ${step} [[Root${(step + 1) % 4}]] #t${step % 3}`);
+      } else if (op === 2) {
+        const target = rootIds[nextRand() % rootIds.length];
+        kernel.tree.moveToTarget(bId, target, 'inside');
+      } else if (op === 3) {
+        kernel.nodes.ensureJournal(`2026-06-0${(step % 5) + 1}`);
+      } else if (op === 4) {
+        kernel.trash.deleteNode(bId);
+      } else if (op === 5) {
+        kernel.trash.restoreNode(bId);
+      } else {
+        if (kernel.canUndo()) kernel.undo();
+      }
+    }
+
+    const db = kernel.getDB();
+    const fresh = new (await import('./indexes.ts')).DerivedIndexes();
+    fresh.rebuild(db);
+
+    const normalizeGroups = (groups: ReturnType<typeof coreGetLinkedReferences>) =>
+      groups.map((g) => ({
+        ...g,
+        items: [...g.items].sort((a, b) => a.node.id.localeCompare(b.node.id)),
+      }));
+
+    for (const rId of rootIds) {
+      const title = db.nodes[rId]?.content ?? '';
+      assert.deepEqual(
+        [...kernel.indexes.getBacklinkIds(title)].sort(),
+        [...fresh.getBacklinkIds(title)].sort(),
+      );
+      assert.deepEqual(
+        normalizeGroups(kernel.query.getLinkedReferences(rId)),
+        normalizeGroups(coreGetLinkedReferences(db, rId)),
+      );
+    }
+    for (const tag of ['t0', 't1', 't2']) {
+      assert.deepEqual(
+        [...kernel.indexes.getTagNodeIds(tag)].sort(),
+        [...fresh.getTagNodeIds(tag)].sort(),
+      );
+    }
+    for (let d = 1; d <= 5; d++) {
+      assert.equal(
+        kernel.indexes.getJournalId(`2026-06-0${d}`),
+        fresh.getJournalId(`2026-06-0${d}`),
+      );
+    }
+    for (const q of ['edited', 'note', 'root0']) {
+      assert.deepEqual(
+        kernel.indexes.searchTokens(q).sort(),
+        fresh.searchTokens(q).sort(),
+      );
+    }
   } finally {
     await kernel.dispose();
   }

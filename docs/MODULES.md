@@ -6,7 +6,7 @@
 
 | 功能 | 入口 |
 |---|---|
-| 模型与存储接口 | types.ts、storage.ts 的 StorageAdapter / LocalSyncState / OutboxEntry |
+| 模型与存储接口 | types.ts、storage.ts 的 StorageAdapter / LocalSyncState / OutboxEntry / StorageChanges |
 | 正文与大纲 | domains/node/root.ts 的 updateNodeContent、domains/tree/outline.ts |
 | 引用、搜索、回收站 | domains/graph/ 下的 refs.ts、search.ts、trash.ts |
 | 属性、标签、视图 | domains/schema/properties.ts、domains/schema/tags.ts、domains/query/viewEngine.ts |
@@ -31,7 +31,7 @@
 | 启动与订阅 | App.tsx、kernel/clientKernel.ts、store/useInwardStore.ts |
 | 编辑、选择、导航 | store/slices/ 下的 documentActionsSlice.ts、selectionSlice.ts、navigationSlice.ts |
 | 同步 | store/slices/syncSlice.ts 的 syncNow（薄转发）→ kernel/clientKernel.ts 的 createClientSyncTransport → utils/syncClient.ts 的 exchangeSync（v3）与 executeSync（WebDAV） |
-| 存储 | utils/nativeStorage.ts 的 TauriSqliteStorageAdapter → ../src-tauri/src/storage.rs 的 commit_snapshot（含 sync_state）；adapters/indexedDbStorage.ts 的 readSnapshot 用于首次迁移与 sync_state_v1 |
+| 存储 | utils/nativeStorage.ts 的 TauriSqliteStorageAdapter（增量 StorageChanges）→ ../src-tauri/src/storage.rs 的 commit_snapshot（含 sync_state）；adapters/indexedDbStorage.ts 的 readSnapshot 用于首次迁移与 sync_state_v1 |
 | 页面与块 | components/ 下的 PageEditorView.tsx、BlockNode.tsx、LiveBlockEditor.tsx、RichInlineContent.tsx |
 | 数学输入 | utils/latexSuite.ts、plugins/builtin/latexSuitePlugin.ts |
 | 视图与属性 | components/ 下的 DataTableView.tsx、ViewToolbar.tsx、PropertyCell.tsx、TaskMetaPopover.tsx |

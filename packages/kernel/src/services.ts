@@ -15,12 +15,12 @@ import {
   ensureRootNode,
   findRootNodeByTitle,
   getAllActiveRootNodes,
+  getAncestors,
   getDefaultAllPagesView,
   getDefaultTasksView,
   getFavoritedNodes,
   getGtdTasks,
   getJournalNodes,
-  getLinkedReferences,
   getNonJournalRootNodes,
   getTagAggregationView,
   getTrashItems,
@@ -29,8 +29,9 @@ import {
   mergeInwardDB,
   mergeNodeWithPrev,
   moveNodeDown,
-  moveNodeToTarget,
   moveNodeUp,
+  moveNodeToTarget,
+  normalizeTitle,
   orgCycleGlobal,
   orgCycleNode,
   outdentNode,
@@ -63,6 +64,7 @@ import {
   type InwardClipboardPayload,
   type InwardDB,
   type InwardNode,
+  type LinkedReferenceGroup,
   type LocalSyncState,
   type MergeResult,
   type NodeOperationResult,
@@ -535,7 +537,40 @@ export function createQueryService(
       return out;
     },
 
-    getLinkedReferences: (rootId) => getLinkedReferences(txEngine.getDB(), rootId),
+    getLinkedReferences(rootId) {
+      const db = txEngine.getDB();
+      const target = db.nodes[rootId];
+      if (!target || target.deletedAt || target.parentId !== null) return [];
+
+      const targetNorm = target.normalizedTitle ?? normalizeTitle(target.content);
+      const candidateIds = indexes.getBacklinkIds(targetNorm);
+      const groups = new Map<string, LinkedReferenceGroup>();
+
+      for (const id of candidateIds) {
+        const node = db.nodes[id];
+        if (!node || node.deletedAt || node.parentId === null) continue;
+        if (node.rootId === rootId) continue;
+        if (!node.refs.includes(targetNorm)) continue;
+
+        const sourceRoot = db.nodes[node.rootId];
+        if (!sourceRoot || sourceRoot.deletedAt) continue;
+
+        let group = groups.get(sourceRoot.id);
+        if (!group) {
+          group = { sourceRoot, items: [] };
+          groups.set(sourceRoot.id, group);
+        }
+        const blockAncestors = getAncestors(db, node.id).filter((a) => a.parentId !== null);
+        group.items.push({
+          node,
+          ancestors: blockAncestors,
+        });
+      }
+
+      return Array.from(groups.values()).sort(
+        (a, b) => b.sourceRoot.updatedAt - a.sourceRoot.updatedAt,
+      );
+    },
 
     getNodesByTag(tag) {
       const db = txEngine.getDB();

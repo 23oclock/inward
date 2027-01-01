@@ -605,3 +605,30 @@ test('10: client kernel consolidates moveToTarget, pasteSubtrees, batchDelete, a
     await kernel.dispose();
   }
 });
+
+test('12: TauriSqliteStorageAdapter uses incremental StorageChanges only after initial save', async () => {
+  const { db, node } = ensureRootNode(createEmptyDB(), 'SQLite Incremental');
+  const c1 = node.children[0];
+  const { db: db2, focusNodeId: c2 } = (() => {
+    const r = ensureRootNode(db, 'Other');
+    return { db: r.db, focusNodeId: r.node.children[0] };
+  })();
+  assert.ok(c2);
+
+  const writtenIds: string[][] = [];
+  const storage = new TauriSqliteStorageAdapter({
+    open: async () => ({ execute: async () => {}, select: async <T>() => [] as T }),
+    commit: async (batch) => {
+      writtenIds.push(batch.nodes.map((n) => n.id));
+    },
+  });
+
+  // Cold save (lastSaved === null) must write all nodes even if changes is passed
+  await storage.save(db2, undefined, { nodeIds: [c1], propertyDefIds: [] });
+  assert.equal(writtenIds[0].length, Object.keys(db2.nodes).length);
+
+  // Subsequent save with changes only inspects & writes the specified changed IDs
+  const db3 = updateNodeContent(db2, c1, 'incremental edit');
+  await storage.save(db3, undefined, { nodeIds: [c1], propertyDefIds: [] });
+  assert.deepEqual(writtenIds[1], [c1]);
+});

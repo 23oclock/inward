@@ -9,6 +9,7 @@ import {
   type PropertyDef,
   type PureCtx,
   type StorageAdapter,
+  type StorageChanges,
 } from '@inward/core';
 import type { HybridLogicalClock } from './hlc.ts';
 import type { DerivedIndexes } from './indexes.ts';
@@ -36,6 +37,7 @@ export interface TxEngineOptions {
   events: TypedEventBus<KernelEvents>;
   storage: StorageAdapter;
   syncState?: LocalSyncState;
+  hasPersistedInitial?: boolean;
   persistDebounceMs?: number;
   syncDebounceMs?: number;
   onSyncTrigger?: () => Promise<void>;
@@ -224,6 +226,15 @@ export class TxEngine {
   private disposed = false;
   private txCounter = 0;
   private syncState: LocalSyncState;
+  private hasPersistedOnce: boolean;
+  private readonly pendingNodePatches = new Map<
+    string,
+    { before: InwardNode | undefined; after: InwardNode | undefined; version: number }
+  >();
+  private readonly pendingDefPatches = new Map<
+    string,
+    { before: PropertyDef | undefined; after: PropertyDef | undefined; version: number }
+  >();
 
   constructor(options: TxEngineOptions) {
     this.db = options.initialDb;
@@ -236,6 +247,7 @@ export class TxEngine {
     this.onSyncTrigger = options.onSyncTrigger;
     this.clock = options.clock ?? (() => Date.now());
     this.verifyDiff = Boolean(options.verifyDiff);
+    this.hasPersistedOnce = Boolean(options.hasPersistedInitial);
     const initSync = options.syncState;
     this.syncState = initSync
       ? {
@@ -755,7 +767,22 @@ export class TxEngine {
     // Wait for this caller's target. Later edits can share the next snapshot.
     const target = this.editVersion;
     while (this.committedVersion < target) {
-      this.writing ??= this.writeSnapshot(this.db, this.editVersion, this.syncState);
+      if (!this.writing) {
+        const version = this.editVersion;
+        let changes: StorageChanges | undefined;
+        if (this.hasPersistedOnce) {
+          const nodeIds: string[] = [];
+          for (const [id, entry] of this.pendingNodePatches.entries()) {
+            if (entry.version <= version) nodeIds.push(id);
+          }
+          const propertyDefIds: string[] = [];
+          for (const [id, entry] of this.pendingDefPatches.entries()) {
+            if (entry.version <= version) propertyDefIds.push(id);
+          }
+          changes = { nodeIds, propertyDefIds };
+        }
+        this.writing = this.writeSnapshot(this.db, version, this.syncState, changes);
+      }
       await this.writing;
     }
   }
@@ -764,15 +791,23 @@ export class TxEngine {
     snapshot: InwardDB,
     version: number,
     syncState: LocalSyncState,
+    changes?: StorageChanges,
   ): Promise<void> {
     // Install the shared promise before invoking even a synchronous adapter.
     await Promise.resolve();
     try {
-      await this.storage.save(snapshot, syncState);
+      await this.storage.save(snapshot, syncState, changes);
     } catch (error) {
       this.writing = null;
       this.events.emit('persist:error', { error });
       throw error;
+    }
+    this.hasPersistedOnce = true;
+    for (const [id, entry] of this.pendingNodePatches.entries()) {
+      if (entry.version <= version) this.pendingNodePatches.delete(id);
+    }
+    for (const [id, entry] of this.pendingDefPatches.entries()) {
+      if (entry.version <= version) this.pendingDefPatches.delete(id);
     }
     this.committedVersion = version;
     this.writing = null;
@@ -850,7 +885,7 @@ export class TxEngine {
     emitApplied = true,
   ): void {
     this.indexes.applyPatches(tx.patches, this.db);
-    this.schedulePersist();
+    this.schedulePersist(tx);
 
     for (const patch of tx.patches) {
       const listeners = this.nodeListeners.get(patch.nodeId);
@@ -873,8 +908,36 @@ export class TxEngine {
     }
   }
 
-  private schedulePersist(): void {
+  private schedulePersist(tx?: TxRecord): void {
     this.editVersion++;
+    if (tx) {
+      for (const patch of tx.patches) {
+        const prev = this.pendingNodePatches.get(patch.nodeId);
+        if (prev) {
+          prev.after = patch.after;
+          prev.version = this.editVersion;
+        } else {
+          this.pendingNodePatches.set(patch.nodeId, {
+            before: patch.before,
+            after: patch.after,
+            version: this.editVersion,
+          });
+        }
+      }
+      for (const pp of tx.propertyDefPatches) {
+        const prev = this.pendingDefPatches.get(pp.id);
+        if (prev) {
+          prev.after = pp.after;
+          prev.version = this.editVersion;
+        } else {
+          this.pendingDefPatches.set(pp.id, {
+            before: pp.before,
+            after: pp.after,
+            version: this.editVersion,
+          });
+        }
+      }
+    }
     if (this.disposed) return;
     if (this.persistTimer !== null) {
       clearTimeout(this.persistTimer);

@@ -19,10 +19,15 @@ export interface LocalSyncState {
   outboxAcks?: Record<string, number>;
 }
 
+export interface StorageChanges {
+  nodeIds: string[];
+  propertyDefIds: string[];
+}
+
 export interface StorageAdapter {
   load(): Promise<InwardDB | null>;
   getSyncState?(): LocalSyncState | undefined;
-  save(db: InwardDB, syncState?: LocalSyncState): Promise<void>;
+  save(db: InwardDB, syncState?: LocalSyncState, changes?: StorageChanges): Promise<void>;
 }
 
 export class MemoryStorageAdapter implements StorageAdapter {

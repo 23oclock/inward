@@ -5,6 +5,7 @@ import {
   type LocalSyncState,
   type PropertyDef,
   type StorageAdapter,
+  type StorageChanges,
   collectReferencedAssetIds,
   exportAllToMarkdownBundle,
   normalizeInwardDB,
@@ -179,7 +180,11 @@ export class TauriSqliteStorageAdapter implements StorageAdapter {
     return this.lastSaved;
   }
 
-  async save(data: InwardDB, syncState?: LocalSyncState): Promise<void> {
+  async save(
+    data: InwardDB,
+    syncState?: LocalSyncState,
+    changes?: StorageChanges,
+  ): Promise<void> {
     await this.getDb();
     const prev = this.lastSaved;
     const batch: SnapshotBatch = {
@@ -189,19 +194,42 @@ export class TauriSqliteStorageAdapter implements StorageAdapter {
       deleteDefinitions: [],
       ...(syncState !== undefined ? { syncState: JSON.stringify(syncState) } : {}),
     };
-    for (const [id, node] of Object.entries(data.nodes)) {
-      if (prev?.nodes[id] === node) continue;
-      const { rootId, parentId, updatedAt, deletedAt } = node;
-      batch.nodes.push({ id, rootId, parentId, updatedAt, deletedAt, payload: JSON.stringify(node) });
-    }
-    for (const id of Object.keys(prev?.nodes ?? {})) {
-      if (!(id in data.nodes)) batch.deleteNodes.push(id);
-    }
-    for (const [id, def] of Object.entries(data.propertyDefs)) {
-      if (prev?.propertyDefs[id] !== def) batch.definitions.push([id, JSON.stringify(def)]);
-    }
-    for (const id of Object.keys(prev?.propertyDefs ?? {})) {
-      if (!(id in data.propertyDefs)) batch.deleteDefinitions.push(id);
+    const useIncremental = Boolean(changes && prev !== null);
+    if (useIncremental && changes && prev) {
+      for (const id of changes.nodeIds) {
+        const node = data.nodes[id];
+        if (!node) {
+          if (id in prev.nodes) batch.deleteNodes.push(id);
+          continue;
+        }
+        if (prev.nodes[id] === node) continue;
+        const { rootId, parentId, updatedAt, deletedAt } = node;
+        batch.nodes.push({ id, rootId, parentId, updatedAt, deletedAt, payload: JSON.stringify(node) });
+      }
+      for (const id of changes.propertyDefIds) {
+        const def = data.propertyDefs[id];
+        if (!def) {
+          if (id in prev.propertyDefs) batch.deleteDefinitions.push(id);
+          continue;
+        }
+        if (prev.propertyDefs[id] === def) continue;
+        batch.definitions.push([id, JSON.stringify(def)]);
+      }
+    } else {
+      for (const [id, node] of Object.entries(data.nodes)) {
+        if (prev?.nodes[id] === node) continue;
+        const { rootId, parentId, updatedAt, deletedAt } = node;
+        batch.nodes.push({ id, rootId, parentId, updatedAt, deletedAt, payload: JSON.stringify(node) });
+      }
+      for (const id of Object.keys(prev?.nodes ?? {})) {
+        if (!(id in data.nodes)) batch.deleteNodes.push(id);
+      }
+      for (const [id, def] of Object.entries(data.propertyDefs)) {
+        if (prev?.propertyDefs[id] !== def) batch.definitions.push([id, JSON.stringify(def)]);
+      }
+      for (const id of Object.keys(prev?.propertyDefs ?? {})) {
+        if (!(id in data.propertyDefs)) batch.deleteDefinitions.push(id);
+      }
     }
     await this.commit(batch);
     this.lastSaved = data;
