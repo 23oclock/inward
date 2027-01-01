@@ -8,6 +8,7 @@ import {
   applySyncDelta,
   computeDeltaSince,
   createChildNode,
+  createPropertyDef,
   createEmptyDB,
   ensureRootNode,
   updateNodeContent,
@@ -308,4 +309,105 @@ test('04: failed replacement keeps the last cached database readable', async t =
   assert.equal(delta.nodes.find(node => node.id === seeded.node.children[0])?.content, '');
   assert.equal((await fs.stat(filePath)).isDirectory(), true);
   assert.equal((await fs.readdir(dataDir)).some(name => name.endsWith('.tmp')), false);
+});
+
+test('05: revision protocol tracks records, legacy writes, restart, and v2 backup', async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'inward-05-revisions-'));
+  const seeded = ensureRootNode(createEmptyDB(), 'Legacy space');
+  const filePath = path.join(dataDir, 'versioned.json');
+  await fs.writeFile(filePath, JSON.stringify(seeded.db));
+  let srv = createSyncServer({ port: 0, host: '127.0.0.1', dataDir, token: '' });
+  let { port } = await srv.start();
+  t.after(async () => {
+    await srv.stop();
+    await fs.rm(dataDir, { recursive: true, force: true });
+  });
+  const postV3 = (body: object) => fetch(`http://127.0.0.1:${port}/api/sync/v3`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ spaceId: 'versioned', ...body }),
+  });
+  const fullResponse = await postV3({ delta: computeDeltaSince(seeded.db, 0) });
+  assert.equal(fullResponse.status, 200);
+  const full = await fullResponse.json() as {
+    cursor: { generation: string; revision: number };
+    fullSync: boolean;
+    delta: SyncDelta;
+  };
+  assert.equal(full.fullSync, true);
+  assert.ok(full.delta.nodes.some(node => node.id === seeded.node.id));
+  assert.equal(await fs.readFile(`${filePath}.v2.bak`, 'utf8'), JSON.stringify(seeded.db));
+
+  const changed = updateNodeContent(seeded.db, seeded.node.children[0], 'Updated at same logical time', {
+    now: seeded.db.nodes[seeded.node.children[0]].updatedAt + 100,
+  });
+  const withProperty = createPropertyDef(changed, { id: 'prop_test', name: '测试属性', type: 'text' }, {
+    now: seeded.db.nodes[seeded.node.children[0]].updatedAt + 100,
+  }).db;
+  const withTombstone = {
+    ...withProperty,
+    nodes: {
+      ...withProperty.nodes,
+      [seeded.node.children[0]]: {
+        ...withProperty.nodes[seeded.node.children[0]],
+        deletedAt: seeded.db.nodes[seeded.node.children[0]].updatedAt + 150,
+        updatedAt: seeded.db.nodes[seeded.node.children[0]].updatedAt + 150,
+      },
+    },
+  };
+  const upload = await postV3({ cursor: full.cursor, delta: computeDeltaSince(withTombstone, 0) });
+  const uploaded = await upload.json() as {
+    cursor: { generation: string; revision: number }; delta: SyncDelta;
+  };
+  assert.equal(uploaded.cursor.revision, full.cursor.revision + 1);
+  assert.ok(uploaded.delta.nodes.some(node => node.id === seeded.node.children[0] && node.content === 'Updated at same logical time'));
+  assert.ok(uploaded.delta.nodes.some(node => node.id === seeded.node.children[0] && node.deletedAt));
+  assert.ok(uploaded.delta.propertyDefs.some(def => def.id === 'prop_test'));
+
+  const duplicate = await postV3({ cursor: uploaded.cursor, delta: computeDeltaSince(withTombstone, 0) });
+  const duplicateBody = await duplicate.json() as { cursor: { revision: number }; delta: SyncDelta };
+  assert.equal(duplicateBody.cursor.revision, uploaded.cursor.revision);
+  assert.equal(duplicateBody.delta.nodes.length, 0);
+  assert.equal(duplicateBody.delta.propertyDefs.length, 0);
+
+  const legacyChanged = updateNodeContent(withProperty, seeded.node.id, 'Old client update', {
+    now: seeded.db.nodes[seeded.node.children[0]].updatedAt + 200,
+  });
+  const legacyResponse = await fetch(`http://127.0.0.1:${port}/api/sync`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ spaceId: 'versioned', since: 0, delta: computeDeltaSince(legacyChanged, 0) }),
+  });
+  assert.equal(legacyResponse.status, 200);
+  const afterLegacyResponse = await postV3({ cursor: uploaded.cursor });
+  const afterLegacy = await afterLegacyResponse.json() as {
+    cursor: { generation: string; revision: number }; delta: SyncDelta;
+  };
+  assert.equal(afterLegacy.cursor.revision, uploaded.cursor.revision + 1);
+  assert.equal(afterLegacy.delta.nodes.find(node => node.id === seeded.node.id)?.content, 'Old client update');
+
+  await srv.stop();
+  srv = createSyncServer({ port: 0, host: '127.0.0.1', dataDir, token: '' });
+  port = (await srv.start()).port;
+  const afterRestartResponse = await postV3({ cursor: afterLegacy.cursor });
+  const afterRestart = await afterRestartResponse.json() as {
+    cursor: { generation: string; revision: number }; fullSync: boolean; delta: SyncDelta;
+  };
+  assert.equal(afterRestart.cursor.generation, full.cursor.generation);
+  assert.equal(afterRestart.cursor.revision, afterLegacy.cursor.revision);
+  assert.equal(afterRestart.fullSync, false);
+  assert.equal(afterRestart.delta.nodes.length, 0);
+
+  const freshInitResponse = await postV3({ spaceId: 'fresh', });
+  const freshInit = await freshInitResponse.json() as { cursor: { generation: string; revision: number } };
+  await srv.stop();
+  srv = createSyncServer({ port: 0, host: '127.0.0.1', dataDir, token: '' });
+  port = (await srv.start()).port;
+  const freshRestart = await postV3({ spaceId: 'fresh', cursor: freshInit.cursor });
+  const freshRestartBody = await freshRestart.json() as { fullSync: boolean; cursor: { generation: string; revision: number } };
+  assert.equal(freshRestartBody.fullSync, false);
+  assert.equal(freshRestartBody.cursor.generation, freshInit.cursor.generation);
+
+  const staleGeneration = await postV3({ cursor: { generation: 'restored-backup', revision: 999 } });
+  assert.equal((await staleGeneration.json() as { fullSync: boolean }).fullSync, true);
+  const invalidCursor = await postV3({ cursor: { generation: full.cursor.generation, revision: -1 } });
+  assert.equal(invalidCursor.status, 400);
 });

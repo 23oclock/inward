@@ -25,6 +25,20 @@ interface SyncRequestBody {
   delta?: SyncDelta;
 }
 
+interface VersionCursor { generation: string; revision: number }
+interface VersionedSyncRequestBody {
+  spaceId?: string;
+  cursor?: VersionCursor;
+  delta?: SyncDelta;
+}
+interface SpaceState {
+  generation: string;
+  revision: number;
+  db: InwardDB;
+  nodeRevisions: Record<string, number>;
+  propertyDefRevisions: Record<string, number>;
+}
+
 class SyncStorageError extends Error {}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -46,6 +60,20 @@ function isValidStoredDB(value: unknown): value is InwardDB {
     }
   }
   return true;
+}
+
+function isRevisionMap(value: unknown, revision: number): value is Record<string, number> {
+  return isRecord(value) && Object.values(value).every((n) =>
+    Number.isSafeInteger(n) && (n as number) >= 0 && (n as number) <= revision);
+}
+
+function hasRevisionEntries<T>(records: Record<string, T>, revisions: Record<string, number>): boolean {
+  return Object.keys(records).every((id) => Number.isSafeInteger(revisions[id]));
+}
+
+function changedKeys<T>(before: Record<string, T>, after: Record<string, T>): string[] {
+  return [...new Set([...Object.keys(before), ...Object.keys(after)])].filter((key) =>
+    JSON.stringify(before[key]) !== JSON.stringify(after[key]));
 }
 
 function sanitizeSpaceId(raw?: string): string {
@@ -145,7 +173,7 @@ export function createSyncServer(options: SyncServerOptions = {}): {
     options.dataDir ??
     path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../data');
   const expectedToken = (options.token ?? process.env.INWARD_SYNC_TOKEN ?? '').trim();
-  const spaces = new Map<string, InwardDB>();
+  const spaces = new Map<string, SpaceState>();
   const spaceQueues = new Map<string, Promise<void>>();
 
   async function withSpaceLock<T>(spaceId: string, operation: () => Promise<T>): Promise<T> {
@@ -162,7 +190,7 @@ export function createSyncServer(options: SyncServerOptions = {}): {
     }
   }
 
-  async function loadSpace(spaceId: string): Promise<InwardDB> {
+  async function loadSpace(spaceId: string): Promise<SpaceState> {
     const cached = spaces.get(spaceId);
     if (cached) return cached;
     const filePath = path.join(dataDir, `${spaceId}.json`);
@@ -170,7 +198,15 @@ export function createSyncServer(options: SyncServerOptions = {}): {
     try {
       raw = await fs.readFile(filePath, 'utf8');
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return createEmptyDB();
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        const empty = createEmptyDB();
+        const initial: SpaceState = {
+          generation: randomUUID(), revision: 0, db: empty,
+          nodeRevisions: {}, propertyDefRevisions: {},
+        };
+        await saveSpace(spaceId, initial);
+        return initial;
+      }
       throw new SyncStorageError(`读取同步空间失败: ${spaceId}`);
     }
     let parsed: unknown;
@@ -179,20 +215,46 @@ export function createSyncServer(options: SyncServerOptions = {}): {
     } catch {
       throw new SyncStorageError(`同步空间文件损坏: ${spaceId}`);
     }
-    if (!isValidStoredDB(parsed)) {
+    let state: SpaceState;
+    if (isValidStoredDB(parsed)) {
+      let db: InwardDB;
+      try { db = normalizeInwardDB(parsed); }
+      catch { throw new SyncStorageError(`同步空间文件格式无效: ${spaceId}`); }
+      const backupPath = `${filePath}.v2.bak`;
+      try { await fs.copyFile(filePath, backupPath, fs.constants.COPYFILE_EXCL); }
+      catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
+          throw new SyncStorageError(`备份旧同步空间失败: ${spaceId}`);
+        }
+      }
+      state = {
+        generation: randomUUID(), revision: 0, db,
+        nodeRevisions: Object.fromEntries(Object.keys(db.nodes).map((id) => [id, 0])),
+        propertyDefRevisions: Object.fromEntries(Object.keys(db.propertyDefs).map((id) => [id, 0])),
+      };
+      await saveSpace(spaceId, state);
+      return state;
+    }
+    if (!isRecord(parsed) || parsed.formatVersion !== 3 || typeof parsed.generation !== 'string' ||
+      !Number.isSafeInteger(parsed.revision) || (parsed.revision as number) < 0 ||
+      !isValidStoredDB(parsed.db) || !isRevisionMap(parsed.nodeRevisions, parsed.revision as number) ||
+      !isRevisionMap(parsed.propertyDefRevisions, parsed.revision as number) ||
+      !hasRevisionEntries(parsed.db.nodes, parsed.nodeRevisions) ||
+      !hasRevisionEntries(parsed.db.propertyDefs, parsed.propertyDefRevisions)) {
       throw new SyncStorageError(`同步空间文件版本不支持或格式无效: ${spaceId}`);
     }
-    let normalized: InwardDB;
-    try {
-      normalized = normalizeInwardDB(parsed as InwardDB);
-    } catch {
-      throw new SyncStorageError(`同步空间文件格式无效: ${spaceId}`);
-    }
-    spaces.set(spaceId, normalized);
-    return normalized;
+    state = {
+      generation: parsed.generation,
+      revision: parsed.revision as number,
+      db: parsed.db,
+      nodeRevisions: parsed.nodeRevisions,
+      propertyDefRevisions: parsed.propertyDefRevisions,
+    };
+    spaces.set(spaceId, state);
+    return state;
   }
 
-  async function saveSpace(spaceId: string, db: InwardDB): Promise<void> {
+  async function saveSpace(spaceId: string, state: SpaceState): Promise<void> {
     const filePath = path.join(dataDir, `${spaceId}.json`);
     const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
     let createdTemp = false;
@@ -201,17 +263,43 @@ export function createSyncServer(options: SyncServerOptions = {}): {
       const handle = await fs.open(tmpPath, 'wx');
       createdTemp = true;
       try {
-        await handle.writeFile(JSON.stringify(db), 'utf8');
+        await handle.writeFile(JSON.stringify({
+          formatVersion: 3,
+          generation: state.generation,
+          revision: state.revision,
+          db: state.db,
+          nodeRevisions: state.nodeRevisions,
+          propertyDefRevisions: state.propertyDefRevisions,
+        }), 'utf8');
         await handle.sync();
       } finally {
         await handle.close();
       }
       await fs.rename(tmpPath, filePath);
-      spaces.set(spaceId, db);
+      spaces.set(spaceId, state);
     } catch (err) {
       if (createdTemp) await fs.rm(tmpPath, { force: true }).catch(() => undefined);
       throw new SyncStorageError(`写入同步空间失败: ${spaceId}`);
     }
+  }
+
+  async function mergeAndCommit(spaceId: string, state: SpaceState, delta: SyncDelta): Promise<SpaceState> {
+    const merged = applySyncDelta(state.db, delta);
+    const changedNodes = changedKeys(state.db.nodes, merged.db.nodes);
+    const changedDefs = changedKeys(state.db.propertyDefs, merged.db.propertyDefs);
+    if (changedNodes.length === 0 && changedDefs.length === 0) return state;
+    const revision = state.revision + 1;
+    const next: SpaceState = {
+      ...state,
+      db: merged.db,
+      revision,
+      nodeRevisions: { ...state.nodeRevisions },
+      propertyDefRevisions: { ...state.propertyDefRevisions },
+    };
+    for (const id of changedNodes) next.nodeRevisions[id] = revision;
+    for (const id of changedDefs) next.propertyDefRevisions[id] = revision;
+    await saveSpace(spaceId, next);
+    return next;
   }
 
   function isAuthorized(req: http.IncomingMessage): boolean {
@@ -241,26 +329,49 @@ export function createSyncServer(options: SyncServerOptions = {}): {
       return;
     }
 
-    if (req.method === 'POST' && url.pathname === '/api/sync') {
+    if (req.method === 'POST' && (url.pathname === '/api/sync' || url.pathname === '/api/sync/v3')) {
       if (!isAuthorized(req)) {
         sendJson(res, 401, { ok: false, error: '同步密钥无效或未提供' });
         return;
       }
 
       try {
-        const body = (await readJsonBody(req)) as SyncRequestBody;
+        const body = (await readJsonBody(req)) as SyncRequestBody & VersionedSyncRequestBody;
         const spaceId = sanitizeSpaceId(body.spaceId);
+        if (url.pathname === '/api/sync/v3' && body.cursor !== undefined &&
+          (typeof body.cursor.generation !== 'string' || !Number.isSafeInteger(body.cursor.revision) || body.cursor.revision < 0)) {
+          sendJson(res, 400, { ok: false, error: '同步游标无效' });
+          return;
+        }
         const clientSince = typeof body.since === 'number' && body.since > 0 ? body.since : 0;
         const response = await withSpaceLock(spaceId, async () => {
-          const serverDb = await loadSpace(spaceId);
+          let state = await loadSpace(spaceId);
           const now = Date.now();
-          let nextDb = serverDb;
           if (body.delta && Array.isArray(body.delta.nodes)) {
-            const merged = applySyncDelta(serverDb, body.delta);
-            nextDb = merged.db;
-            if (merged.changedLocal) await saveSpace(spaceId, nextDb);
+            state = await mergeAndCommit(spaceId, state, body.delta);
           }
-          return { spaceId, serverTime: now, delta: computeDeltaSince(nextDb, clientSince, now) };
+          if (url.pathname === '/api/sync/v3') {
+            const supplied = body.cursor;
+            const fullSync = !supplied || supplied.generation !== state.generation || supplied.revision > state.revision;
+            const afterRevision = fullSync ? -1 : supplied.revision;
+            return {
+              spaceId,
+              protocolVersion: 3,
+              cursor: { generation: state.generation, revision: state.revision },
+              fullSync,
+              delta: {
+                since: fullSync ? 0 : supplied.revision,
+                serverTime: now,
+                nodes: Object.entries(state.db.nodes)
+                  .filter(([id]) => fullSync || (state.nodeRevisions[id] ?? 0) > afterRevision)
+                  .map(([, node]) => node),
+                propertyDefs: Object.entries(state.db.propertyDefs)
+                  .filter(([id]) => fullSync || (state.propertyDefRevisions[id] ?? 0) > afterRevision)
+                  .map(([, def]) => def),
+              } satisfies SyncDelta,
+            };
+          }
+          return { spaceId, serverTime: now, delta: computeDeltaSince(state.db, clientSince, now) };
         });
         sendJson(res, 200, {
           ok: true,
