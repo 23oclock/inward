@@ -68,3 +68,25 @@
 ### `v0.3.2`（Android 闹钟级提醒与一键电池白名单）
 - **闹钟级唤醒**：Android 提醒从 `setExactAndAllowWhileIdle` 升级为系统最高优先级的 `AlarmManager.setAlarmClock`，通知渠道升级为 `inward_task_alarms_v2`（`USAGE_ALARM` 闹钟铃声通道 + `CATEGORY_ALARM` + 震动 + 勿扰穿透）。
 - **一键后台保活**：申请 `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` 权限并在手机端 `•••` 菜单新增「后台提醒与保活」（实时显示 `已允许 / 去开启` 状态，点击直达电池优化白名单或应用详情页）。
+
+## 4. v3 架构与可靠性演进（00–15 摘要）
+
+### 4.1 Kernel 职责边界（`@inward/kernel`）
+- **单写队列与增量补丁**（`txEngine.ts`）：统一串行化定时落盘（800ms）、`flushPersist` 与 `dispose` 关闭流程，防抖窗口内合并待写补丁并仅在首次写入后向存储层传递增量 `StorageChanges`；对正文编辑、属性/元数据更新及 `moveToTarget` 启用 `affectedNodeIds` 候选集 diff（支持 `verifyDiff` 全库对照）。
+- **版本化同步与统一调度**（`services.ts`）：`SyncService` 持有 `/api/sync/v3` 完整状态机（按服务地址/空间/世代隔离游标、响应与最新本地状态合并并与待发确认原子落盘、并发请求合并、切换空间拒旧响应、世代重置双向全量对账）、3 秒防抖自动同步、指数退避重试与 `setPostSyncHook` 同步后清理。
+- **跨节点命令与增量索引**（`services.ts`、`indexes.ts`）：`moveToTarget`、`pasteSubtrees`、`batchDelete`、`restoreNode` 收拢为单事务原子命令；`DerivedIndexes` 增量维护反链、标签、日记与分词索引并驱动 `getLinkedReferences`、`LinkedReferences.tsx`。
+
+### 4.2 存储恢复与回滚流程
+- **原生 SQLite**（`nativeStorage.ts` + `storage.rs`）：`commit_snapshot` 在单 SQLite 事务内原子提交 `nodes`、`property_defs`、`inward_meta ('initialized')` 与 `sync_state ('local')`，失败自动回滚并保留旧 `lastSaved` 与 `syncState`；首次迁移保留 IndexedDB 原件。
+- **Web IndexedDB**（`indexedDbStorage.ts`）：单次 `readwrite` 事务原子写入 `primary_v2` 与 `sync_state_v1`，仅在 `tx.oncomplete` 后更新内存状态。
+- **自建同步服务端**（`apps/sync-server/src/server.ts`）：按空间串行化锁、唯一临时文件 `fsync` + `rename` 原子替换、失败保留缓存与原文件；v2 升级前保留 `.v2.bak`。
+
+### 4.3 同步协议兼容矩阵
+| 客户端 / 服务端 | 协议路径 | 增量依据 | 游标与并发保护 | 备注 |
+| --- | --- | --- | --- | --- |
+| v3 客户端 ↔ v3 服务端 | `POST /api/sync/v3` | `LocalSyncState` 本地版本待发队列 + 服务端单调 `revision` | 空间 `generation` + `revision` 隔离；字段级 LWW + 对称全序平局裁决 | 推荐路径，支持服务端备份换代自动全量收敛 |
+| 旧 v2 客户端 ↔ v3 服务端 | `POST /api/sync` | `since` 时间戳窗口 | 旧写入同样推进服务端 `revision`，兼容混用 | 仍受旧客户端墙钟时间窗口限制 |
+| WebDAV 客户端 | `GET / PUT` 整文件 | 整库 `mergeInwardDB` | 无服务端锁/revision，独立按文件 LWW | 不套用自建服务端 v3 保证 |
+
+### 4.4 性能复测结论（1 万 / 10 万节点）
+- 详见 [RELIABILITY_BASELINE.md](RELIABILITY_BASELINE.md)：10 万节点下 SQLite 单节点保存 P95 从 138.65 ms 降至 **8.78 ms**（仅扫描 2 条），普通编辑 P50 从 166.12 ms 降至 **69.50 ms**（其中 52.32 ms / 75.3% 为 V8 10 万键字典浅复制）。1 万节点内编辑与 IndexedDB（序列化 P95 15.74 ms）均流畅；数万节点以上重度库优先推荐原生 SQLite。

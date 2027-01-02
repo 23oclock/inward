@@ -118,3 +118,31 @@ test('client rejects direct @inward/core write imports while allowing read-only 
   );
   assert.deepEqual(kernelBridgeAllowed, []);
 });
+
+test('core and kernel reject Node I/O imports', () => {
+  const coreNode = checkFileContent(
+    'packages/core/src/badNode.ts',
+    "import fs from 'node:fs/promises';\nimport { DatabaseSync } from 'node:sqlite';\n",
+  );
+  assert.equal(coreNode.length, 2);
+
+  const kernelNode = checkFileContent(
+    'packages/kernel/src/badNode.ts',
+    "import http from 'node:http';\n",
+  );
+  assert.equal(kernelNode.length, 1);
+});
+
+test('sync-server rejects UI/DOM/client imports while allowing core and node:http/fs', () => {
+  const bad = checkFileContent(
+    'apps/sync-server/src/bad.ts',
+    "import React from 'react';\nimport { foo } from 'apps/client/src/App';\nconst x = window.location;\n",
+  );
+  assert.equal(bad.length, 3);
+
+  const ok = checkFileContent(
+    'apps/sync-server/src/ok.ts',
+    "import http from 'node:http';\nimport fs from 'node:fs/promises';\nimport { applySyncDelta } from '@inward/core';\n",
+  );
+  assert.deepEqual(ok, []);
+});

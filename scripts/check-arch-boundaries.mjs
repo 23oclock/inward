@@ -5,6 +5,13 @@ import { fileURLToPath } from 'node:url';
 const CODE_EXTENSIONS = new Set(['.ts', '.tsx', '.mts', '.mjs']);
 const TEST_FILE_RE = /\.(test|spec)\.(ts|tsx|mts|mjs)$/;
 
+const RUNTIME_AGNOSTIC_FORBIDDEN_IMPORTS = [
+  { test: (s) => s === 'node:fs' || s.startsWith('node:fs/'), label: 'node:fs' },
+  { test: (s) => s === 'node:http' || s === 'node:https', label: 'node:http(s)' },
+  { test: (s) => s === 'node:sqlite', label: 'node:sqlite' },
+  { test: (s) => s === 'node:child_process', label: 'node:child_process' },
+];
+
 const CORE_FORBIDDEN_IMPORTS = [
   { test: (s) => s === '@inward/kernel' || s.startsWith('@inward/kernel/'), label: '@inward/kernel' },
   { test: (s) => /packages\/kernel(\/|$)/.test(s), label: 'packages/kernel' },
@@ -16,11 +23,23 @@ const CORE_FORBIDDEN_IMPORTS = [
   { test: (s) => s.startsWith('@tauri-apps/'), label: '@tauri-apps/*' },
   { test: (s) => s === 'katex' || s.startsWith('katex/'), label: 'katex' },
   { test: (s) => s === 'lucide-react' || s.startsWith('lucide-react/'), label: 'lucide-react' },
+  ...RUNTIME_AGNOSTIC_FORBIDDEN_IMPORTS,
 ];
 
 const KERNEL_FORBIDDEN_IMPORTS = CORE_FORBIDDEN_IMPORTS.filter(
   (r) => r.label !== '@inward/kernel' && r.label !== 'packages/kernel',
 );
+
+const SYNC_SERVER_FORBIDDEN_IMPORTS = [
+  { test: (s) => /(^|\/)apps\/client(\/|$)/.test(s), label: 'apps/client/*' },
+  { test: (s) => s === 'react' || s.startsWith('react/'), label: 'react' },
+  { test: (s) => s === 'react-dom' || s.startsWith('react-dom/'), label: 'react-dom' },
+  { test: (s) => s === 'zustand' || s.startsWith('zustand/'), label: 'zustand' },
+  { test: (s) => s.startsWith('@codemirror/'), label: '@codemirror/*' },
+  { test: (s) => s.startsWith('@tauri-apps/'), label: '@tauri-apps/*' },
+  { test: (s) => s === 'katex' || s.startsWith('katex/'), label: 'katex' },
+  { test: (s) => s === 'lucide-react' || s.startsWith('lucide-react/'), label: 'lucide-react' },
+];
 
 const DOM_GLOBAL_PATTERNS = [
   { re: /\b(indexedDB|localStorage|sessionStorage)\b/g, label: 'Browser storage global' },
@@ -210,6 +229,7 @@ function getLayer(relPath) {
   if (norm.startsWith('packages/core/src/')) return 'core';
   if (norm.startsWith('packages/kernel/src/')) return 'kernel';
   if (norm.startsWith('apps/client/src/')) return 'client';
+  if (norm.startsWith('apps/sync-server/src/')) return 'sync-server';
   return null;
 }
 
@@ -223,8 +243,13 @@ export function checkFileContent(relPath, content) {
   const violations = [];
   const imports = extractImportSpecifiers(content);
 
-  if (layer === 'core' || layer === 'kernel') {
-    const forbidden = layer === 'core' ? CORE_FORBIDDEN_IMPORTS : KERNEL_FORBIDDEN_IMPORTS;
+  if (layer === 'core' || layer === 'kernel' || layer === 'sync-server') {
+    const forbidden =
+      layer === 'core'
+        ? CORE_FORBIDDEN_IMPORTS
+        : layer === 'kernel'
+          ? KERNEL_FORBIDDEN_IMPORTS
+          : SYNC_SERVER_FORBIDDEN_IMPORTS;
     for (const { specifier, line } of imports) {
       for (const rule of forbidden) {
         if (rule.test(specifier)) {
@@ -297,6 +322,7 @@ export function checkWorkspace(rootDir) {
     path.join(rootDir, 'packages', 'core', 'src'),
     path.join(rootDir, 'packages', 'kernel', 'src'),
     path.join(rootDir, 'apps', 'client', 'src'),
+    path.join(rootDir, 'apps', 'sync-server', 'src'),
   ];
 
   const violations = [];

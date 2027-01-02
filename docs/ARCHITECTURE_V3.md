@@ -584,7 +584,7 @@ npm run build   # 全量 tsc 类型检查 + 依赖边界检查（Phase 0 起）+
 | P-05 | 🔴 P0 | 快照撤销与 LWW 同步冲突 | §4.2、§5.2 | Phase 2 | ✅ 已解决（`TxEngine` 逆向补丁 + 冲突检测 + HLC） |
 | P-08 | 🔴 P0 | core 含 DOM 依赖 | §3.1、§5.4 | Phase 0 | ✅ 已解决（`IndexedDBStorageAdapter` 已迁出） |
 | P-09 | 🔴 P0 | 编译器不拦截浏览器 API | §3.4 | Phase 0 | ✅ 已解决（core/kernel `lib: ["ES2022"]`） |
-| P-13 | 🟠 P1 | 客户端零自动化测试 | §7.1 | Phase 2.5 | 🟡 部分解决（`clientIntegration.test.ts` 已接入 `npm test`；⏳ Playwright 浏览器 E2E 冒烟测试待补齐） |
+| P-13 | 🟠 P1 | 客户端零自动化测试 | §7.1 | Phase 2.5 | 🟡 部分解决（`clientIntegration.test.ts` 与 6 组 UI 高频交互单测及 `sync-rollout.test.mjs` 已接入 `npm test`；⏳ Playwright 真实浏览器 E2E 冒烟测试按需补齐） |
 | P-06 | 🟠 P1 | LWW 依赖设备墙钟 | §4.3 | Phase 2 | ✅ 已解决（`HybridLogicalClock` 单调时钟） |
 | P-03 | 🟠 P1 | 组件 44 处直接读写全局状态 | §5.3 | Phase 3 | ✅ 已解决（已迁至 `clientKernel` 与切片） |
 | P-01 | 🟠 P1 | 巨石文件 | §3.1、§5.1 | Phase 1 / 3 | ✅ 已解决（core 领域拆分 + `useInwardStore.ts` 瘦身至 255 行并拆分为 `store/slices/*`） |
@@ -594,8 +594,8 @@ npm run build   # 全量 tsc 类型检查 + 依赖边界检查（Phase 0 起）+
 | P-02 | 🟡 P2 | core 领域边界模糊 | §3.1 | Phase 1 | ✅ 已解决（`domains/*` DAG 模块化拆分） |
 | P-04 | 🟡 P2 | 扩展全靠硬编码 | §4.6、§4.7 | Phase 4 | ✅ 已解决（内置插件、`CommandRegistry` 与可实时启停的强类型 UI 插槽已接入） |
 | P-14 | 🟡 P2 | 数据版本无迁移管线 | §4.5 | Phase 2 | ✅ 已解决（`runMigrations` 管线） |
-| P-15 | 🟡 P2 | 订阅通知可能为 O(n) | §4.4 | Phase 2 | ✅ 已解决（`subscribeNode` 按 `NodePatch` 精确通知） |
-| P-16 | 🟡 P3 | 派生数据全量扫描 | §4.4 | Phase 5 | 🟡 部分解决（kernel 已启用 `DerivedIndexes` 增量索引；⏳ Web Worker / SQLite FTS5 按需演进） |
+| P-15 | 🟡 P2 | 订阅通知可能为 O(n) | §4.4 | Phase 2 | ✅ 已解决（`subscribeNode` 按 `NodePatch` 精确通知，11 已实现候选集 `diffNodesSubset` 消除编辑全库 diff） |
+| P-16 | 🟡 P3 | 派生数据全量扫描 | §4.4 | Phase 5 | 🟡 部分解决（`DerivedIndexes` 增量索引已接入 `QueryService.getLinkedReferences` 与 `LinkedReferences.tsx`，10 万节点反链/标签查询 P95 < 0.35ms；⏳ Web Worker / SQLite FTS5 按需演进） |
 | P-07 | 🟡 P3 | 节点级 LWW 粒度过粗 | §6 Phase 5 | Phase 5 | ✅ 已解决（`fieldUpdatedAt` 字段级 LWW 合并） |
 
 ### 8.2 优化点
@@ -614,6 +614,6 @@ npm run build   # 全量 tsc 类型检查 + 依赖边界检查（Phase 0 起）+
 | O-10 | 撤销后 UI 恢复改为事件订阅，并通过 `meta` 恢复光标 | §5.2 | Phase 3 | ✅ 已落地 |
 | O-11 | 渐进纯化（可选 ctx → 显式传入 → 必填），全程测试全绿 | §3.3 | Phase 1 | 🟡 部分解决（可选 `PureCtx` 阶段完成；⏳ 显式必填阶段按需推进） |
 | O-12 | 旧 store 与 kernel 行为对照测试，保障迁移零行为变更 | §6、§7.1 | Phase 2 | ✅ 已落地 |
-| O-13 | 增量派生索引可迁入 Web Worker / SQLite FTS5，接口不变 | §4.4 | Phase 5 | ⏳ 按需演进（Web Worker / SQLite FTS5 尚未接入） |
+| O-13 | 增量派生索引可迁入 Web Worker / SQLite FTS5，接口不变 | §4.4 | Phase 5 | ⏳ 按需演进（13 复测 10 万节点反链/标签 P95 < 0.35ms，暂无需迁入 Web Worker / FTS5） |
 | O-14 | 字段级 LWW，并发修改同一节点不同字段不丢失 | §6 | Phase 5 | ✅ 已落地 |
 | O-15 | 插件事务归因（`source` + 插件 ID），便于审计 | §4.7 | Phase 2 | ✅ 已落地 |

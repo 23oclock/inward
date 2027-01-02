@@ -1,5 +1,5 @@
 # 开发进度
 
-- 已完成 00–14。14 从 `App.tsx`、`BlockNode.tsx`、`LiveBlockEditor.tsx` 抽出 6 个高频交互纯逻辑模块（`blockClipboardEvents`、`blockNodeClipboard`、`blockNodeDrag`、`blockNodeGestures`、`blockNodeInteractionLogic`、`liveBlockEditorCompletion`）及对应 18 项单元测试并纳入 `npm test`（含 LaTeX 补全、拖拽阈值、移动端双点击/滑动与剪贴板拦截回归）。
-- 复测 `npm test` 117 项及 `npm run build`（`check:arch` 103 文件）全部通过。未验证项：真实浏览器 E2E/Playwright 视觉回归与 IME 实机交互。
-- 下一项为 [15 固化边界](RELIABILITY_ROADMAP.md)。`stash@{0}` 保持未动。
+- [RELIABILITY_ROADMAP.md](RELIABILITY_ROADMAP.md) **00–15（含 05b）已全部完成并勾选**。15 强化 `scripts/check-arch-boundaries.mjs`（禁止 core/kernel 引入 Node I/O 模块，并纳入 `apps/sync-server/src` 边界检查），同步更新 [AGENTS.md](../AGENTS.md)、[HANDOFF.md](HANDOFF.md) 与 [ARCHITECTURE_V3.md](ARCHITECTURE_V3.md)。
+- 最终验证：`npm test` 119 项与 `npm run build`（`check:arch` 104 文件）全部通过；此前 06 已通过 `cargo test --locked` 原生 SQLite 事务回滚测试。未验证项：真实桌面/Android Tauri 安装包重启与浏览器视觉/IME 实操。
+- Git stash `stash@{0}`（`Inward after 05 - unfinished sync, storage and UI work`）保持原封不动，确认无误后可由用户自行清理。
