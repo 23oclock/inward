@@ -59,6 +59,13 @@ import { renderMathToHtml } from '../utils/katexRender';
 import { PropertyCell } from './PropertyCell';
 import { AddPropertyPopover } from './NodePropertiesBar';
 import { NodeViewSection } from './NodeViewSection';
+import { copyBlockReference } from './blockNodeClipboard';
+import { createBlockNodeDragHandlers } from './blockNodeDrag';
+import { createBlockNodeGestureHandlers } from './blockNodeGestures';
+import {
+  isMobileDoubleTap,
+  type BlockDropPosition,
+} from './blockNodeInteractionLogic';
 
 interface BlockNodeProps {
   blockId: string;
@@ -69,7 +76,7 @@ interface BlockNodeProps {
   threadRole?: 'pass' | 'elbow' | null;
 }
 
-type DropPosition = 'before' | 'after' | 'inside' | null;
+type DropPosition = BlockDropPosition | null;
 
 type SuggestionItem =
   | { kind: 'page'; id: string; title: string }
@@ -843,7 +850,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
 
       // Mobile: zero-delay single tap focuses + folds/unfolds; double tap restores fold and edits
       const now = Date.now();
-      if (now - mobileLastTapAtRef.current < 280) {
+      if (isMobileDoubleTap(now, mobileLastTapAtRef.current)) {
         mobileLastTapAtRef.current = 0;
         if (mobileLastTapFoldedRef.current) {
           mobileLastTapFoldedRef.current = false;
@@ -873,11 +880,19 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
     };
 
     // Desktop drag-and-drop handlers
-    const handleDragStart = (e: React.DragEvent) => {
-      e.dataTransfer.setData('text/plain', blockId);
-      e.dataTransfer.effectAllowed = 'move';
-      setDraggedBlockId(blockId);
-    };
+    const { onDragStart: handleDragStart, onDragOver: handleDragOver,
+      onDragLeave: handleDragLeave, onDrop: handleDrop } = createBlockNodeDragHandlers({
+      blockId,
+      getDraggedBlockId: () => useInwardStore.getState().draggedBlockId,
+      setDraggedBlockId,
+      dropPosition: dropPos,
+      setDropPosition: setDropPos,
+      dropBlock,
+      getContent: (id) => clientKernel.getNode(id)?.content,
+      updateBlock,
+      saveImageAsset,
+      showToast,
+    });
 
     const handlePickImageFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
       const inputEl = e.currentTarget;
@@ -925,135 +940,14 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
       }
     };
 
-    const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
-      const hasExternalFiles =
-        !useInwardStore.getState().draggedBlockId &&
-        Array.from(e.dataTransfer.types || []).includes('Files');
-      if (hasExternalFiles) {
-        e.preventDefault();
-        e.stopPropagation();
-        e.dataTransfer.dropEffect = 'copy';
-        return;
-      }
-      const draggingId = useInwardStore.getState().draggedBlockId;
-      if (!draggingId || draggingId === blockId) return;
-      e.preventDefault();
-      e.stopPropagation();
-      e.dataTransfer.dropEffect = 'move';
-
-      const rect = e.currentTarget.getBoundingClientRect();
-      const ratio = (e.clientY - rect.top) / Math.max(1, rect.height);
-      if (ratio < 0.28) {
-        setDropPos('before');
-      } else if (ratio > 0.72) {
-        setDropPos('after');
-      } else {
-        setDropPos('inside');
-      }
-    };
-
-    const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
-      if (!e.currentTarget.contains(e.relatedTarget as Node)) {
-        setDropPos(null);
-      }
-    };
-
-    const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
-      e.preventDefault();
-      e.stopPropagation();
-      const dtFiles = Array.from(e.dataTransfer.files ?? []).filter((f) =>
-        f.type.startsWith('image/'),
-      );
-      if (dtFiles.length > 0 && !useInwardStore.getState().draggedBlockId) {
-        setDropPos(null);
-        void (async () => {
-          const markdowns: string[] = [];
-          for (const f of dtFiles) {
-            try {
-              const saved = await saveImageAsset(f, f.name);
-              markdowns.push(saved.markdown);
-            } catch (err) {
-              showToast(err instanceof Error ? err.message : '图片保存失败');
-            }
-          }
-          if (markdowns.length === 0) return;
-          const cur = clientKernel.getNode(blockId)?.content ?? '';
-          const sep = cur && !/\s$/.test(cur) ? ' ' : '';
-          updateBlock(blockId, `${cur}${sep}${markdowns.join(' ')}`);
-        })();
-        return;
-      }
-      const sourceId =
-        useInwardStore.getState().draggedBlockId ||
-        e.dataTransfer.getData('text/plain');
-      const pos = dropPos;
-      setDropPos(null);
-      if (sourceId && pos && sourceId !== blockId) {
-        dropBlock(sourceId, blockId, pos);
-      }
-    };
-
-    // Mobile swipe to indent (right) / outdent (left) + long-press to open Action Sheet
-    const cancelLongPressTimer = () => {
-      if (longPressTimerRef.current) {
-        clearTimeout(longPressTimerRef.current);
-        longPressTimerRef.current = null;
-      }
-    };
-
-    const handleTouchStart = (e: React.TouchEvent) => {
-      if (!isMobile || e.touches.length !== 1) return;
-      const startX = e.touches[0].clientX;
-      const startY = e.touches[0].clientY;
-      touchStartRef.current = { x: startX, y: startY };
-
-      if (isZoomRoot || isEditing || useInwardStore.getState().selectedBlockIds.length > 0) {
-        return;
-      }
-      cancelLongPressTimer();
-      longPressTimerRef.current = setTimeout(() => {
-        longPressTimerRef.current = null;
-        touchStartRef.current = null;
-        setSwipeDelta(0);
-        suppressClickUntilRef.current = Date.now() + 500;
-        try {
-          window.getSelection()?.removeAllRanges();
-        } catch {
-          // ignore
-        }
-        try {
-          navigator.vibrate?.(16);
-        } catch {
-          // ignore unsupported vibrate
-        }
-        selectBlock(blockId);
-        setMobileComposerMode({ kind: 'menu', nodeId: blockId });
-      }, 360);
-    };
-
-    const handleTouchMove = (e: React.TouchEvent) => {
-      if (!isMobile || !touchStartRef.current || e.touches.length !== 1) return;
-      const dx = e.touches[0].clientX - touchStartRef.current.x;
-      const dy = e.touches[0].clientY - touchStartRef.current.y;
-      if (Math.hypot(dx, dy) > 8) {
-        cancelLongPressTimer();
-      }
-      if (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 14) {
-        setSwipeDelta(Math.max(-64, Math.min(64, dx)));
-      }
-    };
-
-    const handleTouchEnd = () => {
-      cancelLongPressTimer();
-      if (!isMobile || !touchStartRef.current) return;
-      if (swipeDelta > 44) {
-        indent(blockId);
-      } else if (swipeDelta < -44) {
-        outdent(blockId);
-      }
-      touchStartRef.current = null;
-      setSwipeDelta(0);
-    };
+    // Mobile swipe to indent/outdent and long-press to open the Action Sheet.
+    const { onTouchStart: handleTouchStart, onTouchMove: handleTouchMove,
+      onTouchEnd: handleTouchEnd } = createBlockNodeGestureHandlers({
+      blockId, isMobile, isZoomRoot, isEditing,
+      hasSelection: useInwardStore.getState().selectedBlockIds.length > 0,
+      touchStartRef, longPressTimerRef, suppressClickUntilRef, swipeDelta,
+      setSwipeDelta, selectBlock, setMobileComposerMode, indent, outdent,
+    });
 
     const isClampedMobileDepth = isMobile && depth >= MOBILE_MAX_INDENT_DEPTH;
 
@@ -1370,10 +1264,7 @@ export const BlockNode: React.FC<BlockNodeProps> = React.memo(
                       type="button"
                       onClick={() => {
                         setBulletMenuOpen(false);
-                        void navigator.clipboard
-                          ?.writeText(`[[${blockId}]]`)
-                          .then(() => showToast('已复制块引用'))
-                          .catch(() => showToast('复制失败'));
+                        void copyBlockReference(blockId, navigator.clipboard, showToast);
                       }}
                       className={menuItemClass}
                     >

@@ -34,6 +34,7 @@ import { ReminderBanner } from './components/ReminderBanner';
 import { RightSidebar } from './components/RightSidebar';
 import { RichInlineContent } from './components/RichInlineContent';
 import { SettingsMenu } from './components/SettingsMenu';
+import { createBlockClipboardEventHandlers } from './components/blockClipboardEvents';
 import { confirmAndDeletePage } from './utils/confirmDeletePage';
 import {
   isSyntheticClipboardCopy,
@@ -957,99 +958,14 @@ export const App: React.FC = () => {
       }
     };
 
-    const onCopy = (e: ClipboardEvent) => {
-      if (e.defaultPrevented || isSyntheticClipboardCopy()) return;
-      const state = useInwardStore.getState();
-      if (
-        hasOpenModal(state) ||
-        isEditableElement(document.activeElement) ||
-        state.selectedBlockIds.length === 0 ||
-        window.getSelection()?.toString()
-      ) {
-        return;
-      }
-      e.preventDefault();
-      state.copySelectedBlocks(e.clipboardData);
-    };
-
-    const onCut = (e: ClipboardEvent) => {
-      if (e.defaultPrevented || isSyntheticClipboardCopy()) return;
-      const state = useInwardStore.getState();
-      if (
-        hasOpenModal(state) ||
-        isEditableElement(document.activeElement) ||
-        state.selectedBlockIds.length === 0
-      ) {
-        return;
-      }
-      e.preventDefault();
-      state.cutSelectedBlocks(e.clipboardData);
-    };
-
-    const onPaste = (e: ClipboardEvent) => {
-      if (e.defaultPrevented) return;
-      const state = useInwardStore.getState();
-      if (hasOpenModal(state) || isEditableElement(document.activeElement)) {
-        return;
-      }
-
-      // 1. Support pasting clipboard images anywhere (into selected block or current page/today)
-      const clipImages: File[] = [];
-      if (e.clipboardData?.items) {
-        for (const item of Array.from(e.clipboardData.items)) {
-          if (item.kind === 'file' && item.type.startsWith('image/')) {
-            const f = item.getAsFile();
-            if (f) clipImages.push(f);
-          }
-        }
-      }
-      if (clipImages.length === 0 && e.clipboardData?.files) {
-        for (const f of Array.from(e.clipboardData.files)) {
-          if (f.type.startsWith('image/')) clipImages.push(f);
-        }
-      }
-      if (clipImages.length > 0) {
-        e.preventDefault();
-        void (async () => {
-          const markdowns: string[] = [];
-          for (const file of clipImages) {
-            try {
-              const saved = await saveImageAsset(file, file.name);
-              markdowns.push(saved.markdown);
-            } catch (err) {
-              state.showToast(err instanceof Error ? err.message : '图片粘贴失败');
-            }
-          }
-          if (markdowns.length === 0) return;
-          const insertText = markdowns.join(' ');
-          const latest = useInwardStore.getState();
-          const targetBlockId =
-            latest.activeBlockId ||
-            (latest.selectedBlockIds.length > 0
-              ? latest.selectedBlockIds[latest.selectedBlockIds.length - 1]
-              : null);
-          const targetNode = targetBlockId ? clientKernel.getNode(targetBlockId) : undefined;
-          if (targetBlockId && targetNode && !targetNode.deletedAt) {
-            const cur = targetNode.content;
-            const sep = cur && !/\s$/.test(cur) ? ' ' : '';
-            latest.updateBlock(targetBlockId, `${cur}${sep}${insertText}`);
-          } else if (latest.zoomedBlockId && clientKernel.getNode(latest.zoomedBlockId)) {
-            latest.createChildUnderParentWithFields(latest.zoomedBlockId, insertText);
-          } else if (latest.viewMode === 'page' && latest.activePageId && clientKernel.getNode(latest.activePageId)) {
-            latest.createChildUnderParentWithFields(latest.activePageId, insertText);
-          } else {
-            latest.createChildInTodayWithFields(insertText);
-          }
-        })();
-        return;
-      }
-
-      const { payload, plainText } = readBlocksFromClipboardData(e.clipboardData);
-      if (!payload && !plainText.trim()) return;
-      if (state.pasteNodesIntoSelection({ payload, plainText })) {
-        e.preventDefault();
-      }
-    };
+    const { onCopy, onCut, onPaste } = createBlockClipboardEventHandlers({
+      getState: useInwardStore.getState,
+      isEditableElement,
+      isSyntheticClipboardCopy,
+      readBlocks: readBlocksFromClipboardData,
+      getNode: (id) => clientKernel.getNode(id),
+      saveImageAsset,
+    });
 
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('copy', onCopy);

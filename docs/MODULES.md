@@ -32,7 +32,7 @@
 | 编辑、选择、导航 | store/slices/ 下的 documentActionsSlice.ts、selectionSlice.ts、navigationSlice.ts |
 | 同步 | store/slices/syncSlice.ts 的 syncNow（薄转发）→ kernel/clientKernel.ts 的 createClientSyncTransport → utils/syncClient.ts 的 exchangeSync（v3）与 executeSync（WebDAV） |
 | 存储 | utils/nativeStorage.ts 的 TauriSqliteStorageAdapter（增量 StorageChanges）→ ../src-tauri/src/storage.rs 的 commit_snapshot（含 sync_state）；adapters/indexedDbStorage.ts 的 readSnapshot 用于首次迁移与 sync_state_v1 |
-| 页面与块 | components/ 下的 PageEditorView.tsx、BlockNode.tsx、LiveBlockEditor.tsx、RichInlineContent.tsx |
+| 页面与块 | components/ 下的 PageEditorView.tsx、BlockNode.tsx（及 blockNodeDrag / blockNodeGestures / blockNodeClipboard / blockNodeInteractionLogic）、LiveBlockEditor.tsx（及 liveBlockEditorCompletion）、blockClipboardEvents.ts、RichInlineContent.tsx |
 | 数学输入 | utils/latexSuite.ts、plugins/builtin/latexSuitePlugin.ts |
 | 视图与属性 | components/ 下的 DataTableView.tsx、ViewToolbar.tsx、PropertyCell.tsx、TaskMetaPopover.tsx |
 | 移动与设置 | components/ 下的 MobileToolbar.tsx、MobileChatComposer.tsx、SettingsMenu.tsx |

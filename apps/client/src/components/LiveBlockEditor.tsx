@@ -36,11 +36,11 @@ import {
   computeMathShiftTabPosition,
   computeMathTabOutPosition,
   detectLatexCommandQuery,
-  expandTemplate,
   filterLatexSnippets,
   findMathRangeAt,
   tryMatchTabSnippet,
 } from '../utils/latexSuite';
+import { applyLatexSnippetCompletion, cycleCompletionIndex } from './liveBlockEditorCompletion';
 
 class TodoCheckboxWidget extends WidgetType {
   private readonly status: TodoStatus;
@@ -802,12 +802,7 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
     const view = viewRef.current;
     const range = queryRange ?? latexQuery;
     if (!view || !range) return;
-    const { insert, cursorOffset: relCursor } = expandTemplate(snippet.template);
-    const nextPos = range.from + relCursor;
-    view.dispatch({
-      changes: { from: range.from, to: range.to, insert },
-      selection: EditorSelection.cursor(nextPos),
-    });
+    applyLatexSnippetCompletion(view, snippet, range);
     setLatexQuery(null);
     view.contentDOM.focus({ preventScroll: true });
   };
@@ -1227,7 +1222,7 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
             if (view.composing) return false;
             const { latexQuery: lq, latexSuggestions: ls } = cbRef.current;
             if (lq && ls.length > 0) {
-              setLatexIdx((i) => (i - 1 + ls.length) % ls.length);
+              setLatexIdx((i) => cycleCompletionIndex(i, ls.length, -1));
               return true;
             }
             if (cbRef.current.hasAutocomplete) {
@@ -1243,7 +1238,7 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
             if (view.composing) return false;
             const { latexQuery: lq, latexSuggestions: ls } = cbRef.current;
             if (lq && ls.length > 0) {
-              setLatexIdx((i) => (i + 1) % ls.length);
+              setLatexIdx((i) => cycleCompletionIndex(i, ls.length, 1));
               return true;
             }
             if (cbRef.current.hasAutocomplete) {
@@ -1259,7 +1254,7 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
             if (view.composing) return false;
             const { latexQuery: lq, latexSuggestions: ls } = cbRef.current;
             if (lq && ls.length > 0) {
-              setLatexIdx((i) => (i - 1 + ls.length) % ls.length);
+              setLatexIdx((i) => cycleCompletionIndex(i, ls.length, -1));
               return true;
             }
             if (cbRef.current.hasAutocomplete) {
@@ -1285,7 +1280,7 @@ export const LiveBlockEditor: React.FC<LiveBlockEditorProps> = ({
             if (view.composing) return false;
             const { latexQuery: lq, latexSuggestions: ls } = cbRef.current;
             if (lq && ls.length > 0) {
-              setLatexIdx((i) => (i + 1) % ls.length);
+              setLatexIdx((i) => cycleCompletionIndex(i, ls.length, 1));
               return true;
             }
             if (cbRef.current.hasAutocomplete) {
