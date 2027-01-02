@@ -1,6 +1,6 @@
 [package]
 name = "inward-client"
-version = "0.4.0"
+version = "0.4.1"
 description = "Inward — Database-first Outliner & Multi-dimensional Notes App"
 authors = ["Inward"]
 edition = "2021"
